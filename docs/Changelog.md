@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.9.1 (2026-11-28)
+  * Fix: the `AsyncDisposableStack` that `homebridge-plugin-utils/polyfills` installs on Node 22 picks a resource's disposal method exactly as Node's own does...an async disposer is taken without reading the sync one, an async disposer that isn't a function is refused rather than skipped, and what a sync disposer returns is no longer waited on.
+  * Housekeeping.
+
 ## 2.9.0 (2026-11-20)
   * Breaking change: `isKeyframe` answers whether a fragment holds a keyframe anywhere in it, not only as its first sample, since a producer that cuts fragments by time leaves the keyframe wherever the cut falls. If your plugin needs a fragment a decoder can start from, call `startsWithKeyframe` instead when you rebuild against this release.
   * Breaking change: an FFmpeg process takes `onFailed` and `onTimeout` callbacks in place of the protected `logFailedTeardown` and `logTimeoutTeardown` hooks. Answer `"handled"` once you've reported the ending your way, or `"default"` to keep the standard report, and drop any subclass you kept only for those hooks.

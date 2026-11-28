@@ -96,7 +96,8 @@ function formatMs(value): string;
 ```
 
 Format a millisecond duration into a human-readable form as ms, s, min, hr, or day. Tiered thresholds match how operators naturally read elapsed time: sub-second
-values stay in milliseconds for precision, longer durations promote to seconds, minutes, hours, and days.
+values stay in milliseconds for precision, longer durations promote to seconds, minutes, hours, and days. The ms and s symbols never take a plural, while the min,
+hr, and day labels read plural (mins, hrs, days) for any rendered count other than one.
 
 #### Parameters
 
@@ -117,9 +118,11 @@ formatMs(250.25);       // "250.3 ms".
 formatMs(250);          // "250 ms".
 formatMs(1500);         // "1.5 s".
 formatMs(15000);        // "15 s".
-formatMs(90000);        // "1.5 min".
-formatMs(5400000);      // "1.5 hr".
-formatMs(129600000);    // "1.5 day".
+formatMs(60000);        // "1 min".
+formatMs(90000);        // "1.5 mins".
+formatMs(5400000);      // "1.5 hrs".
+formatMs(86400000);     // "1 day".
+formatMs(129600000);    // "1.5 days".
 ```
 
 ***
@@ -162,8 +165,8 @@ formatPercent(33.333);   // "33.3%".
 function formatSeconds(value): string;
 ```
 
-Format a second-resolution duration into a human-readable form as s, min, hr, or day. Same tier semantics as [formatMs](#formatms), scaled for inputs that arrive
-already in seconds rather than milliseconds.
+Format a second-resolution duration into a human-readable form as s, min, hr, or day. Same tier and plural semantics as [formatMs](#formatms), scaled for inputs that
+arrive already in seconds rather than milliseconds.
 
 #### Parameters
 
@@ -182,8 +185,9 @@ Returns the value as a human-readable string.
 ```ts
 formatSeconds(45.84);     // "45.8 s".
 formatSeconds(45);        // "45 s".
-formatSeconds(90);        // "1.5 min".
-formatSeconds(1800);      // "30 min".
-formatSeconds(5400);      // "1.5 hr".
-formatSeconds(129600);    // "1.5 day".
+formatSeconds(90);        // "1.5 mins".
+formatSeconds(1800);      // "30 mins".
+formatSeconds(3600);      // "1 hr".
+formatSeconds(5400);      // "1.5 hrs".
+formatSeconds(129600);    // "1.5 days".
 ```

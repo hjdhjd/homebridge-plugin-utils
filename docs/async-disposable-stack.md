@@ -201,9 +201,9 @@ use<T>(value): T;
 
 Register an [AsyncDisposable](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Symbol/asyncDispose) or [Disposable](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Symbol/dispose) whose disposal method runs when this stack is disposed, returning the value unchanged.
 
-`null` and `undefined` pass through without being registered. `[Symbol.asyncDispose]` is preferred when the value has one and `[Symbol.dispose]` is the fallback,
-matching the platform's own preference. The chosen method is captured at registration time and invoked with the value as its receiver, so a later mutation of
-either member cannot change what runs.
+`null` and `undefined` pass through without being registered. `[Symbol.asyncDispose]` runs when the value has one, and `[Symbol.dispose]` only where that member is
+`null` or `undefined`, its return not awaited, matching the platform. The chosen method is captured at registration time and invoked with the value as its receiver,
+so a later mutation of either member cannot change what runs.
 
 ###### Type Parameters
 

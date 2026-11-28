@@ -42,6 +42,15 @@ function formatMagnitude(value: number): string {
   return String(Number(value.toFixed(1)));
 }
 
+// Shared helper for the duration rungs whose label pluralizes ("min", "hr", "day"). The singular or plural choice is made on the rendered magnitude rather than the
+// raw value, so a count that rounds to one reads singular ("1 day" for 1.04 days) and every other count reads plural ("1.5 days").
+function formatCountedUnit(value: number, unit: string): string {
+
+  const magnitude = formatMagnitude(value);
+
+  return magnitude + " " + unit + ((magnitude === "1") ? "" : "s");
+}
+
 /**
  * Format a bitrate value into a human-readable form as bps, kbps, or Mbps.
  *
@@ -126,7 +135,8 @@ export function formatBytes(value: number): string {
 
 /**
  * Format a millisecond duration into a human-readable form as ms, s, min, hr, or day. Tiered thresholds match how operators naturally read elapsed time: sub-second
- * values stay in milliseconds for precision, longer durations promote to seconds, minutes, hours, and days.
+ * values stay in milliseconds for precision, longer durations promote to seconds, minutes, hours, and days. The ms and s symbols never take a plural, while the min,
+ * hr, and day labels read plural (mins, hrs, days) for any rendered count other than one.
  *
  * @param value           - The duration to convert, in milliseconds.
  *
@@ -139,9 +149,11 @@ export function formatBytes(value: number): string {
  * formatMs(250);          // "250 ms".
  * formatMs(1500);         // "1.5 s".
  * formatMs(15000);        // "15 s".
- * formatMs(90000);        // "1.5 min".
- * formatMs(5400000);      // "1.5 hr".
- * formatMs(129600000);    // "1.5 day".
+ * formatMs(60000);        // "1 min".
+ * formatMs(90000);        // "1.5 mins".
+ * formatMs(5400000);      // "1.5 hrs".
+ * formatMs(86400000);     // "1 day".
+ * formatMs(129600000);    // "1.5 days".
  * ```
  *
  * @category Utilities
@@ -160,15 +172,15 @@ export function formatMs(value: number): string {
 
   if(value < MS_PER_HOUR) {
 
-    return formatMagnitude(value / MS_PER_MINUTE) + " min";
+    return formatCountedUnit(value / MS_PER_MINUTE, "min");
   }
 
   if(value < MS_PER_DAY) {
 
-    return formatMagnitude(value / MS_PER_HOUR) + " hr";
+    return formatCountedUnit(value / MS_PER_HOUR, "hr");
   }
 
-  return formatMagnitude(value / MS_PER_DAY) + " day";
+  return formatCountedUnit(value / MS_PER_DAY, "day");
 }
 
 /**
@@ -196,8 +208,8 @@ export function formatPercent(value: number): string {
 }
 
 /**
- * Format a second-resolution duration into a human-readable form as s, min, hr, or day. Same tier semantics as {@link formatMs}, scaled for inputs that arrive
- * already in seconds rather than milliseconds.
+ * Format a second-resolution duration into a human-readable form as s, min, hr, or day. Same tier and plural semantics as {@link formatMs}, scaled for inputs that
+ * arrive already in seconds rather than milliseconds.
  *
  * @param value           - The duration to convert, in seconds.
  *
@@ -208,10 +220,11 @@ export function formatPercent(value: number): string {
  * ```ts
  * formatSeconds(45.84);     // "45.8 s".
  * formatSeconds(45);        // "45 s".
- * formatSeconds(90);        // "1.5 min".
- * formatSeconds(1800);      // "30 min".
- * formatSeconds(5400);      // "1.5 hr".
- * formatSeconds(129600);    // "1.5 day".
+ * formatSeconds(90);        // "1.5 mins".
+ * formatSeconds(1800);      // "30 mins".
+ * formatSeconds(3600);      // "1 hr".
+ * formatSeconds(5400);      // "1.5 hrs".
+ * formatSeconds(129600);    // "1.5 days".
  * ```
  *
  * @category Utilities
@@ -225,13 +238,13 @@ export function formatSeconds(value: number): string {
 
   if(value < 3600) {
 
-    return formatMagnitude(value / 60) + " min";
+    return formatCountedUnit(value / 60, "min");
   }
 
   if(value < 86400) {
 
-    return formatMagnitude(value / 3600) + " hr";
+    return formatCountedUnit(value / 3600, "hr");
   }
 
-  return formatMagnitude(value / 86400) + " day";
+  return formatCountedUnit(value / 86400, "day");
 }

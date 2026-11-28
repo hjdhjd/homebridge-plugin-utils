@@ -3175,27 +3175,30 @@ describe("formatMs", () => {
   test("returns minutes once values reach the minute boundary", () => {
 
     assert.equal(formatMs(60000), "1 min");
-    assert.equal(formatMs(90000), "1.5 min");
-    assert.equal(formatMs(1800000), "30 min");
+    assert.equal(formatMs(90000), "1.5 mins");
+    assert.equal(formatMs(1800000), "30 mins");
   });
 
   test("returns hours once values reach the hour boundary", () => {
 
     assert.equal(formatMs(3600000), "1 hr");
-    assert.equal(formatMs(5400000), "1.5 hr");
+    assert.equal(formatMs(5400000), "1.5 hrs");
 
     // The top of the hour band asserts the day threshold from below. The last millisecond before the boundary rounds to a whole twenty-four hours, so it renders
     // without a decimal, and the tier chosen on the raw value keeps it in the hour band - the row is where the two halves of the precision policy meet.
-    assert.equal(formatMs(82800000), "23 hr");
-    assert.equal(formatMs(86399999), "24 hr");
+    assert.equal(formatMs(82800000), "23 hrs");
+    assert.equal(formatMs(86399999), "24 hrs");
   });
 
   test("returns days once values reach the day boundary", () => {
 
-    // The unit label stays singular at every count, matching the ladder's register for the rungs below it ("2 hr", not "2 hrs").
+    // The label reads singular only when the rendered count is one and plural at every other count, a fraction included.
     assert.equal(formatMs(86400000), "1 day");
-    assert.equal(formatMs(129600000), "1.5 day");
-    assert.equal(formatMs(604800000), "7 day");
+    assert.equal(formatMs(129600000), "1.5 days");
+    assert.equal(formatMs(604800000), "7 days");
+
+    // The singular or plural choice is taken on the rounded count, so 1.04 days renders as a whole, singular day rather than "1 days".
+    assert.equal(formatMs(89856000), "1 day");
   });
 });
 
@@ -3243,28 +3246,29 @@ describe("formatSeconds", () => {
   test("returns minutes at the minute boundary, with one decimal for fractional values", () => {
 
     assert.equal(formatSeconds(60), "1 min");
-    assert.equal(formatSeconds(90), "1.5 min");
-    assert.equal(formatSeconds(1800), "30 min");
+    assert.equal(formatSeconds(90), "1.5 mins");
+    assert.equal(formatSeconds(1800), "30 mins");
   });
 
   test("returns hours once values reach the hour boundary", () => {
 
     assert.equal(formatSeconds(3600), "1 hr");
-    assert.equal(formatSeconds(5400), "1.5 hr");
-    assert.equal(formatSeconds(82800), "23 hr");
+    assert.equal(formatSeconds(5400), "1.5 hrs");
+    assert.equal(formatSeconds(82800), "23 hrs");
 
-    // A value whose rounded form is a whole number renders whole: an hour and a minute is 1.0167 hours, and one decimal place of that is a whole hour.
+    // A value whose rounded form is a whole number renders whole: an hour and a minute is 1.0167 hours, and one decimal place of that is a whole hour, so the label
+    // reads singular too.
     assert.equal(formatSeconds(3660), "1 hr");
 
     // Where the two halves meet, in seconds: the last second before the day boundary rounds to twenty-four whole hours, and the raw value keeps it in the hour band.
-    assert.equal(formatSeconds(86399), "24 hr");
+    assert.equal(formatSeconds(86399), "24 hrs");
   });
 
   test("returns days once values reach the day boundary", () => {
 
     assert.equal(formatSeconds(86400), "1 day");
-    assert.equal(formatSeconds(129600), "1.5 day");
-    assert.equal(formatSeconds(604800), "7 day");
+    assert.equal(formatSeconds(129600), "1.5 days");
+    assert.equal(formatSeconds(604800), "7 days");
   });
 });
 

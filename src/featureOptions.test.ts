@@ -625,7 +625,7 @@ describe("FeatureOptions - logFeature (deviation logging)", () => {
       { expectedRender: "1.5 Mbps", formatter: "kbps", storedValue: "1500" },
       { expectedRender: "1.5 s", formatter: "ms", storedValue: "1500" },
       { expectedRender: "75%", formatter: "percent", storedValue: "75" },
-      { expectedRender: "2 min", formatter: "seconds", storedValue: "120" }
+      { expectedRender: "2 mins", formatter: "seconds", storedValue: "120" }
     ];
 
     for(const { formatter, storedValue, expectedRender } of cases) {

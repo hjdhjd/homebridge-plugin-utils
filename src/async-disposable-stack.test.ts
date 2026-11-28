@@ -1,7 +1,8 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * async-disposable-stack.test.ts: Unit tests for the internal AsyncDisposableStack shim - the TC39 Explicit Resource Management contract (last-in-first-out disposal
- * with each disposer AWAITED before the next begins, use()-time capture with the async disposal member preferred, null/undefined passthrough, registration and move
+ * with each disposer AWAITED before the next begins, use()-time capture with the async disposal member preferred, the sync member read only where the async one is null
+ * or undefined and its return never awaited, null/undefined passthrough, registration and move
  * guards including registration attempted during an in-flight disposal, single- and multi-failure aggregation, and a repeat or concurrent disposal as a no-op), plus a
  * differential oracle that compares the shim against the platform global.
  */
@@ -188,6 +189,58 @@ async function scenarioSyncDisposableAccepted(makeStack: StackFactory): Promise<
   return { order };
 }
 
+// Probe which disposal member use() takes and how it runs it: a callable async member is taken with the sync member left unread, an async member that is neither callable
+// nor null or undefined is refused, a null one falls back to the sync member, and what a sync member returns is not awaited.
+async function scenarioDisposalMemberChoice(makeStack: StackFactory): Promise<{ nonCallableAsync: string; nullAsync: string; order: string[]; unreadSync: string }> {
+
+  // Register a value on a fresh stack and name the outcome: "accepted", or the name of the error the registration throws.
+  const outcome = (value: unknown): string => {
+
+    try {
+
+      makeStack().use(value as AsyncDisposable);
+
+      return "accepted";
+    } catch(error) {
+
+      return (error as Error).constructor.name;
+    }
+  };
+
+  const order: string[] = [];
+  const returned: Promise<void>[] = [];
+  const stack = makeStack();
+
+  // The sync member returns a promise that settles only after the disposal does, when the disposal does not wait for it.
+  stack.use({ [Symbol.dispose]: (): Promise<void> => {
+
+    const settles = delay(10).then(() => void order.push("sync-return-settled"));
+
+    returned.push(settles);
+
+    return settles;
+  } });
+
+  await stack.disposeAsync();
+  order.push("disposed");
+  await Promise.all(returned);
+
+  return {
+
+    nonCallableAsync: outcome({ [Symbol.asyncDispose]: 42, [Symbol.dispose]: (): void => undefined }),
+    nullAsync: outcome({ [Symbol.asyncDispose]: null, [Symbol.dispose]: (): void => undefined }),
+    order,
+    unreadSync: outcome({
+
+      [Symbol.asyncDispose]: async (): Promise<void> => undefined,
+      get [Symbol.dispose](): never {
+
+        throw new Error("The sync disposal member was read.");
+      }
+    })
+  };
+}
+
 // Pass null and undefined to use(). Both must return unchanged without being registered, so only the explicit disposer runs.
 async function scenarioUseNullPassthrough(makeStack: StackFactory): Promise<{ order: string[] }> {
 
@@ -321,6 +374,17 @@ describe("AsyncDisposableStack - contract", () => {
   test("use() accepts a synchronous Disposable", async () => {
 
     assert.deepEqual((await scenarioSyncDisposableAccepted(() => new AsyncDisposableStack())).order, ["sync-only"]);
+  });
+
+  test("use() falls back to the sync disposal member only where the async one is null or undefined, and awaits no sync return", async () => {
+
+    assert.deepEqual(await scenarioDisposalMemberChoice(() => new AsyncDisposableStack()), {
+
+      nonCallableAsync: "TypeError",
+      nullAsync: "accepted",
+      order: [ "disposed", "sync-return-settled" ],
+      unreadSync: "accepted"
+    });
   });
 
   test("use() passes null and undefined through without registering them", async () => {
@@ -545,6 +609,7 @@ describe("AsyncDisposableStack - differential oracle against the platform global
     { name: "multiple failures suppression chain", run: scenarioMultiThrow },
     { name: "use()-time capture then mutate", run: scenarioCaptureThenMutate },
     { name: "use() accepts a synchronous Disposable", run: scenarioSyncDisposableAccepted },
+    { name: "use() chooses and runs its disposal member", run: scenarioDisposalMemberChoice },
     { name: "use() null and undefined passthrough", run: scenarioUseNullPassthrough },
     { name: "defer after dispose", run: scenarioPostDisposeDefer },
     { name: "registration during an in-flight disposal", run: scenarioRegisterDuringDisposal },

@@ -63,9 +63,9 @@ export class AsyncDisposableStack implements InstanceType<typeof globalThis.Asyn
   /**
    * Register an {@link AsyncDisposable} or {@link Disposable} whose disposal method runs when this stack is disposed, returning the value unchanged.
    *
-   * `null` and `undefined` pass through without being registered. `[Symbol.asyncDispose]` is preferred when the value has one and `[Symbol.dispose]` is the fallback,
-   * matching the platform's own preference. The chosen method is captured at registration time and invoked with the value as its receiver, so a later mutation of
-   * either member cannot change what runs.
+   * `null` and `undefined` pass through without being registered. `[Symbol.asyncDispose]` runs when the value has one, and `[Symbol.dispose]` only where that member is
+   * `null` or `undefined`, its return not awaited, matching the platform. The chosen method is captured at registration time and invoked with the value as its receiver,
+   * so a later mutation of either member cannot change what runs.
    *
    * @param value - The resource to register, or `null`/`undefined` to skip registration.
    * @returns The provided `value`.
@@ -85,11 +85,12 @@ export class AsyncDisposableStack implements InstanceType<typeof globalThis.Asyn
     }
 
     // Capture the disposal method now, at registration time, matching the spec's registration-time capture... a later mutation of the value's disposal members must not
-    // change what runs. We read both through `unknown` because use() is a trust boundary: a value can satisfy the type nominally yet present a non-callable member at
-    // runtime, which the spec requires we reject with a TypeError. The async member wins when both are present, which is the platform's own preference.
+    // change what runs. We read each member through `unknown` because use() is a trust boundary: a value can satisfy the type nominally yet present a non-callable member
+    // at runtime, which the spec requires we reject with a TypeError. The sync member is read only where the async one is null or undefined, as the platform reads
+    // them...a callable async member leaves the sync member untouched, and an async member that is anything else is refused rather than passed over.
     const asyncDisposeMethod: unknown = (value as Partial<AsyncDisposable>)[Symbol.asyncDispose];
-    const syncDisposeMethod: unknown = (value as Partial<Disposable>)[Symbol.dispose];
-    const disposeMethod = (typeof asyncDisposeMethod === "function") ? asyncDisposeMethod : syncDisposeMethod;
+    const fallsBack = (asyncDisposeMethod === null) || (typeof asyncDisposeMethod === "undefined");
+    const disposeMethod: unknown = fallsBack ? (value as Partial<Disposable>)[Symbol.dispose] : asyncDisposeMethod;
 
     if(typeof disposeMethod !== "function") {
 
@@ -98,7 +99,8 @@ export class AsyncDisposableStack implements InstanceType<typeof globalThis.Asyn
 
     const boundDispose = disposeMethod as () => Promise<void> | void;
 
-    this.#disposers.push(() => boundDispose.call(value));
+    // What a sync member returns is not awaited, as on the platform: a sync disposal is complete when it returns.
+    this.#disposers.push(fallsBack ? (): void => void boundDispose.call(value) : (): Promise<void> | void => boundDispose.call(value));
 
     return value;
   }

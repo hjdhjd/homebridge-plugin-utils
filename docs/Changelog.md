@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.9.2 (2026-11-30)
+  * Housekeeping.
+
 ## 2.9.1 (2026-11-28)
   * Fix: the `AsyncDisposableStack` that `homebridge-plugin-utils/polyfills` installs on Node 22 picks a resource's disposal method exactly as Node's own does...an async disposer is taken without reading the sync one, an async disposer that isn't a function is refused rather than skipped, and what a sync disposer returns is no longer waited on.
   * Housekeeping.

@@ -1053,22 +1053,32 @@ describe("MdnsBrowser - interfaces", () => {
     assert.deepEqual(socket.joinAttempts, [ "192.0.2.1", "192.0.2.2" ], "the loopback and the IPv6 link are not even tried");
   });
 
-  test("B25: the links are read afresh at each query, so one that appears is joined and one that vanishes is dropped", async () => {
+  test("B25: the links are read afresh at each query, so one that appears is joined, one that vanishes is forgotten without a drop, and its return is joined",
+    async () => {
 
-    let addresses: readonly string[] = ["192.0.2.1"];
-    const { clock, socket } = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })() });
+      const log = capturingLog();
+      let addresses: readonly string[] = ["192.0.2.1"];
+      const { clock, socket } = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })(), log });
 
-    assert.deepEqual(socket.memberships, ["192.0.2.1"]);
+      assert.deepEqual(socket.memberships, ["192.0.2.1"]);
 
-    // The query at 1020 ms is long before the first poll tick, so what joins the second link is the query's own refresh.
-    addresses = [ "192.0.2.1", "192.0.2.2" ];
-    clock.advance(1020 - clock.now());
-    assert.deepEqual(socket.memberships, [ "192.0.2.1", "192.0.2.2" ]);
+      // The first query is long before the first poll tick, so what joins the second link is the query's own refresh.
+      addresses = [ "192.0.2.1", "192.0.2.2" ];
+      assert.deepEqual(sentAt(clock, socket, 20, "the first query").map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.2" ]);
+      assert.deepEqual(socket.memberships, [ "192.0.2.1", "192.0.2.2" ]);
 
-    addresses = ["192.0.2.2"];
-    clock.advance(3020 - clock.now());
-    assert.deepEqual(socket.memberships, ["192.0.2.2"]);
-  });
+      // A link that vanishes is asked on no longer, and its membership stays with the kernel rather than being dropped under a designation that may name nothing.
+      addresses = ["192.0.2.1"];
+      assert.deepEqual(sentAt(clock, socket, 1020, "the query after the link vanished").map((send) => send.interfaceAddress), ["192.0.2.1"]);
+      assert.deepEqual(socket.memberships, [ "192.0.2.1", "192.0.2.2" ]);
+
+      // On its return the kernel answers that the socket already holds the group there, which is the state the join asks for, so the link is asked on again and
+      // nothing is warned.
+      addresses = [ "192.0.2.1", "192.0.2.2" ];
+      assert.deepEqual(sentAt(clock, socket, 3020, "the query after the link returned").map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.2" ]);
+      assert.deepEqual(socket.joinAttempts, [ "192.0.2.1", "192.0.2.2", "192.0.2.2" ]);
+      assert.equal(logCount(log.entries, "warn", "Could not join"), 0);
+    });
 
   test("B26: every packet goes out once per link with that link set, a refused join is warned once an episode, and so is having no link at all", async () => {
 
@@ -1091,19 +1101,19 @@ describe("MdnsBrowser - interfaces", () => {
     refusing.emitListening();
     await settle();
     assert.deepEqual(refusing.memberships, ["192.0.2.1"]);
-    assert.equal(logCount(log.entries, "warn", "Could not join the mDNS group on 192.0.2.9"), 1);
+    assert.equal(logCount(log.entries, "warn", "Could not join the IPv4 mDNS group on en1 for _esphomelib._tcp.local"), 1);
 
     // The join is tried again at the next query, because the usual reasons one fails clear on their own; the warning is not written again for the same episode.
     clock2.advance(20);
     assert.equal(refusing.joinAttempts.filter((address) => address === "192.0.2.9").length, 2);
-    assert.equal(logCount(log.entries, "warn", "Could not join the mDNS group on 192.0.2.9"), 1);
+    assert.equal(logCount(log.entries, "warn", "Could not join the IPv4 mDNS group on en1 for _esphomelib._tcp.local"), 1);
 
     // A link that goes away is forgotten, so its return is a fresh episode and says so once.
     addresses = ["192.0.2.1"];
     clock2.advance(1000);
     addresses = [ "192.0.2.1", "192.0.2.9" ];
     clock2.advance(2000);
-    assert.equal(logCount(log.entries, "warn", "Could not join the mDNS group on 192.0.2.9"), 2);
+    assert.equal(logCount(log.entries, "warn", "Could not join the IPv4 mDNS group on en1 for _esphomelib._tcp.local"), 2);
     browser.abort();
 
     const quietLog = capturingLog();
@@ -1200,7 +1210,30 @@ describe("MdnsBrowser - interfaces", () => {
     assert.deepEqual(browse.map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.5" ]);
   });
 
-  test("V1: an IPv6 browser joins its group on each link-local interface by name, asks there, and drops the link that goes away", async () => {
+  test("B41: an interface holding two addresses is one link, joined once and asked on once, with nothing warned", async () => {
+
+    const log = capturingLog();
+    const { clock, socket } = await makeBrowser({ interfaces: fixedInterfaces({ ipv4: [[ "192.0.2.1", "169.254.1.1" ]] }), log });
+
+    assert.deepEqual(socket.joinAttempts, ["192.0.2.1"]);
+    assert.deepEqual(sentAt(clock, socket, 20, "the first query").map((send) => send.interfaceAddress), ["192.0.2.1"]);
+    assert.equal(logCount(log.entries, "warn", "Could not join"), 0);
+  });
+
+  test("B42: an interface that answers to a new address stays joined and is asked on through that address, with no join and nothing warned", async () => {
+
+    const log = capturingLog();
+    let addresses: readonly string[] = ["192.0.2.1"];
+    const { clock, socket } = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })(), log });
+
+    // The kernel keeps the membership on the interface whatever address it answers to, so only the address each send names follows the change.
+    addresses = ["192.0.2.7"];
+    assert.deepEqual(sentAt(clock, socket, 20, "the query after the address changed").map((send) => send.interfaceAddress), ["192.0.2.7"]);
+    assert.deepEqual(socket.joinAttempts, ["192.0.2.1"]);
+    assert.equal(logCount(log.entries, "warn", "Could not join"), 0);
+  });
+
+  test("V1: an IPv6 browser joins its group on each link-local interface by name, asks there, and forgets the link that goes away", async () => {
 
     let addresses: readonly string[] = [ "fe80::1", "fe80::2" ];
     const links = (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: ["192.0.2.9"], ipv6: addresses })();
@@ -1218,10 +1251,10 @@ describe("MdnsBrowser - interfaces", () => {
     assert.deepEqual(first.map((send) => send.interfaceAddress), [ "::%en0", "::%en1" ]);
     assert.equal(expectAt(first, 0, "the first copy").datagram.equals(expectAt(first, 1, "the second copy").datagram), true);
 
-    // A link that goes away is dropped under the designation its join was made with, and the survivor keeps the interface it was already named by.
+    // A link that goes away is asked on no longer and its membership stays with the kernel, and the survivor keeps the interface it was already named by.
     addresses = ["fe80::1"];
-    clock.advance(1020 - clock.now());
-    assert.deepEqual(socket.memberships, ["::%en0"]);
+    assert.deepEqual(sentAt(clock, socket, 1020, "the query after the link went away").map((send) => send.interfaceAddress), ["::%en0"]);
+    assert.deepEqual(socket.memberships, [ "::%en0", "::%en1" ]);
   });
 });
 

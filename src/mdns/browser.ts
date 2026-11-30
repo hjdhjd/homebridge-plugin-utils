@@ -69,7 +69,8 @@
 import { DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT, buildMdnsQuery, dnsNameKey, dnsNamesEqual, dnsRecordType, formatDnsName,
   isServiceTypeName, parseDnsMessage, parseDnsName } from "./message.ts";
 import type { DnsName, DnsQuestion, DnsRecord, DnsRecordKind, DnsSrvRecord, DnsTxtRecord } from "./message.ts";
-import { HbpuAbortError, assertPositiveFinite, composeSignals, exponentialBackoff, formatErrorMessage, membershipDelta, onAbort, sameEntries } from "../util.ts";
+import { HbpuAbortError, assertPositiveFinite, composeSignals, exponentialBackoff, formatErrorMessage, hasErrorCode, membershipDelta, onAbort,
+  sameEntries } from "../util.ts";
 import type { HomebridgePluginLogging, Nullable } from "../util.ts";
 import { isLinkLocal, zoneOf } from "./address.ts";
 import type { Clock } from "../clock.ts";
@@ -150,12 +151,13 @@ interface FamilyProfile {
   readonly link: (entry: NetworkInterfaceInfo, name: string) => Nullable<string>;
 }
 
-/* The two families, each RFC 6762 section 3's group and RFC 6762 section 20's own logical segment. An IPv4 link is named to the socket by its address. An
- * IPv6 link is named by its interface, in the scoped-wildcard form Node accepts for a membership, a drop, and the multicast interface alike - a bare link-local
- * address joins but cannot drop - and only a link-local interface is a link: a global or unique-local address is never a multicast link, and its entry carries
- * a scope id of zero. Several link-local addresses on one interface name the same link, and the refresh keeps one membership for it. Each link predicate tests
- * an interface entry against its own row's `family`, so a family's platform spelling is written here once and the warning about a lost socket reads that same
- * field; the rows are in hand long before any predicate runs, which is what lets one read the other.
+/* The two families, each RFC 6762 section 3's group and RFC 6762 section 20's own logical segment. An IPv4 link is named to the socket by an address its
+ * interface holds, the only form Node's IPv4 membership and multicast-interface calls take. An IPv6 link is named by its interface, in the scoped-wildcard form
+ * Node accepts for a membership, a drop, and the multicast interface alike - a bare link-local address joins but cannot drop - and only a link-local interface
+ * is a link: a global or unique-local address is never a multicast link, and its entry carries a scope id of zero. Whatever names it, a link is its interface:
+ * several addresses on one interface are one link, and the refresh keeps one membership for it. Each link predicate tests an interface entry against its own
+ * row's `family`, so a family's platform spelling is written here once and the warnings about a lost socket and a refused join read that same field; the rows
+ * are in hand long before any predicate runs, which is what lets one read the other.
  */
 const MDNS_FAMILY: Readonly<Record<IpFamily, FamilyProfile>> = {
 
@@ -166,17 +168,27 @@ const MDNS_FAMILY: Readonly<Record<IpFamily, FamilyProfile>> = {
       (entry.scopeid !== 0)) ? "::%" + name : null }
 };
 
-/* One served family's socket and everything that belongs to that socket alone: the family's row, what this socket has done about each link designation that
- * family answers for, whether it has come up, the resolvers its own close settles, and the socket itself. `listening` exists because a membership added before
- * the socket is bound would bind it to an ephemeral port, so a refresh reconciles only the sockets that have come up.
+/* One served family's socket and everything that belongs to that socket alone: the family's row, what this socket has done about each interface that family
+ * answers for, keyed by the interface's name, whether it has come up, the resolvers its own close settles, and the socket itself. `listening` exists because a
+ * membership added before the socket is bound would bind it to an ephemeral port, so a refresh reconciles only the sockets that have come up.
  */
 interface FamilySocket {
 
   readonly closed: PromiseWithResolvers<void>;
   readonly family: FamilyProfile;
-  readonly interfaces: Map<string, "joined" | "refused">;
+  readonly interfaces: Map<string, LinkMembership>;
   listening: boolean;
   readonly socket: MdnsSocket;
+}
+
+/* What one socket has done about one interface: whether the group is joined there, and the designation the socket names the interface by as of the last
+ * refresh, which is what each send sets as the multicast interface. An IPv4 designation is an address, so it follows the interface to whatever address it holds
+ * now while the membership, which the kernel keeps per interface, stays where it is.
+ */
+interface LinkMembership {
+
+  readonly link: string;
+  readonly state: "joined" | "refused";
 }
 
 // What one refresh joined through one socket: the socket and the links this call moved into its group, which are the links that have not yet heard the browse
@@ -1117,7 +1129,7 @@ export class MdnsBrowser implements MdnsBrowserLike {
 
     const links: string[] = [];
 
-    for(const [ link, state ] of entry.interfaces) {
+    for(const { link, state } of entry.interfaces.values()) {
 
       if(state === "joined") {
 
@@ -1177,57 +1189,55 @@ export class MdnsBrowser implements MdnsBrowserLike {
     return refreshed;
   }
 
-  /* One socket's memberships, reconciled against the links its own family answers for: join what is new or still refused, drop what has gone, and forget a
-   * vanished link entirely so its return warns afresh. A refusal is warned once per episode and retried at every query, because the usual causes - a link that
-   * is up but not yet configured, a transient routing state - clear on their own and a line per query would be noise.
+  /* One socket's memberships, reconciled against the links its own family answers for, each keyed by its interface because the kernel keeps a membership per
+   * interface: join what is new or still refused, follow a joined link to whatever designation its interface answers to now, and forget a link that has gone
+   * so its return warns afresh.
+   *
+   * A link that has gone is forgotten without a drop, because nothing is left that names its interface to the kernel for certain: an IPv4 drop would name an
+   * address the interface no longer holds and an IPv6 drop an interface that may no longer exist, and a kernel that cannot place the interface a drop names
+   * can read it as naming none and drop the socket's first membership of the group, which can be another link's. The membership left behind costs nothing: the
+   * socket's close releases it, and if the link returns, the join is answered with the kernel's report that the socket already holds the group there.
+   *
+   * That report is the state the join asks for, so it reads as joined. Any other refusal is warned once per episode and retried at every refresh, because the
+   * usual causes - a link that is up but not yet configured, a transient routing state - clear on their own and a line per query would be noise.
    *
    * @returns The links this call moved into the group through this socket.
    */
   #refreshSocket(entry: FamilySocket, interfaces: NodeJS.Dict<NetworkInterfaceInfo[]>): string[] {
 
-    const present: string[] = [];
+    const present = new Map<string, string>();
 
     for(const [ name, infos ] of Object.entries(interfaces)) {
 
       // `NodeJS.Dict` types every value optional, and the profile answers which of the entries are links of this socket's family and how each one of them is
-      // named to the socket.
+      // named to the socket. The first entry that answers names the interface's one link.
       for(const info of infos ?? []) {
 
         const link = entry.family.link(info, name);
 
-        if((link === null) || present.includes(link)) {
+        if(link !== null) {
 
-          continue;
+          present.set(name, link);
+
+          break;
         }
-
-        present.push(link);
       }
     }
 
-    const { toRemove } = membershipDelta(present, [...entry.interfaces.keys()]);
+    for(const name of membershipDelta([...present.keys()], [...entry.interfaces.keys()]).toRemove) {
+
+      entry.interfaces.delete(name);
+    }
+
     const joined: string[] = [];
 
-    for(const link of toRemove) {
+    for(const [ name, link ] of present) {
 
-      if(entry.interfaces.get(link) === "joined") {
-
-        try {
-
-          entry.socket.dropMembership(entry.family.group, link);
-        } catch(error: unknown) {
-
-          this.#log.debug("mDNS membership drop on %s failed: %s", link, formatErrorMessage(error));
-        }
-      }
-
-      entry.interfaces.delete(link);
-    }
-
-    for(const link of present) {
-
-      const state = entry.interfaces.get(link);
+      const state = entry.interfaces.get(name)?.state;
 
       if(state === "joined") {
+
+        entry.interfaces.set(name, { link, state });
 
         continue;
       }
@@ -1235,17 +1245,24 @@ export class MdnsBrowser implements MdnsBrowserLike {
       try {
 
         entry.socket.addMembership(entry.family.group, link);
-        entry.interfaces.set(link, "joined");
-        joined.push(link);
       } catch(error: unknown) {
 
-        if(state !== "refused") {
+        if(!hasErrorCode(error, "EADDRINUSE")) {
 
-          this.#log.warn("Could not join the mDNS group on %s (%s): %s.", link, formatDnsName(this.#serviceName), formatErrorMessage(error));
+          if(state !== "refused") {
+
+            this.#log.warn("Could not join the %s mDNS group on %s for %s: %s.", entry.family.family, name, formatDnsName(this.#serviceName),
+              formatErrorMessage(error));
+          }
+
+          entry.interfaces.set(name, { link, state: "refused" });
+
+          continue;
         }
-
-        entry.interfaces.set(link, "refused");
       }
+
+      entry.interfaces.set(name, { link, state: "joined" });
+      joined.push(link);
     }
 
     return joined;
@@ -1839,7 +1856,7 @@ export class MdnsBrowser implements MdnsBrowserLike {
 
       try {
 
-        for(const [ link, state ] of entry.interfaces) {
+        for(const { link, state } of entry.interfaces.values()) {
 
           if(state === "joined") {
 

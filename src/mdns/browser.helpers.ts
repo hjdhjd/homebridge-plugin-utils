@@ -132,6 +132,13 @@ export class TestMdnsSocket implements MdnsSocket {
       throw new Error("addMembership: the group " + group + " cannot be joined on " + link + ".");
     }
 
+    // A second join on a link the socket already holds is answered the way the kernel answers it, which is what a row that never dropped a link reads on its
+    // return.
+    if(this.memberships.includes(link)) {
+
+      throw Object.assign(new Error("addMembership EADDRINUSE"), { code: "EADDRINUSE" });
+    }
+
     this.memberships.push(link);
   }
 
@@ -320,24 +327,27 @@ export class TestMdnsSocketFactory {
   };
 }
 
+// One IPv4 position of an interface source a row builds: the address its interface holds, or the several it holds, in order.
+type FixedIpv4Link = string | readonly string[];
+
 /**
  * An interface source answering the addresses a row names, each family's list indexed by the link it sits on: index `i` is the link `en<i>`, carrying that
  * index's IPv4 address when the row named one and that index's IPv6 link-local address, with scope id `i + 1`, when it named one, so a row that names both
- * describes a host whose link answers on both families. The first IPv6 link also carries the global `2001:db8::1`, which is no multicast link and would name
- * the same designation anyway.
+ * describes a host whose link answers on both families. An IPv4 index may name several addresses, in order, for an interface that holds more than one. The
+ * first IPv6 link also carries the global `2001:db8::1`, which is no multicast link and would name the same designation anyway.
  *
  * Two entries stand beside them for the filters to reject, whatever a row names. `lo0` is the loopback: an IPv4 address, the IPv6 loopback whose scope id is
  * zero, and an internal link-local address whose scope id is one, which only the internal test rejects. `utun0` carries a unique-local IPv6 address whose scope
  * id is zero and which is not internal, so it is a link of neither family - the IPv4 filter rejects it on its family and the IPv6 filter on its scope id.
  *
  * @param addresses        - The links the host is to report.
- * @param addresses.ipv4   - The IPv4 addresses, in order. An address's position names the link it sits on, so a row that drops one leaves every survivor on the
- *                           link it was already named by. Defaults to none.
+ * @param addresses.ipv4   - The IPv4 addresses, in order, each position one address or the several an interface holds. A position names the link it sits on,
+ *                           so a row that drops one leaves every survivor on the link it was already named by. Defaults to none.
  * @param addresses.ipv6   - The IPv6 link-local addresses, in order, read the same way. Defaults to none.
  *
  * @returns The source, ready to be handed to a browser.
  */
-export function fixedInterfaces({ ipv4 = [], ipv6 = [] }: { readonly ipv4?: readonly string[]; readonly ipv6?: readonly string[] }): MdnsInterfaceSource {
+export function fixedInterfaces({ ipv4 = [], ipv6 = [] }: { readonly ipv4?: readonly FixedIpv4Link[]; readonly ipv6?: readonly string[] }): MdnsInterfaceSource {
 
   return (): NodeJS.Dict<NetworkInterfaceInfo[]> => {
 
@@ -359,9 +369,9 @@ export function fixedInterfaces({ ipv4 = [], ipv6 = [] }: { readonly ipv4?: read
       const v4 = ipv4[index];
       const v6 = ipv6[index];
 
-      if(v4 !== undefined) {
+      for(const address of (v4 === undefined) ? [] : [v4].flat()) {
 
-        entries.push({ address: v4, cidr: v4 + "/24", family: "IPv4", internal: false, mac, netmask: "255.255.255.0" });
+        entries.push({ address, cidr: address + "/24", family: "IPv4", internal: false, mac, netmask: "255.255.255.0" });
       }
 
       if(v6 !== undefined) {

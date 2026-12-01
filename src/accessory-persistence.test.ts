@@ -254,6 +254,18 @@ describe("AccessoryPersistence", () => {
     assert.equal(unregistrations(api).length, 1, "a removal with nothing on the bridge must make no call");
   });
 
+  test("unregistering hands Homebridge an accessory the plugin named twice only once, in the order it was first named", () => {
+
+    const { api, persistence } = setup();
+    const first = createAccessory(api, { name: "first" });
+    const second = createAccessory(api, { name: "second" });
+
+    persistence.unregister([ first, second, first ]);
+
+    assert.deepEqual(unregistrations(api), [{ accessories: [ first, second ], kind: "unregister", platformName: "TestPlatform", pluginIdentifier: "homebridge-test" }],
+      "a repeated accessory must reach Homebridge once, because HAP refuses to remove an accessory its bridge no longer holds");
+  });
+
   test("a mark that arrives after an accessory's removal is left out of the save", () => {
 
     const { api, clock, persistence } = setup();

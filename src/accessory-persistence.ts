@@ -228,8 +228,8 @@ export class AccessoryPersistence {
 
   /**
    * Unregister accessories from Homebridge, dropping any pending save for them first, so no save can return them to the cache. A plugin removes accessories through
-   * this rather than through the API directly. Only the accessories the bridge holds are handed to Homebridge, and with none there is no call; removing an accessory
-   * published outside the bridge from HomeKit is the user's act in the Home app.
+   * this rather than through the API directly. Only the accessories the bridge holds are handed to Homebridge, each once however often the list names it, and with
+   * none there is no call; removing an accessory published outside the bridge from HomeKit is the user's act in the Home app.
    *
    * Remove accessories once Homebridge has finished launching, never from inside `configureAccessory`: Homebridge places a restored accessory on its bridge only after
    * that call returns, so a removal there is ignored, and the accessory stays cached and joins the bridge as usual.
@@ -243,7 +243,9 @@ export class AccessoryPersistence {
       this.#pending.delete(accessory);
     }
 
-    const bridged = accessories.filter(isBridged);
+    // Homebridge is handed each accessory once, however often the plugin named it: HAP removes an accessory from the bridge on its first mention and refuses the
+    // second as an accessory the bridge does not hold, a throw that would end the removal partway through the list.
+    const bridged = [...new Set(accessories)].filter(isBridged);
 
     if(!bridged.length) {
 

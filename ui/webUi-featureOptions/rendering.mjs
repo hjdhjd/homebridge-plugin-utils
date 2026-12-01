@@ -21,6 +21,10 @@ import { createSvgElement } from "../webUi-svg.mjs";
  *   - {@link applyRowState} - the single writer for every state-dependent attribute of a row (tri-state, value-input state, label color, visibility, dependency
  *     badge), derived from the projection entry. The construction path and the per-mutation update walk both call it, so a freshly-built row and a re-derived row run
  *     identical code - no derived attribute can be set on one path and forgotten on the other. This is what makes the row DOM a pure function of the projection.
+ *   - {@link optionTable} - builds the block a category's table declaration lays its options out in, each column the option's own row element, and applies its
+ *     initial layout via {@link applyTableState}.
+ *   - {@link applyTableState} - the writer for what a table adds to its rows: which row each member sits on, the leading row labels, the row count, the
+ *     description lines and the block's own visibility and dress. It runs after the row writer, which owns every column's state as it owns any row's.
  *   - {@link controlValueText} - reads what a row's value control currently holds, in the form storing it would take, a forced member as its own selection
  *     rather than its tick. The single answer to that question, shared by the transitions below and by the view's abandonment check, so no caller has to know
  *     which controls answer to `.value` and which compose theirs from parts.
@@ -88,9 +92,9 @@ export const categoryShell = ({ category, scopeKind }) => {
  *   - **Secret value options**: the same stack, with the masked field and its reveal toggle sharing a horizontal wrapper so the control sits beside the field rather
  *     than beneath it. An option that declares no secret gets neither the wrapper nor the toggle, so the unflagged row's shape is exactly the one described above.
  *   - **Choice options**: the same stack with a picker in place of the field - either a `<select>` that takes its width from its own widest member, or a
- *     `<fieldset>` of radio buttons, whichever the option's declaration settles on. Its members come from the projection, which resolves whatever the catalog
+ *     group of radio buttons, whichever the option's declaration settles on. Its members come from the projection, which resolves whatever the catalog
  *     declared - an inline list, or a list a plugin's source derives from the device in view.
- *   - **Multiple-choice options**: the same stack with a `<fieldset>` of checkboxes, one per member, laid out as a wrapping row.
+ *   - **Multiple-choice options**: the same stack with a group of checkboxes, one per member, laid out as a wrapping row.
  *   - **Free-form list options**: the same stack with an editor holding one removable entry per value plus the field the next one is typed into. It edits itself
  *     through its own gestures and reports the result the way a text field does, with one `change` event carrying the whole value.
  *
@@ -114,19 +118,17 @@ export const categoryShell = ({ category, scopeKind }) => {
  */
 export const optionRow = ({ armed = false, deviceId, entry, scopeKind }) => {
 
-  const { expandedName, isGrouped, option } = entry;
-  const valueCentric = option.defaultValue !== undefined;
-  const classes = [ "fo-option-row", ...(isGrouped ? ["grouped-option"] : []) ];
-
-  const row = createElement("div", { classList: classes, id: "row-" + expandedName });
+  const { expandedName, option } = entry;
+  const row = createElement("div", { classList: rowClasses(entry), id: "row-" + expandedName });
 
   // The content cell stacks the label and, for a value-centric option, its value-input directly beneath it. The label always reads at full width and the field sits
   // below at the declared inputSize width, so one layout serves both the compact and the descriptive case and no value-input ever occupies a shared right-hand column.
+  // The projection carries a default text for exactly the value-centric options, so its presence is the one answer to whether the row edits a value.
   const content = [createLabel({ entry, expandedName })];
 
-  if(valueCentric) {
+  if(entry.defaultText !== undefined) {
 
-    content.push(createValueControl({ option }));
+    content.push(createValueControl({ expandedName, option }));
   }
 
   row.appendChild(createCheckbox({ deviceId, expandedName, option }));
@@ -225,6 +227,166 @@ export const applyRowState = ({ armed = false, entry, row, scopeKind }) => {
     }
   }
 };
+
+/**
+ * Build one option table: the block a category's table declaration lays its options out in, standing in the category's rows where the first of its options would
+ * otherwise render.
+ *
+ * The block holds the table's caption, the grid, and one description line per column beneath it, the column's heading first. The grid's leading column carries the
+ * row heading and one label per row, which is the visible text a user reads each row by and is hidden from assistive tech, since each cell carries its row's text
+ * as its own name. Every further column is the option's own row element - the id, the classes and the enable checkbox an ordinary row carries, plus the column
+ * class - holding a header with the checkbox and the column's heading, then the option's choice group, one member per row. A column is always a group, whatever an
+ * ordinary row would offer a single choice as, because each cell is a member and a dropdown has none to place. Being the row element is what lets the row writer,
+ * the change handler and the update walk serve a column through the paths they serve every row through.
+ *
+ * The columns are the table's options the projection carries, in the table's order, so an option the page does not offer here has no column at all. The builder ends
+ * by running {@link applyTableState}, as {@link optionRow} ends by running {@link applyRowState}: a category's first expand builds its rows with no projection walk
+ * after it, so a table has to arrive laid out from its first render.
+ *
+ * @param {Object} args
+ * @param {string | null} args.armedOption - The store's armed option, so a column whose option is armed renders armed as its row would.
+ * @param {import("./state.mjs").Catalog} args.catalog - The catalog index, whose table registry pairs each column with the option it lays out.
+ * @param {string | null} args.deviceId - The currently-selected device's serial, or null for the global view.
+ * @param {readonly import("./selectors.mjs").ProjectionEntry[]} args.entries - The category's projection entries, the entries of the table's options among them.
+ * @param {"controller" | "device" | "global"} args.scopeKind - The view's presented scope, from the projection's `viewScope`.
+ * @param {import("../featureOptions.js").FeatureOptionTable} args.table - The table's declaration.
+ * @returns {HTMLDivElement} The table block, ready for insertion into the category's rows container.
+ */
+export const optionTable = ({ armedOption, catalog, deviceId, entries, scopeKind, table }) => {
+
+  const columns = table.columns.flatMap((column) => entries.filter((entry) => catalog.tableColumns[entry.expandedName.toLowerCase()]?.column === column)
+    .map((entry) => ({ column, entry })));
+  const captionId = "caption-" + columns[0].entry.expandedName;
+  const head = createElement("div", { classList: ["fo-table-head"] }, [table.rowLabel]);
+  const rowLabels = createElement("div", { "aria-hidden": "true", classList: ["fo-table-rowlabels"] }, [head]);
+  const columnElements = columns.map(({ column, entry }) => tableColumn({ armed: armedOption === entry.expandedName, column, deviceId, entry, scopeKind }));
+  const grid = createElement("div", { "aria-labelledby": captionId, classList: ["fo-option-table"], role: "group" }, [ rowLabels, ...columnElements ]);
+  const lines = columns.map(({ column, entry }) => createElement("p", { classList: ["fo-table-description"], id: descriptionId(entry.expandedName) }, [
+    createElement("strong", {}, [column.label + ":"]), " " + entry.description ]));
+  const caption = createElement("div", { classList: ["fo-table-caption"], id: captionId }, [table.description]);
+  const scroll = createElement("div", { classList: ["fo-table-scroll"] }, [grid]);
+  const body = createElement("div", { classList: ["fo-table-body"] }, [ caption, scroll, createElement("div", { classList: ["fo-table-descriptions"] }, lines) ]);
+  const block = createElement("div", { classList: ["fo-option-table-block"] }, [body]);
+
+  applyTableState({ block, entries: columns.map(({ entry }) => entry) });
+
+  return block;
+};
+
+/**
+ * Apply what a table adds to its columns' own state, from the projection. The row writer owns everything a column shares with a row, so this runs after it - from
+ * {@link optionTable} at construction, and after the rows in the view's update walk - and places what that writer has just written.
+ *
+ * What it derives:
+ *
+ *   - **The rows** - every member of the columns the projection carries, shown or hidden, in the order the columns first offer it (one list, for columns sharing
+ *     an inline declaration), then each column's unknown members in column order, a member matching a row as {@link selectValues} matches a stored value, by its
+ *     case-folded value. Each member goes on its row, so a row a column does not offer leaves that column's cell empty, and a stored value only one column holds is
+ *     ticked in that column alone. The leading column takes one label per row, an appended row's label wearing the unknown member's class and title, since the
+ *     member's own text is hidden in its cell. The row count goes on the grid as a custom property the skin's row template reads.
+ *   - **Visibility** - each description line shows exactly while its column does, a column whose option is absent from the projection hides, since it has no
+ *     members to place, and the block hides when no column shows.
+ *   - **The grouped dress** - the block wears it when every column the projection carries is a grouped option's, the one case in which the whole table reads as
+ *     subordinate to a parent. A column wears none of a row's grouped dress itself.
+ *
+ * @param {Object} args
+ * @param {HTMLDivElement} args.block - The table block, as {@link optionTable} built it.
+ * @param {readonly import("./selectors.mjs").ProjectionEntry[]} args.entries - The projection entries to find the table's options among, a category's whole list
+ *        as readily as the table's own.
+ */
+export const applyTableState = ({ block, entries }) => {
+
+  const byName = new Map(entries.map((entry) => [ entry.expandedName, entry ]));
+  const columns = [...block.querySelectorAll(".fo-table-column")].map((element) => ({ element, entry: byName.get(element.querySelector(".fo-option-checkbox").id) }));
+  const present = columns.flatMap(({ entry }) => (entry ? [entry] : []));
+  const rows = tableRows(present);
+
+  for(const { element, entry } of columns) {
+
+    if(!entry) {
+
+      element.classList.add("fo-hidden");
+
+      continue;
+    }
+
+    // The cells pair with the members positionally, which the row writer guarantees: it rebuilds a group whose members say anything other than the projection's.
+    const cells = element.querySelectorAll(".fo-choice");
+
+    for(const [ index, member ] of entry.choices.entries()) {
+
+      cells[index].style.gridRow = String(rows.get(member.value.toLowerCase()).index + 1);
+    }
+  }
+
+  // The row labels are rebuilt only when one says something other than its row, in its text or its unknown mark, compared by value as the group writers compare
+  // their members. A walk that moves no row then leaves every label node in place, and with it a selection inside a label or the title a pointer rests on.
+  const rowLabels = block.querySelector(".fo-table-rowlabels");
+  const rendered = [...rowLabels.querySelectorAll(".fo-table-rowlabel")];
+  const wanted = [...rows.values()];
+
+  if((rendered.length !== wanted.length) || !wanted.every((row, index) => (rendered[index].textContent === row.label) &&
+    (rendered[index].classList.contains("fo-choice-unknown") === row.unknown))) {
+
+    rowLabels.replaceChildren(rowLabels.firstElementChild, ...wanted.map(createRowLabel));
+  }
+
+  block.querySelector(".fo-option-table").style.setProperty("--fo-table-rows", String(rows.size));
+
+  // The description lines pair with the columns positionally, since the builder lays the lines out from the same list it lays the columns out from.
+  for(const [ index, line ] of [...block.querySelectorAll(".fo-table-description")].entries()) {
+
+    line.classList.toggle("fo-hidden", !columns[index].entry?.visible);
+  }
+
+  block.classList.toggle("fo-hidden", !present.some((entry) => entry.visible));
+  block.classList.toggle("grouped-option", present.every((entry) => entry.isGrouped));
+};
+
+// Build one column of a table: the option's row element, carrying the row's id, its classes and the checkbox an ordinary row carries, laid out as a header above
+// the option's choice group. The header is a label around the checkbox and the column's heading, so the heading toggles the option as a row's label does, and the
+// heading wears the label class the row writer colors by scope. The column's description line sits beneath the grid rather than inside the column, so the group
+// names that line as its description and assistive tech reads it with the column. As optionRow does, it ends by applying the row's state through the one row
+// writer.
+const tableColumn = ({ armed, column, deviceId, entry, scopeKind }) => {
+
+  const { expandedName, option } = entry;
+  const heading = createElement("span", { classList: ["fo-option-label"], id: labelId(expandedName) }, [column.label]);
+  const head = createElement("label", { classList: ["fo-table-head"] }, [ createCheckbox({ deviceId, expandedName, option }), heading ]);
+  const element = createElement("div", { classList: [ ...rowClasses(entry), "fo-table-column" ], id: "row-" + expandedName }, [ head,
+    createChoiceGroup({ describedBy: descriptionId(expandedName), expandedName }) ]);
+
+  applyRowState({ armed, entry, row: element, scopeKind });
+
+  return element;
+};
+
+// The rows a table lays its members on, keyed by the case-folded value a member matches its row by and in the order applyTableState states: every offered member
+// as the columns first offer it, then the unknown members. Each row records its place, the label it reads by, and whether it stands for an unknown member.
+const tableRows = (entries) => {
+
+  const members = entries.flatMap((entry) => entry.choices);
+  const rows = new Map();
+
+  for(const member of [ ...members.filter((candidate) => !candidate.unknown), ...members.filter((candidate) => candidate.unknown) ]) {
+
+    const key = member.value.toLowerCase();
+
+    if(!rows.has(key)) {
+
+      rows.set(key, { index: rows.size, label: member.label, unknown: member.unknown });
+    }
+  }
+
+  return rows;
+};
+
+// Build one label of a table's leading column. A row standing for an unknown member wears that member's class and title, which its hidden cell text cannot show.
+const createRowLabel = (row) => createElement("div", {
+
+  classList: [ "fo-table-rowlabel", ...(row.unknown ? ["fo-choice-unknown"] : []) ],
+  ...(row.unknown ? { title: UNKNOWN_CHOICE_TITLE } : {})
+}, [row.label]);
 
 /**
  * The tri-state click-time state machine. Given the current DOM state of a clicked checkbox (post-browser-toggle) plus the projection entry, configuration index, and
@@ -445,12 +607,24 @@ const createCheckbox = ({ deviceId, expandedName, option }) => {
   return checkbox;
 };
 
+// The classes every element standing for an option carries, an ordinary row and a table's column alike: the row class the view finds it by, and the grouped
+// marker for an option a parent governs.
+const rowClasses = (entry) => [ "fo-option-row", ...(entry.isGrouped ? ["grouped-option"] : []) ];
+
+// The id of the element naming an option, which a choice group takes its accessible name from: a row's label, or the heading a table's column shows. An option
+// renders as a row or as a column, never as a row and a column at once, so the one id names whichever it is.
+const labelId = (expandedName) => "label-" + expandedName;
+
+// The id a table's description line carries for an option, which that option's column group names as its description.
+const descriptionId = (expandedName) => "description-" + expandedName;
+
 // Build the description label for an option. The `for` attribute connects it to the checkbox so native label-for click semantics work. The color class is applied
 // separately by {@link applyLabelColor} (via {@link applyRowState}) so the label's structure stays state-independent.
 const createLabel = ({ entry, expandedName }) => createElement("label", {
 
   classList: [ "fo-option-label", "user-select-none", "my-0", "py-0", "cursor-pointer" ],
-  for: expandedName
+  for: expandedName,
+  id: labelId(expandedName)
 }, [entry.description]);
 
 // Apply the label's scope-color class, replacing any color previously applied. The color classes are mutually exclusive, so we strip every one of them before adding
@@ -533,13 +707,13 @@ const RADIO_AUTOSELECT_MAX = 6;
 // Build the control a value-centric option is edited through, chosen by what the option declares. A picker offers a list - a group of checkboxes for several
 // choices, and for one choice whichever face {@link choicePresentation} settles on - and an option declaring no list keeps the free-text field, masked when it
 // holds a secret. Every branch returns an element carrying `fo-option-value`, which is the one class the view addresses the control by whatever fills the slot.
-// The skin's marker, `fo-field`, is stamped separately on the typed fields alone, since a group's fieldset and a list editor's wrapper are controls without being
+// The skin's marker, `fo-field`, is stamped separately on the typed fields alone, since a picker group and a list editor's wrapper are controls without being
 // fields.
-const createValueControl = ({ option }) => {
+const createValueControl = ({ expandedName, option }) => {
 
   if(option.choices !== undefined) {
 
-    return (option.multiple || (choicePresentation(option) === "radio")) ? createChoiceGroup() : createChoiceSelect();
+    return (option.multiple || (choicePresentation(option) === "radio")) ? createChoiceGroup({ expandedName }) : createChoiceSelect();
   }
 
   if(option.multiple) {
@@ -589,11 +763,20 @@ const createChoiceSelect = () => {
   return select;
 };
 
-// Build a picker group's fieldset. Pure and empty: every member comes from the projection's resolved list, written by {@link applyRowState}, which is also where
-// the members take their flavor - checkboxes for a multiple choice, radio buttons for a single one that reads as a group. The fieldset is what makes them one
-// control rather than several - the class the view finds and the lock addresses, beside the class the skin lays out as a wrapping row. It carries the view's marker
-// alone, since a fieldset is a control without being a field and its members follow `color-scheme` on their own.
-const createChoiceGroup = () => createElement("fieldset", { classList: [ "fo-option-value", "fo-choice-group" ] });
+/* Build a picker group. Pure and empty: every member comes from the projection's resolved list, written by {@link applyRowState}, which is also where the members
+ * take their flavor - checkboxes for a multiple choice, radio buttons for a single one that reads as a group. The group is what makes them one control rather than
+ * several - the class the view finds and the lock addresses, beside the class the skin lays out as a wrapping row. It carries the view's marker alone, since a
+ * group is a control without being a field and its members follow `color-scheme` on their own. It takes its accessible name from the element naming its option,
+ * the row's label or the column's heading, so assistive tech announces which option a member belongs to wherever it renders.
+ *
+ * The group is a `div` carrying the group role rather than HTML's own element for grouping form controls. A column's group lays its members on its table's rows
+ * as a subgrid, and that native element lays its contents out in an anonymous box of its own, which not every engine lets take part in the parent's grid: Chrome
+ * lays a column's cells on rows of the group's own, out of line with the row labels beside them. The role gives assistive tech the group the native element
+ * would have given it. A column's group also names its description line, which a table lays out apart from the column; a row's label is its description already,
+ * so a row's group names none.
+ */
+const createChoiceGroup = ({ describedBy, expandedName }) => createElement("div", { ...(describedBy ? { "aria-describedby": describedBy } : {}),
+  "aria-labelledby": labelId(expandedName), classList: [ "fo-option-value", "fo-choice-group" ], role: "group" });
 
 // Build one member of a dropdown. An unknown member - a stored value the list no longer offers - carries its own class and a title saying so, since it is on
 // screen to be seen and removed rather than to be chosen again.
@@ -743,17 +926,22 @@ const createRemoveGlyph = () => {
 /* Build one member of a picker group: a label wrapping its own input, so the text is part of the control's hit area without needing an id to pair them. Unknown
  * members are marked exactly as they are in a dropdown.
  *
- * One builder serves both flavors, since a member of a multiple choice and a member of a single one differ only in the input they wear and in the group name that
+ * One builder serves every flavor, since a member of a multiple choice and a member of a single one differ only in the input they wear and in the group name that
  * binds them. The name is what makes native exclusivity reach: the radios of one row share the option's expanded name, the radios of the row beneath carry their
  * own, and picking a member releases the one that was picked before. A checkbox expresses no such grouping and takes no name. The row's own
  * enable checkbox already answers to that same name, which costs nothing - exclusivity reaches same-type inputs alone, so a member can never release the box that
  * enabled the row. The member class sits on both flavors, since it is how the value read, the focus hand-off, and the lock all find what a group is made of.
+ *
+ * The member's text sits in an element of its own in every group. A table's column shows its members' text once, in the row labels beside it, so the skin hides
+ * the text visually there while it goes on naming the input for assistive tech - and because this one builder is how the row writer rebuilds a member, a member
+ * rebuilt inside a column comes back the same cell it was built as.
  */
 const createChoiceLabel = ({ member, name, type }) => createElement("label", {
 
   classList: [ "fo-choice", ...(member.unknown ? ["fo-choice-unknown"] : []) ],
   ...(member.unknown ? { title: UNKNOWN_CHOICE_TITLE } : {})
-}, [ createElement("input", { classList: ["fo-choice-checkbox"], ...((type === "radio") ? { name } : {}), type, value: member.value }), member.label ]);
+}, [ createElement("input", { classList: ["fo-choice-checkbox"], ...((type === "radio") ? { name } : {}), type, value: member.value }),
+  createElement("span", { classList: ["fo-choice-text"] }, [member.label]) ]);
 
 /**
  * Read the value a control currently holds, in the storage grammar. One of the functions that branch on control kind to read, write, or focus its value, and the
@@ -838,8 +1026,8 @@ const writeControlValue = ({ armed, control, entry }) => {
 
 /**
  * Hand focus to whatever part of a control the user would act in. One of the functions that branch on control kind to read, write, or focus its value, called
- * when an arming gesture opens a row and owes the user somewhere to go next. A group's focus belongs on its first enabled member, since the fieldset itself is
- * not focusable and a forced member stays locked in a live row, and a row with no control at all is a quiet no-op. The first such member serves both flavors: an
+ * when an arming gesture opens a row and owes the user somewhere to go next. A group's focus belongs on its first enabled member, since the group itself is
+ * not focusable and a forced member stays locked in a live row, and a row with no control at all is a quiet no-op. The first such member serves every flavor: an
  * armed group has nothing of its own checked, so there is no picked member for focus to prefer over it, and taking focus is not taking a choice - a radio is
  * selected by being operated, never by being focused.
  *

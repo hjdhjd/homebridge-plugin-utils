@@ -84,10 +84,14 @@ const buildOptionsSkinCss = () => [
 
   // Per-row subgrid inheriting the parent's column tracks. The checkbox top-aligns (align-items: start) so that on a multi-line label - or a value option whose field
   // stacks beneath the label - it sits beside the first line rather than floating against the vertical center of a tall cell.
-  ".fo-option-row { align-items: start; display: grid; gap: var(--fo-space-sm); grid-column: 1 / -1; " +
+  //
+  // A row rule reaches a row of the rows container itself, through the child combinator, because a table's column is an option's row element too and sits inside
+  // its table rather than in the container: the track span, the subgrid columns, the padding, and the hover tint belong to a row across the category and would pull
+  // a column out of its table. The hidden rule is the one left unscoped, since a column hides exactly when its row would.
+  ".fo-category-rows > .fo-option-row { align-items: start; display: grid; gap: var(--fo-space-sm); grid-column: 1 / -1; " +
     "grid-template-columns: subgrid; padding: var(--fo-space-xs) var(--fo-space-md); " +
     "transition: background-color var(--fo-transition-fast); }",
-  ".fo-option-row:hover { background-color: var(--fo-row-hover-bg); }",
+  ".fo-category-rows > .fo-option-row:hover { background-color: var(--fo-row-hover-bg); }",
   ".fo-option-row.fo-hidden { display: none !important; }",
 
   // While the table is busy - a controller's device list in flight - every row's inputs are disabled, and the rows dim to say so. The dim comes from
@@ -101,6 +105,14 @@ const buildOptionsSkinCss = () => [
   // on specificity and carries the default cursor across the whole row. The dim belongs to the row alone: the label already inherits it, and a second opacity here
   // would compound the two.
   ".fo-options-busy .fo-option-row .fo-option-label { cursor: default; }",
+
+  // A table dims part by part, each part once, so the whole of it reads as out of reach and nothing in it dims twice. A column is a row element, so the row's dim
+  // above reaches it as it reaches a row, and a column the parent badge dims inline renders as a row in that state does, the inline value standing in for the
+  // busy one. The caption, the row labels, and the description lines belong to no row, so they take the same dim here, and the block around them takes none,
+  // since a dim there would compound with every part inside it. A column's heading is a label wearing a pointer of its own, which the busy table drops as it
+  // drops a row label's.
+  ".fo-options-busy .fo-table-caption, .fo-options-busy .fo-table-rowlabels, .fo-options-busy .fo-table-descriptions { opacity: var(--fo-opacity-disabled); }",
+  ".fo-options-busy .fo-table-column > .fo-table-head { cursor: default; }",
 
   // The checkbox top-aligns with the row; this nudge re-centers it on the label's first line (half the line's leading), so a single-line row keeps the control optically
   // centered on its text while a multi-line or stacked row aligns the control to the first line.
@@ -290,10 +302,13 @@ const buildOptionsSkinCss = () => [
   // Status bar. Owns its outline via --fo-border-accent (see #optionsContainer) for a consistent border in both themes.
   "#featureStatusBar { border: 1px solid var(--fo-border-accent); box-shadow: none; }",
 
-  // Grouped-option visual indicator.
-  ".fo-option-row.grouped-option { background-color: var(--fo-accent-subtle); }",
-  ".fo-option-row.grouped-option .fo-option-content { padding-left: 1.25rem; position: relative; }",
-  ".fo-option-row.grouped-option .fo-option-content::before { content: \"\\21B3\"; position: absolute; left: var(--fo-space-xs); color: var(--fo-grouped-indicator); }",
+  // Grouped-option visual indicator. A row of the rows container wears it, and so does a table block whose every column is a grouped option's, its body taking the
+  // indent and the arrow a row's content cell takes from the same track. A column wears none of it, since the block already says what it would.
+  ".fo-category-rows > .fo-option-row.grouped-option, .fo-option-table-block.grouped-option { background-color: var(--fo-accent-subtle); }",
+  ".fo-category-rows > .fo-option-row.grouped-option .fo-option-content, .fo-option-table-block.grouped-option > .fo-table-body { padding-left: 1.25rem; " +
+    "position: relative; }",
+  ".fo-category-rows > .fo-option-row.grouped-option .fo-option-content::before, .fo-option-table-block.grouped-option > .fo-table-body::before { " +
+    "content: \"\\21B3\"; position: absolute; left: var(--fo-space-xs); color: var(--fo-grouped-indicator); }",
 
   // Dark-mode corrections for this view's own controls: the search field's surface, border, placeholder, and focus state, and the status bar's muted text. Each
   // needs treatment beyond what the tokens express on their own.
@@ -309,7 +324,7 @@ const buildOptionsSkinCss = () => [
    * outranks the native `color-scheme` rendering - so a field left alone renders white on the dark surface while the search field beside it renders dark.
    *
    * The marker names what the treatment is for, a field, which is why the class the view finds a control by is deliberately not the skin's key: a control the view
-   * finds is not always a field. A picker group is a fieldset around native inputs and a list editor is a wrapper around its entries, and either one keyed into
+   * finds is not always a field. A picker group is a box around native inputs and a list editor is a wrapper around its entries, and either one keyed into
    * this treatment would paint a field's surface across the whole of itself as a hard-edged rectangle behind what it holds. Naming the field directly is also what
    * lets the entry field take the treatment from this one trio: the marker sits on the field itself, where `:focus` and `::placeholder` can reach it.
    *
@@ -332,14 +347,13 @@ const buildOptionsSkinCss = () => [
   "select.fo-field { max-width: 100%; width: auto; }",
 
   /* A picker group, which is what a multiple choice always renders as and what a single choice renders as when it reads as radio buttons. The members lay out as
-   * a wrapping row so a long list reads across the content cell rather than down it, and each member's input sits beside its own text. The fieldset surrenders
-   * the browser's default margin and padding, which exist for a bordered fieldset and read as stray indentation on one that carries no border.
+   * a wrapping row so a long list reads across the content cell rather than down it, and each member's input sits beside its own text.
    *
    * A member the option no longer offers reads in the attention color, which is the page's existing vocabulary for "this is here but is not ordinary." Nothing
    * else is needed: the members are native inputs and follow `color-scheme` in both themes, and the group sits on the row's surface with none of its own, which
    * is why it carries no field marker and the treatment above passes it by.
    */
-  ".fo-choice-group { display: flex; flex-wrap: wrap; gap: var(--fo-space-xs) var(--fo-space-md); border: 0; margin: 0; padding: 0; min-width: 0; }",
+  ".fo-choice-group { display: flex; flex-wrap: wrap; gap: var(--fo-space-xs) var(--fo-space-md); }",
   ".fo-choice { display: inline-flex; align-items: center; gap: var(--fo-space-xs); margin: 0; cursor: pointer; }",
   ".fo-choice-unknown { color: var(--fo-text-attention); }",
 
@@ -350,6 +364,59 @@ const buildOptionsSkinCss = () => [
   ".fo-list-editor { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fo-space-xs) var(--fo-space-sm); min-width: 0; }",
   ".fo-list-item { display: inline-flex; align-items: center; gap: var(--fo-space-xs); padding: 0 var(--fo-space-xs); border-radius: var(--fo-radius-sm); " +
     "background-color: var(--fo-accent-bg); color: var(--fo-accent-fg); }",
-  ".fo-list-remove { display: inline-flex; align-items: center; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; }"
+  ".fo-list-remove { display: inline-flex; align-items: center; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; }",
+
+  /* An option table. The block lays itself over the category's tracks the way a row does, so its body sits on the content track every row's label starts on,
+   * and the checkbox gutter stays clear. Inside the body, the caption, then the grid, then the description lines stack, and the grid scrolls sideways on its own
+   * when its columns outgrow a narrow panel rather than widening the category.
+   *
+   * The grid is one row track per choice beneath a header track, its row count set by the table writer as a custom property, since only the projection knows how
+   * many rows a device's lists add up to - the template formula stays here, where a track template belongs. The leading column of row labels and every option's
+   * column are subgrids over those rows, and a column's choice group is a subgrid again beneath its header, which is what lines each member up with its row's
+   * label whichever column it sits in. The writer places each member on its row, so a column that does not offer a row leaves its cell empty.
+   *
+   * A member's text names its input for assistive tech, and the row label beside it already shows that text, so a cell hides its own copy visually while keeping
+   * it in the accessibility tree. A locked cell drops the pointer, since nothing answers a click on it.
+   */
+  ".fo-option-table-block { display: grid; gap: var(--fo-space-sm); grid-column: 1 / -1; grid-template-columns: subgrid; " +
+    "padding: var(--fo-space-xs) var(--fo-space-md); }",
+  ".fo-table-body { grid-column: 2; min-width: 0; }",
+  ".fo-table-caption { font-weight: 600; margin-bottom: var(--fo-space-xs); }",
+  ".fo-table-scroll { max-width: 100%; overflow-x: auto; }",
+  ".fo-option-table { display: inline-grid; grid-auto-columns: auto; grid-auto-flow: column; " +
+    "grid-template-rows: auto repeat(var(--fo-table-rows, 1), auto); }",
+  ".fo-table-rowlabels, .fo-table-column { display: grid; grid-row: 1 / -1; grid-template-rows: subgrid; }",
+  ".fo-table-column > .fo-choice-group { display: grid; gap: 0; grid-row: 2 / -1; grid-template-rows: subgrid; }",
+  ".fo-table-head { align-items: center; align-self: end; display: flex; font-weight: 600; gap: var(--fo-space-xs); justify-content: center; " +
+    "line-height: 1.25; margin: 0; padding: var(--fo-space-xs) var(--fo-space-md); }",
+  ".fo-table-column > .fo-table-head { cursor: pointer; user-select: none; -webkit-user-select: none; }",
+  ".fo-table-head .fo-option-checkbox { flex: none; margin-top: 0; }",
+  ".fo-table-rowlabels > .fo-table-head { justify-content: flex-start; padding-left: 0; }",
+  ".fo-table-rowlabel, .fo-table-column .fo-choice { align-items: center; border-top: 1px solid var(--fo-border-subtle); display: flex; margin: 0; " +
+    "padding: var(--fo-space-xs) var(--fo-space-md); }",
+  ".fo-table-rowlabel { padding-left: 0; }",
+  ".fo-table-column .fo-choice { justify-content: center; position: relative; }",
+  ".fo-table-column .fo-choice:has(.fo-choice-checkbox:disabled) { cursor: default; }",
+  ".fo-table-column .fo-choice-text { border: 0; clip-path: inset(50%); height: 1px; margin: -1px; overflow: hidden; padding: 0; position: absolute; " +
+    "white-space: nowrap; width: 1px; }",
+  ".fo-table-descriptions { color: var(--fo-text-muted); font-size: var(--fo-font-size-sm); margin-top: var(--fo-space-sm); }",
+  ".fo-table-description { margin: 0 0 var(--fo-space-xs); }",
+
+  /* A narrow panel. A table of several columns, a checkbox in each header, does not fit a phone-width category beside the gutter and the grouped indent, so the
+   * block gives up the gutter and the indent alike and spans the category, the cells tighten, and each header stacks its checkbox above its heading. The rule keys
+   * on the width of the category the table sits in, through the container query the rows container answers, and never on the viewport, which says nothing about
+   * how wide the panel is.
+   *
+   * A container query cannot restyle the element answering it, so the container is the rows container around the block, and everything the rule changes sits
+   * inside it. The rows container takes the inline-size containment that comes with being one, which costs nothing: its width is the width it is given, and never
+   * the width of what it holds.
+   */
+  ".fo-category-rows { container-type: inline-size; }",
+  "@container (max-width: 480px) { .fo-table-body { grid-column: 1 / -1; } " +
+    ".fo-option-table-block.grouped-option > .fo-table-body { padding-left: 0; } " +
+    ".fo-option-table-block.grouped-option > .fo-table-body::before { content: none; } " +
+    ".fo-table-head { flex-direction: column; padding-inline: var(--fo-space-xs); text-align: center; } " +
+    ".fo-table-column .fo-choice { padding-inline: var(--fo-space-xs); } " +
+    ".fo-table-rowlabel, .fo-table-rowlabels > .fo-table-head { padding-right: var(--fo-space-sm); } }"
 
 ].join("\n");

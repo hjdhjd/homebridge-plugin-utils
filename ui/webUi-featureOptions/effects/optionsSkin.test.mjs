@@ -509,12 +509,10 @@ describe("buildOptionsSkinCss - the choice group", () => {
 
     const text = skinCss();
 
-    // A long list has to read across the content cell rather than down it, and the fieldset's own default chrome - the margin and padding a bordered fieldset
-    // wants - reads as stray indentation on one carrying no border.
+    // A long list has to read across the content cell rather than down it.
     assert.match(text, /\.fo-choice-group\s*\{[^}]*display:\s*flex/);
     assert.match(text, /\.fo-choice-group\s*\{[^}]*flex-wrap:\s*wrap/);
     assert.match(text, /\.fo-choice-group\s*\{[^}]*gap:\s*var\(--fo-space-xs\)\s+var\(--fo-space-md\)/);
-    assert.match(text, /\.fo-choice-group\s*\{[^}]*border:\s*0/);
     assert.match(text, /\.fo-choice\s*\{[^}]*display:\s*inline-flex/);
     assert.match(text, /\.fo-choice\s*\{[^}]*gap:\s*var\(--fo-space-xs\)/);
   });
@@ -539,7 +537,7 @@ describe("buildOptionsSkinCss - the choice group", () => {
 
     using dom = createTestDom();
 
-    // A fieldset is what makes the members one control rather than a field in its own right: the members are native inputs that follow `color-scheme` in both
+    // The group is what makes the members one control rather than a field in its own right: the members are native inputs that follow `color-scheme` in both
     // modes, and the group sits on the row's surface. A fill declared here would paint a rectangle behind them and be a second place to keep in step besides.
     const groupRules = skinCss().match(/^.*\.fo-choice-group.*$/gm) ?? [];
 
@@ -577,5 +575,109 @@ describe("buildOptionsSkinCss - the list editor", () => {
 
     assert.ok(editorRules.length > 0, "precondition: the skin does declare editor rules");
     assert.ok(editorRules.every((rule) => !rule.includes("background-color") && !rule.includes("border-color")), "the wrapper declares no field surface");
+  });
+});
+
+// Every selector in the sheet that mentions a token, one entry per selector of a comma-joined list, read off the text the rules serialize to. A selector list is
+// whatever sits before a rule's opening brace, so the walk reads each one, a container rule's inner rules included.
+const selectorsNaming = (text, token) => [...text.matchAll(/([^{}]+)\{/g)].flatMap((match) => match[1].split(",")).map((selector) => selector.trim())
+  .filter((selector) => selector.includes(token));
+
+describe("buildOptionsSkinCss - option tables", () => {
+
+  test("a row rule reaches a row of the rows container alone, so a column takes no track span, columns, padding, or hover, and hides as its row would", () => {
+
+    using dom = createTestDom();
+
+    const text = skinCss();
+
+    assert.match(text, /\.fo-category-rows > \.fo-option-row\s*\{[^}]*grid-column:\s*1 \/ -1[^}]*grid-template-columns:\s*subgrid/, "a row spans the category's tracks");
+    assert.match(text, /\.fo-category-rows > \.fo-option-row\s*\{[^}]*padding:/);
+    assert.match(text, /\.fo-category-rows > \.fo-option-row:hover\s*\{[^}]*background-color:\s*var\(--fo-row-hover-bg\)/);
+    assert.deepEqual(selectorsNaming(text, ".fo-option-row").filter((selector) => /^\.fo-option-row(:hover)?$/.test(selector)), [],
+      "no rule reaches every element carrying the row class, a column among them");
+    assert.match(text, /^\.fo-option-row\.fo-hidden\s*\{[^}]*display:\s*none/m, "while the hidden rule does, since a column hides when its row would");
+  });
+
+  test("the block lays itself over the category's tracks, each column is a subgrid over the table's rows, and a column's group a subgrid beneath its header", () => {
+
+    using dom = createTestDom();
+
+    const text = skinCss();
+
+    assert.match(text, /\.fo-option-table-block\s*\{[^}]*grid-column:\s*1 \/ -1[^}]*grid-template-columns:\s*subgrid/);
+    assert.match(text, /\.fo-table-body\s*\{[^}]*grid-column:\s*2/, "the table starts on the content track a row's label starts on");
+    assert.match(text, /\.fo-option-table\s*\{[^}]*grid-template-rows:\s*auto repeat\(var\(--fo-table-rows, 1\), auto\)/, "one header track, then the writer's count");
+    assert.match(text, /\.fo-table-rowlabels, \.fo-table-column\s*\{[^}]*grid-row:\s*1 \/ -1[^}]*grid-template-rows:\s*subgrid/);
+    assert.match(text, /\.fo-table-column > \.fo-choice-group\s*\{[^}]*display:\s*grid[^}]*grid-row:\s*2 \/ -1[^}]*grid-template-rows:\s*subgrid/);
+  });
+
+  test("the grouped dress reaches a grouped row of the rows container and a grouped block, and no rule dresses a column", () => {
+
+    using dom = createTestDom();
+
+    const text = skinCss();
+
+    assert.match(text, /\.fo-option-table-block\.grouped-option\s*\{[^}]*background-color:\s*var\(--fo-accent-subtle\)/, "the block takes the tint");
+    assert.match(text, /\.fo-option-table-block\.grouped-option > \.fo-table-body\s*\{[^}]*padding-left:\s*1\.25rem/, "its body the indent");
+    assert.match(text, /\.fo-option-table-block\.grouped-option > \.fo-table-body::before\s*\{[^}]*content:/, "and the arrow");
+
+    const grouped = selectorsNaming(text, "grouped-option");
+
+    assert.ok(grouped.length > 0, "precondition: the skin declares grouped rules");
+    assert.deepEqual(grouped.filter((selector) => ![ ".fo-category-rows > .fo-option-row.grouped-option", ".fo-option-table-block.grouped-option" ]
+      .some((owner) => selector.startsWith(owner))), [], "every grouped selector belongs to a row of the rows container or to a block");
+  });
+
+  test("the busy dim reaches each part of a table once, a column through the row's rule alone, and a busy column's heading drops its pointer", () => {
+
+    using dom = createTestDom();
+
+    const text = skinCss();
+
+    // Every busy selector whose rule declares an opacity, beside the value it declares. A part dims twice when the block's dim reaches it on top of its own, and
+    // a rule handing a share back exists only to undo that, so a list naming each part's dim once, and nothing else, holds every part to one dim.
+    const busyDims = [...text.matchAll(/(?<selectors>[^{}]+)\{(?<declarations>[^{}]*)\}/g)].flatMap(({ groups }) => {
+
+      const opacity = /opacity:\s*(?<value>[^;]+);/.exec(groups.declarations)?.groups.value;
+
+      return (opacity === undefined) ? [] : groups.selectors.split(",").map((selector) => selector.trim())
+        .filter((selector) => selector.startsWith(".fo-options-busy ")).map((selector) => selector + " " + opacity);
+    });
+
+    assert.deepEqual(busyDims.toSorted(), [ ".fo-options-busy .fo-option-row var(--fo-opacity-disabled)",
+      ".fo-options-busy .fo-table-caption var(--fo-opacity-disabled)", ".fo-options-busy .fo-table-descriptions var(--fo-opacity-disabled)",
+      ".fo-options-busy .fo-table-rowlabels var(--fo-opacity-disabled)" ], "a row and a column dim through the row's rule, the other parts through their own");
+    assert.deepEqual(selectorsNaming(text, ".fo-option-table-block").filter((selector) => selector.startsWith(".fo-options-busy")), [],
+      "and the block around them takes no busy rule, so nothing inside it compounds");
+    assert.match(text, /\.fo-options-busy \.fo-table-column > \.fo-table-head\s*\{[^}]*cursor:\s*default/, "a busy column's heading drops the pointer it wears");
+  });
+
+  test("the narrow layout is a container rule at 480px over the rows container: the block drops its indent, cells tighten, and each header stacks", () => {
+
+    using dom = createTestDom();
+
+    const text = skinCss();
+    const narrow = text.match(/@container \(max-width: 480px\) \{[\s\S]*?\n\}/)?.[0] ?? "";
+
+    assert.match(text, /\.fo-category-rows\s*\{[^}]*container-type:\s*inline-size/, "the rows container answers the query");
+    assert.doesNotMatch(text, /@media/, "and nothing keys on the viewport");
+    assert.match(narrow, /\.fo-table-body \{ grid-column: 1 \/ -1; \}/, "the table gives up the gutter");
+    assert.match(narrow, /\.fo-option-table-block\.grouped-option > \.fo-table-body \{ padding-left: 0(px)?; \}/, "and the grouped indent");
+    assert.match(narrow, /\.fo-option-table-block\.grouped-option > \.fo-table-body::before \{ content: none; \}/, "and the arrow");
+    assert.match(narrow, /\.fo-table-column \.fo-choice \{ padding-inline: var\(--fo-space-xs\); \}/, "the cells tighten");
+    assert.match(narrow, /\.fo-table-head \{ flex-direction: column;/, "and each header stacks its checkbox above its heading");
+  });
+
+  test("a cell hides its member's text from sight and keeps it for assistive tech, and only inside a column", () => {
+
+    using dom = createTestDom();
+
+    const text = skinCss();
+
+    assert.match(text, /\.fo-table-column \.fo-choice-text\s*\{[^}]*clip-path:\s*inset\(50%\)[^}]*position:\s*absolute/);
+    assert.doesNotMatch(text, /\.fo-table-column \.fo-choice-text\s*\{[^}]*display:\s*none/, "hidden from sight, never from the accessibility tree");
+    assert.deepEqual(selectorsNaming(text, "fo-choice-text").filter((selector) => !selector.startsWith(".fo-table-column ")), [],
+      "an ordinary row shows its members' text");
   });
 });

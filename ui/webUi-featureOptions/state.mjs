@@ -112,14 +112,17 @@ import { DeadlineExpiredError } from "../webUi-liveness.mjs";
  * @property {readonly import("../featureOptions.js").FeatureCategoryEntry[]} categories
  * @property {Readonly<Record<string, (args: Object) => readonly import("../featureOptions.js").FeatureOptionChoice[]>>} choiceSources
  * @property {Readonly<Record<string, boolean>>} defaults
+ * @property {Readonly<Record<string, string>>} followedOptions
  * @property {Readonly<Record<string, string>>} groupParents
  * @property {Readonly<Record<string, readonly string[]>>} groups
+ * @property {Readonly<Record<string, string>>} includedOptions
  * @property {readonly string[]} multipleOptionNames
  * @property {Readonly<Record<string, readonly import("../featureOptions.js").FeatureOptionEntry[]>>} options
  * @property {Readonly<Record<string, import("../featureOptions.js").FeatureOptionEntry>>} optionsByName
  * @property {Readonly<Record<string, (value: string) => string>>} renderers
  * @property {Readonly<Record<string, readonly import("../featureOptions.js").FeatureOptionScope[]>>} scopes
  * @property {readonly string[]} sortedValueOptionNames
+ * @property {import("../featureOptions.js").CatalogIndex["tableColumns"]} tableColumns
  * @property {Validators} validators
  * @property {Readonly<Record<string, number | string | undefined>>} valueOptions
  */

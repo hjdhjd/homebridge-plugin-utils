@@ -278,6 +278,42 @@ export interface FeatureOptionEntry<TMeta = unknown> {
 }
 
 /**
+ * One column of a {@link FeatureOptionTable}: an option of the table's category and the short heading its column shows.
+ *
+ * @property label  - The heading the column shows above its cells, beside the option's enable checkbox. The option's full description shows beneath the table,
+ *                    opening with this heading.
+ * @property option - The option the column lays out, named relative to the category as `group` names a parent.
+ *
+ * @category Feature Options
+ */
+export interface FeatureOptionTableColumn {
+
+  label: string;
+  option: string;
+}
+
+/**
+ * A table of choice options on the settings page, declared on a {@link FeatureCategoryEntry}. Its columns are options of the category sharing one list of choices,
+ * and its rows are that list's members, a list option's cells checkboxes and a single choice's cells radio buttons, so several options over one list read as one
+ * grid. The table renders where the first of its options the page offers would render, and its options render nowhere else.
+ *
+ * A table is layout and nothing more: each option keeps its own enable state, stored entry, scope resolution and documentation row, and a configuration reads
+ * exactly as it would without the table.
+ *
+ * @property columns     - The columns, in the order the table lays them out.
+ * @property description - The table's caption.
+ * @property rowLabel    - The heading over the column of row labels, naming what the rows are.
+ *
+ * @category Feature Options
+ */
+export interface FeatureOptionTable {
+
+  columns: readonly [FeatureOptionTableColumn, ...FeatureOptionTableColumn[]];
+  description: string;
+  rowLabel: string;
+}
+
+/**
  * Entry describing a feature option category.
  *
  * @property description     - Description of the category.
@@ -285,6 +321,10 @@ export interface FeatureOptionEntry<TMeta = unknown> {
  *                             category side carries the same typed extension path; the documentation renderer forwards it to the category-scope closure, and the
  *                             core treats it as `unknown` throughout.
  * @property name            - Name of the category.
+ * @property tables          - Optional. The {@link FeatureOptionTable}s the settings page lays this category's choice options out in. Every column names a choice
+ *                             option of this category declaring no `style`, the columns of one table declare the same `choices` (one source name, or inline lists
+ *                             equal in value, label and order), an option heads one column of one table, and no heading, caption or row label is empty;
+ *                             {@link buildCatalogIndex} refuses anything else. The generated documentation reads the same with or without them.
  *
  * @typeParam TMeta - The concrete type of the opaque {@link FeatureCategoryEntry.meta} annotation. Defaults to `unknown` for the same backward-compatibility reason as
  *                    {@link FeatureOptionEntry}: a bare `FeatureCategoryEntry` resolves to `FeatureCategoryEntry<unknown>` and stays assignable to the typed form.
@@ -294,6 +334,7 @@ export interface FeatureCategoryEntry<TMeta = unknown> {
   description: string;
   meta?: TMeta;
   name: string;
+  tables?: readonly FeatureOptionTable[];
 }
 
 /**
@@ -411,6 +452,9 @@ export interface RemovedListEntry {
  *                                    consumer reads that as "no restriction." See {@link FeatureOptionEntry.scopes}.
  * @property sortedValueOptionNames - The keys of `valueOptions`, sorted longest-first, cached so the parser can do its greedy-prefix match without re-sorting on
  *                                    every Enable-entry parse.
+ * @property tableColumns           - Lowercased-key map from the canonical name of an option a {@link FeatureCategoryEntry.tables} declaration lays out to its
+ *                                    column and its table, each the declaration itself held by reference as `optionsByName` holds entries, so the settings page
+ *                                    finds an option's table and the heading its column shows in O(1). Empty for a catalog declaring no table.
  * @property valueOptions           - Lowercased-key map from canonical option name to its declared default value. The presence of a key in this map is the SSOT
  *                                    for "this option is value-centric."
  */
@@ -428,6 +472,7 @@ export interface CatalogIndex {
   readonly renderers: Readonly<Record<string, (value: string) => string>>;
   readonly scopes: Readonly<Record<string, readonly FeatureOptionScope[]>>;
   readonly sortedValueOptionNames: readonly string[];
+  readonly tableColumns: Readonly<Record<string, { column: FeatureOptionTableColumn; table: FeatureOptionTable }>>;
   readonly valueOptions: Readonly<Record<string, number | string | undefined>>;
 }
 
@@ -1654,6 +1699,86 @@ function validateLinks(links: readonly CatalogLink[], optionsByName: Readonly<Re
   }
 }
 
+/* Register every table a category declares, refusing any the settings page cannot lay out. The check runs once the whole catalog has registered, as the group and
+ * link checks do, so a column may name an option declared after the table's category. Each refusal names the option of the faulty column, or the first column's
+ * for a fault in the table itself.
+ *
+ * A table lays its columns over one list's rows, so each column is a choice option of the table's own category and every column offers the same list. A single
+ * choice in a column is always a group of radio buttons, which a declared presentation style would contradict. An option is one element on the page, so it heads
+ * one column of one table. And the headings and the caption are what a user reads a table by, so none of them may be empty.
+ */
+function buildTableColumns(categories: readonly FeatureCategoryEntry[], options: Readonly<Record<string, readonly FeatureOptionEntry[]>>,
+  optionsByName: Readonly<Record<string, FeatureOptionEntry>>): Readonly<Record<string, { column: FeatureOptionTableColumn; table: FeatureOptionTable }>> {
+
+  const tableColumns = createRegistry<{ column: FeatureOptionTableColumn; table: FeatureOptionTable }>();
+
+  for(const category of categories) {
+
+    for(const table of category.tables ?? []) {
+
+      let shared: FeatureOptionEntry["choices"];
+
+      for(const column of table.columns) {
+
+        const entry = expandOption(category, column.option);
+        const key = entry.toLowerCase();
+        const option = optionsByName[key];
+
+        // The registry holds every option of the catalog, and an option of another category can expand to the same name a column composes here, so membership in
+        // this category's own list is what decides whether the column names one of its options.
+        if(!option || !options[category.name]?.includes(option)) {
+
+          throw catalogError("a table column naming no option of its category", entry);
+        }
+
+        if(key in tableColumns) {
+
+          throw catalogError("a table column naming an option another column already lays out", entry);
+        }
+
+        if(option.choices === undefined) {
+
+          throw catalogError("a table column without choices", entry);
+        }
+
+        if(option.style !== undefined) {
+
+          throw catalogError("a table column with a presentation style", entry);
+        }
+
+        // The first column's list is the one every other column is held to, so a column that passed the checks above sets it and then compares equal to itself.
+        shared ??= option.choices;
+
+        if(!sameChoiceDeclarations(option.choices, shared)) {
+
+          throw catalogError("a table column whose choices differ from the first column's", entry);
+        }
+
+        if(!column.label.length) {
+
+          throw catalogError("a table column with an empty label", entry);
+        }
+
+        tableColumns[key] = { column, table };
+      }
+
+      const first = expandOption(category, table.columns[0].option);
+
+      if(!table.description.length) {
+
+        throw catalogError("a table with an empty description", first);
+      }
+
+      if(!table.rowLabel.length) {
+
+        throw catalogError("a table with an empty row label", first);
+      }
+    }
+  }
+
+  return tableColumns;
+}
+
 // Build one of the catalog index's registries. Every registry here is keyed on names a plugin declares, so it starts from no prototype: a membership test or a
 // bracket read then answers only for what the catalog registered and never for a property every plain object inherits. The assertion is what carries the key and
 // value types across, since `Object.create` is declared to return `any`.
@@ -1664,14 +1789,16 @@ function createRegistry<T>(): Record<string, T> {
 
 /**
  * Build the catalog-derived index from raw categories + options. The result carries the raw inputs alongside every derivation needed for O(1) catalog queries -
- * defaults, value-options registry, groups (both directions), renderers, the raw-entry lookup, the link registries, and the longest-first
+ * defaults, value-options registry, groups (both directions), renderers, the raw-entry lookup, the link registries, the table registry, and the longest-first
  * cache the entry parser consumes. Throws when a built-in formatter name on a `render` declaration does not resolve, and on any picker declaration the engine
  * cannot honor (see {@link FeatureOptionEntry.choices} and {@link FeatureOptionEntry.multiple}), and when two entries expand to the same lowercased name, and when a
  * `group` names a parent no option registers, refusing a broken parent/child relation at load time rather than leaving a child with no resolvable ancestor,
  * surfacing the misconfiguration at load time rather than degrading a display path in silence. A link between options is refused on the same terms (see
  * {@link FeatureOptionEntry.defaultFrom} and {@link FeatureOptionEntry.includes}): one naming no option or its own, one on or naming an option without choices,
  * one between options whose choices differ, an `includes` on an option that is not `multiple`, a `defaultFrom` on a single choice naming a `multiple` one, and
- * links that lead back to where they started.
+ * links that lead back to where they started. A table is refused too (see {@link FeatureCategoryEntry.tables}): a column naming no option of its category, an
+ * option laid out more than once, in one table or across tables, a column option without choices or with a presentation style, columns whose choices differ, and
+ * an empty column label, description or row label.
  *
  * The index is the catalog-side input to every other pure helper in this module. Build it once per catalog; reuse it across every configured-options mutation
  * because the catalog is unchanged across those mutations. Categories without an entry in the options map are skipped silently (a plugin defines a category for
@@ -1827,13 +1954,15 @@ export function buildCatalogIndex(categories: readonly FeatureCategoryEntry[], o
     linkRegistries[link.field][link.entry.toLowerCase()] = link.target;
   }
 
+  const tableColumns = buildTableColumns(categories, options, optionsByName);
+
   // Cache the value-option names sorted longest-first. parseEntry consumes this directly on every Enable-entry parse; precomputing here means the sort runs once
   // per catalog change rather than once per parse. The list mirrors valueOptions's key set, so any future mutation that touches valueOptions must rebuild through
   // this method to keep the two views consistent.
   const sortedValueOptionNames = Object.keys(valueOptions).sort((a, b) => b.length - a.length);
 
   return { categories, defaults, followedOptions, groupParents, groups, includedOptions, multipleOptionNames, options, optionsByName, renderers, scopes,
-    sortedValueOptionNames, valueOptions };
+    sortedValueOptionNames, tableColumns, valueOptions };
 }
 
 /**

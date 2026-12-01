@@ -12,7 +12,7 @@ import { ALL_CHOICES, FeatureOptions, applyClearOption, applyClearScope, applyMo
   isDependencyMet, isValidChoice, isValidScopeId, isValueOption, normalizeConfiguredOptions, optionExists, parseValueList, removedListEntries, resolveScope,
   scopeSafeId, selectValues } from "./featureOptions.ts";
 import { FOLLOWED_CASES, FOLLOWED_CATEGORIES, FOLLOWED_OPTIONS } from "../ui/webUi-featureOptions/followedDefault.fixtures.mjs";
-import type { FeatureCategoryEntry, FeatureOptionEntry, FeatureOptionFormatter, RemovedListEntry } from "./featureOptions.ts";
+import type { FeatureCategoryEntry, FeatureOptionEntry, FeatureOptionFormatter, FeatureOptionTable, RemovedListEntry } from "./featureOptions.ts";
 import { describe, test } from "node:test";
 import type { CapturingLog } from "./testing/index.ts";
 import assert from "node:assert/strict";
@@ -3910,6 +3910,7 @@ describe("FeatureOptions - the choices declarations are inert to the engine", ()
     assert.deepEqual(pickers.renderers, plain.renderers, "renderers");
     assert.deepEqual(pickers.scopes, plain.scopes, "scopes");
     assert.deepEqual(pickers.sortedValueOptionNames, plain.sortedValueOptionNames, "sortedValueOptionNames");
+    assert.deepEqual(pickers.tableColumns, plain.tableColumns, "tableColumns");
     assert.deepEqual(pickers.valueOptions, plain.valueOptions, "valueOptions");
   });
 
@@ -4337,6 +4338,127 @@ describe("FeatureOptions - linked choices", () => {
 
         assert.deepEqual(options.valueList({ defaultWhenUnset: true, device: row.device, option: row.option }), row.expected);
       });
+    }
+  });
+});
+
+/* Option tables. A table is layout the settings page reads, so what the engine owes it is a catalog that cannot declare one the page could not lay out, and a
+ * registry pairing each laid-out option with its column and its table. Each refusal row below is a single-fault declaration beside legal columns, and each
+ * assertion matches the refusal's own phrase and the option it names, so a check firing for the wrong reason, or naming the wrong option, fails here.
+ */
+describe("FeatureOptions - option tables", () => {
+
+  const QUALITIES = [ { label: "High", value: "high" }, { label: "Medium", value: "medium" }, { label: "Low", value: "low" } ];
+
+  const VIDEO_OPTIONS: Record<string, FeatureOptionEntry[]> = {
+
+    Video: [
+
+      { choices: QUALITIES, default: true, defaultValue: ALL_CHOICES, description: "The available qualities.", multiple: true, name: "Available" },
+      { choices: QUALITIES, default: false, defaultValue: "", description: "The buffered qualities.", multiple: true, name: "Buffered" },
+      { default: true, description: "A plain toggle.", name: "Toggle" },
+      { default: true, defaultValue: "text", description: "A free-text value.", name: "Text" },
+      { choices: QUALITIES, default: true, defaultValue: "high", description: "A styled quality.", name: "Styled", style: "radio" },
+      { choices: QUALITIES.slice(0, 2), default: true, defaultValue: "high", description: "A shorter list.", name: "Shorter" },
+      { choices: QUALITIES, default: true, defaultValue: "high", description: "The recorded quality.", name: "Recorded" }
+    ],
+
+    "Video.HKSV": [
+
+      { choices: QUALITIES, default: true, defaultValue: "high", description: "Another category's quality.", name: "Recording.Quality" }
+    ]
+  };
+
+  // A legal table over three of the options, declared in an order of its own; each refusal row replaces one field of it.
+  const table = (fields: Partial<FeatureOptionTable> = {}): FeatureOptionTable => ({
+
+    columns: [ { label: "HKSV records", option: "Recorded" }, { label: "Available", option: "Available" }, { label: "Timeshift", option: "Buffered" } ],
+    description: "Native streaming qualities.",
+    rowLabel: "Quality",
+    ...fields
+  });
+
+  const withTables = (...tables: FeatureOptionTable[]): FeatureCategoryEntry[] => [ { description: "Video Options", name: "Video", tables },
+    { description: "HKSV Options", name: "Video.HKSV" } ];
+
+  test("refuses a column naming no option of its category, whether no option registers the name or another category's option does", () => {
+
+    assert.throws(() => buildCatalogIndex(withTables(table({ columns: [ { label: "Available", option: "Available" }, { label: "Missing", option: "Missing" } ] })),
+      VIDEO_OPTIONS), /FeatureOptions: a table column naming no option of its category declared on option "Video\.Missing"\./);
+
+    // The column composes the same expanded name the other category's option registers, which is a different place on the page and in the docs.
+    assert.throws(() => buildCatalogIndex(withTables(table({ columns: [{ label: "HKSV", option: "HKSV.Recording.Quality" }] })), VIDEO_OPTIONS),
+      /a table column naming no option of its category declared on option "Video\.HKSV\.Recording\.Quality"/);
+  });
+
+  test("refuses an option laid out twice, in one table or across two, naming the column that repeats it", () => {
+
+    assert.throws(() => buildCatalogIndex(withTables(table({ columns: [ { label: "Available", option: "Available" }, { label: "Again", option: "available" } ] })),
+      VIDEO_OPTIONS), /a table column naming an option another column already lays out declared on option "Video\.available"/);
+    assert.throws(() => buildCatalogIndex(withTables(table(), table({ columns: [{ label: "Again", option: "Buffered" }] })), VIDEO_OPTIONS),
+      /a table column naming an option another column already lays out declared on option "Video\.Buffered"/);
+  });
+
+  test("refuses a column whose option declares no choices, a toggle and a free-text value alike", () => {
+
+    for(const option of [ "Toggle", "Text" ]) {
+
+      assert.throws(() => buildCatalogIndex(withTables(table({ columns: [ { label: "Available", option: "Available" }, { label: option, option } ] })), VIDEO_OPTIONS),
+        new RegExp("a table column without choices declared on option \"Video\\." + option + "\""));
+    }
+  });
+
+  test("refuses a column whose option declares a presentation style", () => {
+
+    assert.throws(() => buildCatalogIndex(withTables(table({ columns: [ { label: "Available", option: "Available" }, { label: "Styled", option: "Styled" } ] })),
+      VIDEO_OPTIONS), /a table column with a presentation style declared on option "Video\.Styled"/);
+  });
+
+  test("refuses columns whose choices differ from the first column's, naming the column that differs", () => {
+
+    assert.throws(() => buildCatalogIndex(withTables(table({ columns: [ { label: "Available", option: "Available" }, { label: "Shorter", option: "Shorter" } ] })),
+      VIDEO_OPTIONS), /a table column whose choices differ from the first column's declared on option "Video\.Shorter"/);
+  });
+
+  test("refuses an empty column label, naming its column, and an empty caption or row label, naming the first column", () => {
+
+    assert.throws(() => buildCatalogIndex(withTables(table({ columns: [ { label: "Available", option: "Available" }, { label: "", option: "Buffered" } ] })),
+      VIDEO_OPTIONS), /a table column with an empty label declared on option "Video\.Buffered"/);
+    assert.throws(() => buildCatalogIndex(withTables(table({ description: "" })), VIDEO_OPTIONS),
+      /a table with an empty description declared on option "Video\.Recorded"/);
+    assert.throws(() => buildCatalogIndex(withTables(table({ rowLabel: "" })), VIDEO_OPTIONS), /a table with an empty row label declared on option "Video\.Recorded"/);
+  });
+
+  test("registers each laid-out option with its own column and table by reference, keyed as every registry is, and nothing else", () => {
+
+    const declared = table({ columns: [ { label: "HKSV records", option: "recorded" }, { label: "Available", option: "Available" } ] });
+    const catalog = buildCatalogIndex(withTables(declared), VIDEO_OPTIONS);
+
+    assert.deepEqual(Object.keys(catalog.tableColumns), [ "video.recorded", "video.available" ], "one key per column, lowercased whatever casing the column used");
+    assert.equal(catalog.tableColumns["video.recorded"]?.column, declared.columns[0], "the column is the declaration itself");
+    assert.equal(catalog.tableColumns["video.available"]?.column, declared.columns[1]);
+    assert.equal(catalog.tableColumns["video.available"]?.table, declared, "and so is the table");
+    assert.deepEqual(Object.keys(buildCatalogIndex([{ description: "Video Options", name: "Video" }], VIDEO_OPTIONS).tableColumns), [],
+      "a catalog declaring no table registers nothing");
+  });
+
+  test("accepts columns sharing one source name, and an engine built over a table reads every option as it does without one", () => {
+
+    const sourced: Record<string, FeatureOptionEntry[]> = { Video: [ { choices: "qualities", default: true, defaultValue: "", description: "A sourced list.",
+      multiple: true, name: "Available" }, { choices: "qualities", default: true, defaultValue: "", description: "A sourced choice.", name: "Recorded" } ] };
+
+    assert.doesNotThrow(() => buildCatalogIndex(withTables(table({ columns: [ { label: "A", option: "Available" }, { label: "R", option: "Recorded" } ] })), sourced));
+
+    const configured = [ "Enable.Video.Available=low", "Enable.Video.Recorded.dev1=medium", "Disable.Video.Buffered" ];
+    const laidOut = new FeatureOptions(withTables(table()), structuredClone(VIDEO_OPTIONS), [...configured]);
+    const plain = new FeatureOptions([ { description: "Video Options", name: "Video" }, { description: "HKSV Options", name: "Video.HKSV" } ],
+      structuredClone(VIDEO_OPTIONS), [...configured]);
+
+    for(const option of [ "Video.Available", "Video.Recorded", "Video.Buffered" ]) {
+
+      assert.deepEqual(laidOut.valueList({ defaultWhenUnset: true, device: "dev1", option }), plain.valueList({ defaultWhenUnset: true, device: "dev1", option }),
+        "the list read of " + option);
+      assert.equal(laidOut.test(option, "dev1"), plain.test(option, "dev1"), "the enabled read of " + option);
     }
   });
 });

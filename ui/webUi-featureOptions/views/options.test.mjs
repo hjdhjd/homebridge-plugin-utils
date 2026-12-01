@@ -4,12 +4,12 @@
  */
 "use strict";
 
+import { configIndex, projection } from "../selectors.mjs";
 import { controllerNoticeCopy, initialState, reducer } from "../state.mjs";
 import { describe, test } from "node:test";
 import { FeatureOptionsStore } from "../store.mjs";
 import assert from "node:assert/strict";
 import { buildCatalogIndex } from "../../featureOptions.js";
-import { configIndex } from "../selectors.mjs";
 import { createTestDom } from "../../ui.helpers.mjs";
 import { mountOptionsView } from "./options.mjs";
 
@@ -1992,7 +1992,7 @@ describe("mountOptionsView - picker arming and abandonment", () => {
 
     assert.equal(store.state.armedOption, "Pick.TypesUnset", "an empty scoped picker arms rather than writing");
     assert.ok(document.activeElement === pickerControl(configTable, "TypesUnset").querySelector(".fo-choice-checkbox"),
-      "a fieldset is not focusable, so the affordance is its first box");
+      "a group is not focusable, so the affordance is its first box");
   });
 
   test("arming a dropdown row hands focus to the dropdown", () => {
@@ -2552,5 +2552,303 @@ describe("mountOptionsView - linked choices", () => {
       { checked: true, disabled: false, title: "", value: "low" }
     ], "the newly recorded quality is forced, and the quality recorded before it is an ordinary member showing its own selection again");
     assert.deepEqual(linkMembers(configTable, "Kept").map((member) => member.checked), [ false, true, false ], "and the followed default moved with it");
+  });
+});
+
+/* Option tables at the view layer. A column is its option's row element, so the rows below hold a table to the page the same catalog renders without one: every
+ * fact a row shows and every entry a gesture stores, at every scope. The catalog lays choice options of one category out as a table between an ordinary row
+ * and another, its columns declared in an order of their own: a radio single choice, a list that always includes the single choice's selection, a list off by
+ * default following it, and a list with nothing selected by default, which is the one a scoped gesture arms.
+ */
+const TABLE_QUALITIES = [ { label: "High", value: "high" }, { label: "Medium", value: "medium" }, { label: "Low", value: "low" } ];
+
+const TABLE_OPTIONS = {
+
+  Video: [
+
+    { default: true, description: "Stream video natively.", name: "Native" },
+    { choices: TABLE_QUALITIES, default: true, defaultValue: "*", description: "Offer the selected qualities.", group: "Native", includes: "Recorded", multiple: true,
+      name: "Available" },
+    { choices: TABLE_QUALITIES, default: false, defaultFrom: "Recorded", defaultValue: "low", description: "Buffer the selected qualities.", group: "Native",
+      multiple: true, name: "Buffered" },
+    { choices: TABLE_QUALITIES, default: false, defaultValue: "", description: "Keep the selected qualities spare.", group: "Native", multiple: true, name: "Spare" },
+    { choices: TABLE_QUALITIES, default: true, defaultValue: "high", description: "Record from the selected quality.", name: "Recorded" },
+    { default: false, description: "Show the stream status.", name: "After" }
+  ]
+};
+
+const VIDEO_TABLE = {
+
+  columns: [ { label: "HKSV records", option: "Recorded" }, { label: "Available", option: "Available" }, { label: "Timeshift", option: "Buffered" },
+    { label: "Spare", option: "Spare" } ],
+  description: "Native streaming qualities.",
+  rowLabel: "Quality"
+};
+
+const TABLE_COLUMNS = [ "Video.Recorded", "Video.Available", "Video.Buffered", "Video.Spare" ];
+
+const TABLE_CONTROLLER = { firmwareRevision: "1", manufacturer: "X", model: "Y", name: "Hub", serialNumber: "ctrl-a" };
+const TABLE_DEVICE = { firmwareRevision: "1", manufacturer: "X", model: "Y", name: "Camera", serialNumber: "dev-a" };
+
+// The controller's own page, where the selected device is the controller's own row and every edit lands at its serial; a device beneath it; and the controller
+// link's view before its device list has landed, which is the window the table goes inert in.
+const TABLE_SCOPES = {
+
+  controller: { controllerId: "ctrl-a", deviceId: "ctrl-a", kind: "device" },
+  device: { controllerId: "ctrl-a", deviceId: "dev-a", kind: "device" },
+  fetching: { controllerId: "ctrl-a", kind: "controller" }
+};
+
+/* Mount a page over the catalog, with the table declared or without it, at global or at the named scope under a controller whose list holds the controller's
+ * own row and one device, and open the category through its toggle as a user does, so nothing walks the projection after the table is born. Every dispatch is
+ * recorded, which is how a row counts the actions a gesture takes.
+ */
+const tableSetup = ({ busy = false, configuredOptions = [], laidOut = true, mode, query, scope, validOption = () => true } = {}) => {
+
+  const catalog = {
+
+    ...buildCatalogIndex([{ description: "Video Options", name: "Video", ...(laidOut ? { tables: [VIDEO_TABLE] } : {}) }], TABLE_OPTIONS),
+
+    choiceSources: {},
+    validators: { isController: (device) => device?.serialNumber === "ctrl-a", validOption, validOptionCategory: () => true }
+  };
+
+  const store = new FeatureOptionsStore({ initialState: initialState(), reducer });
+  const configTable = document.createElement("div");
+  const dispatched = [];
+
+  document.body.appendChild(configTable);
+  store.dispatch({ catalog, configuredOptions, controllers: [{ name: "Hub", serialNumber: "ctrl-a" }], mode: "controller-based", type: "model:loaded" });
+  mountOptionsView({ configTable, platform: () => "test-plugin", signal: new AbortController().signal, store });
+  store.dispatch({ controllerId: "ctrl-a", type: "devices:requested" });
+  store.dispatch({ controllerId: "ctrl-a", devices: [ TABLE_CONTROLLER, TABLE_DEVICE ], error: "", seq: store.state.devicesRequest.seq, type: "devices:loaded" });
+  store.dispatch({ origin: scope ? "user" : "boot", scope: TABLE_SCOPES[scope] ?? { kind: "global" }, type: "scope:changed" });
+
+  if((mode !== undefined) || (query !== undefined)) {
+
+    store.dispatch({ mode, query, type: "filter:changed" });
+  }
+
+  if(busy) {
+
+    store.dispatch({ controllerId: "ctrl-a", type: "devices:requested" });
+  }
+
+  const details = configTable.querySelector("details[data-category='Video']");
+
+  details.open = true;
+  details.dispatchEvent(new Event("toggle", { bubbles: false }));
+
+  const dispatch = store.dispatch.bind(store);
+
+  store.dispatch = (action) => {
+
+    dispatched.push(action.type);
+    dispatch(action);
+  };
+
+  return { configTable, dispatched, store };
+};
+
+// What an option's element shows, row or column: its checkbox's state, its label's scope color, whether it hides or dims, and each member box. A forced member's
+// title is left out, since a table names the deciding option by its heading, which a row below holds on its own.
+const optionFacts = (configTable, name) => {
+
+  const element = configTable.querySelector("[id='row-" + name + "']");
+
+  if(!element) {
+
+    return null;
+  }
+
+  const checkbox = element.querySelector(".fo-option-checkbox");
+
+  return {
+
+    checkbox: { checked: checkbox.checked, disabled: checkbox.disabled, indeterminate: checkbox.indeterminate, readOnly: checkbox.readOnly },
+    color: [...element.querySelector(".fo-option-label").classList].filter((token) => token.startsWith("text-")),
+    hidden: element.classList.contains("fo-hidden"),
+    members: [...element.querySelectorAll(".fo-choice-checkbox")].map((box) => ({ checked: box.checked, disabled: box.disabled, value: box.value })),
+    opacity: element.style.opacity
+  };
+};
+
+const tableBlock = (configTable) => configTable.querySelector(".fo-option-table-block");
+
+describe("mountOptionsView - option tables", () => {
+
+  test("a category opened through its toggle shows the table where its first option would render, every member on its row, and no row for a column", () => {
+
+    using dom = createTestDom();
+
+    const { configTable } = tableSetup();
+    const rows = [...configTable.querySelector("details[data-category='Video'] .fo-category-rows").children];
+
+    assert.deepEqual(rows.map((child) => child.id || child.className), [ "row-Video.Native", "fo-option-table-block", "row-Video.After" ],
+      "the table stands where Available, the first of its options in the catalog, would have stood, and no column option renders as a row");
+    assert.deepEqual([...tableBlock(configTable).querySelectorAll(".fo-table-column")].map((column) => column.id), TABLE_COLUMNS.map((name) => "row-" + name));
+    assert.equal(tableBlock(configTable).querySelector(".fo-option-table").style.getPropertyValue("--fo-table-rows"), "3", "the row count is set from the first render");
+
+    for(const name of TABLE_COLUMNS) {
+
+      assert.deepEqual([...configTable.querySelectorAll("[id='row-" + name + "'] .fo-choice")].map((cell) => cell.style.gridRow), [ "1", "2", "3" ],
+        "every member of " + name + " sits on its row");
+    }
+  });
+
+  test("every column shows what its option's ordinary row shows, at every scope and state, and the page counts each option once", () => {
+
+    using dom = createTestDom();
+
+    const scenarios = [
+
+      { name: "nothing configured at global" },
+      { configuredOptions: ["Disable.Video.Native"], name: "the parent off, which hides its children" },
+      { configuredOptions: ["Disable.Video.Native"], name: "the parent off under a search, which dims and locks its children", query: "qualit" },
+      { configuredOptions: [ "Enable.Video.Available=low", "Disable.Video.Recorded", "Enable.Video.Buffered" ], name: "options set at global" },
+      { configuredOptions: ["Enable.Video.Available=low"], mode: "modified", name: "the modified filter" },
+      { configuredOptions: [ "Enable.Video.Available=medium", "Enable.Video.Recorded=low" ], name: "a controller inheriting global entries", scope: "controller" },
+      { configuredOptions: [ "Enable.Video.Available.ctrl-a=medium", "Disable.Video.Recorded.ctrl-a" ], name: "a device inheriting controller entries",
+        scope: "device" },
+      { configuredOptions: [ "Enable.Video.Spare.dev-a=low", "Disable.Video.Buffered.dev-a" ], name: "entries at the device", scope: "device" },
+      { name: "a device the recorded quality is not offered on", scope: "device",
+        validOption: (device, option) => (device?.serialNumber !== "dev-a") || (option.name !== "Recorded") },
+      { busy: true, name: "a controller whose device list is in flight", scope: "fetching" }
+    ];
+
+    for(const scenario of scenarios) {
+
+      const table = tableSetup(scenario);
+      const rows = tableSetup({ ...scenario, laidOut: false });
+
+      for(const name of TABLE_COLUMNS) {
+
+        assert.deepEqual(optionFacts(table.configTable, name), optionFacts(rows.configTable, name), name + " with " + scenario.name);
+      }
+
+      if(scenario.validOption) {
+
+        assert.equal(optionFacts(table.configTable, "Video.Recorded"), null, "the option a device is not offered has no column, as it has no row");
+      }
+
+      assert.deepEqual(projection(table.store.state).counts, projection(rows.store.state).counts, "the counts with " + scenario.name);
+    }
+  });
+
+  test("a gesture on a column dispatches one action and stores exactly what the same gesture stores on the option's row, the empty selection included", () => {
+
+    using dom = createTestDom();
+
+    // Each gesture clicks one input inside an option's element, which is the same input on a row and in a column.
+    const gestures = [
+
+      { expected: ["Enable.Video.Available=high,medium"], name: "unticking a list member at global", target: "[id='row-Video.Available'] [value='low']" },
+      { expected: ["Enable.Video.Available.ctrl-a=high,medium"], name: "unticking a list member at a controller", scope: "controller",
+        target: "[id='row-Video.Available'] [value='low']" },
+      { expected: ["Enable.Video.Recorded.dev-a=medium"], name: "picking a radio member at a device", scope: "device",
+        target: "[id='row-Video.Recorded'] [value='medium']" },
+      { configuredOptions: ["Enable.Video.Spare.dev-a=low"], expected: ["Enable.Video.Spare.dev-a="], name: "unticking the last member at a device",
+        scope: "device", target: "[id='row-Video.Spare'] [value='low']" },
+      { expected: ["Enable.Video.Buffered=high"], name: "enabling an option off by default", target: "[id='row-Video.Buffered'] .fo-option-checkbox" },
+      { expected: ["Disable.Video.Recorded"], name: "clicking the text that names an option", target: "[id='row-Video.Recorded'] .fo-option-label" },
+      { expected: [], name: "arming an empty list at a device", scope: "device", target: "[id='row-Video.Spare'] .fo-option-checkbox" }
+    ];
+
+    for(const gesture of gestures) {
+
+      const outcomes = [ true, false ].map((laidOut) => {
+
+        const { configTable, dispatched, store } = tableSetup({ ...gesture, laidOut });
+
+        configTable.querySelector(gesture.target).click();
+
+        // The pages share one document, so each leaves it once its outcome is read: a later page carries the same ids, which a label's `for` resolves by, and the
+        // focus a later page's arming takes would stand this page's armed row down. The action list is copied for the same reason.
+        const outcome = { armed: store.state.armedOption, configured: store.state.configuredOptions, dispatched: [...dispatched],
+          facts: optionFacts(configTable, "Video.Spare") };
+
+        configTable.remove();
+
+        return outcome;
+      });
+
+      assert.deepEqual(outcomes[0].configured, gesture.expected, gesture.name + " in a column");
+      assert.deepEqual(outcomes[0], outcomes[1], gesture.name + " in a column and on a row");
+      assert.equal(outcomes[0].dispatched.length, 1, gesture.name + " dispatches one action");
+    }
+  });
+
+  test("a click on a table's empty space toggles nothing, where the same click on a row's whitespace toggles the row", () => {
+
+    using dom = createTestDom();
+
+    const { configTable, dispatched, store } = tableSetup();
+    const configured = store.state.configuredOptions;
+
+    for(const selector of [ ".fo-option-table-block", ".fo-table-caption", "[id='row-Video.Available']", "[id='row-Video.Available'] .fo-choice-group",
+      ".fo-table-rowlabel" ]) {
+
+      configTable.querySelector(selector).click();
+    }
+
+    assert.deepEqual(dispatched, [], "no click inside the table forwarded to a checkbox");
+    assert.equal(store.state.configuredOptions, configured);
+
+    configTable.querySelector("[id='row-Video.After']").click();
+
+    assert.deepEqual(store.state.configuredOptions, ["Enable.Video.After"], "precondition: the forward a row's whitespace takes is still in place");
+  });
+
+  test("a forced cell follows its deciding option's column in the walk a pick triggers, titled by that column's heading", () => {
+
+    using dom = createTestDom();
+
+    const { configTable } = tableSetup();
+    const titles = () => [...configTable.querySelectorAll("[id='row-Video.Available'] .fo-choice")].map((cell) => cell.title);
+    const forced = "Always included with the selection of HKSV records.";
+
+    assert.deepEqual(titles(), [ forced, "", "" ], "precondition: the recorded quality's default is forced");
+
+    configTable.querySelector("[id='row-Video.Recorded'] [value='medium']").click();
+
+    assert.deepEqual(titles(), [ "", forced, "" ], "the newly recorded quality is forced and the one before it is ordinary again");
+    assert.deepEqual([...configTable.querySelectorAll("[id='row-Video.Buffered'] .fo-choice-checkbox")].map((box) => box.checked), [ false, true, false ],
+      "and the followed default moved with it");
+  });
+
+  test("the table hides when a search shows none of its columns, and comes back with the columns a search does show", () => {
+
+    using dom = createTestDom();
+
+    const { configTable, store } = tableSetup();
+
+    store.dispatch({ query: "status", type: "filter:changed" });
+
+    assert.equal(tableBlock(configTable).classList.contains("fo-hidden"), true, "a search matching only an ordinary row hides the table");
+
+    store.dispatch({ query: "buffer", type: "filter:changed" });
+
+    assert.equal(tableBlock(configTable).classList.contains("fo-hidden"), false);
+    assert.deepEqual(TABLE_COLUMNS.map((name) => configTable.querySelector("[id='row-" + name + "']").classList.contains("fo-hidden")), [ true, true, false, true ],
+      "only the matching column shows");
+  });
+
+  test("a view left and returned to restores its table from the cache and re-derives it", () => {
+
+    using dom = createTestDom();
+
+    const { configTable, store } = tableSetup();
+    const block = tableBlock(configTable);
+
+    // The search changes while another view is mounted, so the global view's cached table has never seen it until the return walks it.
+    store.dispatch({ origin: "user", scope: TABLE_SCOPES.device, type: "scope:changed" });
+    store.dispatch({ query: "buffer", type: "filter:changed" });
+    store.dispatch({ origin: "user", scope: { kind: "global" }, type: "scope:changed" });
+
+    assert.ok(tableBlock(configTable) === block, "the table returned is the one that left");
+    assert.deepEqual(TABLE_COLUMNS.map((name) => block.querySelector("[id='row-" + name + "']").classList.contains("fo-hidden")), [ true, true, false, true ],
+      "and the return re-derived it against the search");
+    assert.deepEqual([...block.querySelectorAll(".fo-table-description")].map((line) => line.classList.contains("fo-hidden")), [ true, true, false, true ],
+      "the table writer included");
   });
 });

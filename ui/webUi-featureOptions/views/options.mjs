@@ -5,7 +5,8 @@
 "use strict";
 
 import { applyCategoryStates, captureCategoryStates, createElement } from "../utils.mjs";
-import { applyRowState, categoryShell, controlValueText, focusControl, optionRow, triStateTransition, valueCommitTransition } from "../rendering.mjs";
+import { applyRowState, applyTableState, categoryShell, controlValueText, focusControl, optionRow, optionTable, triStateTransition,
+  valueCommitTransition } from "../rendering.mjs";
 import { configIndex, editsHeld, modelLoaded, projection, scopeCacheKey, scopingControllerId, selectedDeviceId, tablePresentation } from "../selectors.mjs";
 import { holdsController, renameHonored, settledFactsMoved } from "../state.mjs";
 import { FeatureOptionsCategoryState } from "../categoryState.mjs";
@@ -27,11 +28,13 @@ const DEVICES_NOTICE_CLASS = "fo-devices-notice";
  *      a per-device cache, then puts back whatever the shared {@link tablePresentation} derivation says this surface shows - the view's restored or freshly-built
  *      option table with its persisted category-expansion state, a plugin's nothing-to-list notice, or nothing at all while a connection error owns the frame.
  *   3. **Lazy row materialization**: builds a category's row elements the first time that category needs them, which is either the user's own disclosure toggle or
- *      the first projection pass that finds the category open. A category nobody has opened carries no rows at all.
+ *      the first projection pass that finds the category open. A category nobody has opened carries no rows at all. An option a table lays out is built as its
+ *      table's column, the table standing where the first of its options would have stood as a row.
  *   4. **Per-row updates** on `option:set` / `option:cleared` / `options:reset` / `model:reverted` / `staging:failed`: walks the projection and re-derives each
  *      row's full state (tri-state, value-input, label color, visibility, dependency badge) in place through the shared `applyRowState` writer - attribute and class
  *      swaps on rows that already exist, run through the same writer construction uses, so no path can diverge from it. The walk first builds whatever rows an open
- *      category is missing, so what it derives is always the whole of what that category should be showing.
+ *      category is missing, so what it derives is always the whole of what that category should be showing, and it ends each category by laying out its option
+ *      tables through `applyTableState`, the writer their construction ends with.
  *   5. **Visibility updates** on `filter:changed`: the same projection walk, doing the same two jobs - materializing what an open category lacks, then re-deriving
  *      each row, which includes its visibility and the "requires parent" badge.
  *   6. **Controller-list arrival** on `controllers:loaded`: the view's own keyed state follows the list - a rename the lists prove carries the persisted
@@ -42,9 +45,10 @@ const DEVICES_NOTICE_CLASS = "fo-devices-notice";
  *      wrong scope, or a coordinated configuration write holds the store, so the reducer would refuse the write outright. Whichever it is, the table goes inert -
  *      every write-capable control disabled, the rows dimmed through a marker class. Derived at every row-state application, and re-derived through a projection
  *      walk on `commit:started` / `commit:failed`; see {@link applyBusyState}.
- *   8. **Click delegation** for: row clicks (forward to checkbox), checkbox changes (tri-state transition + action dispatch), value-control changes (value-commit
- *      transition + action dispatch). A gesture that leaves `configuredOptions` unchanged - a rejection, or an arm/disarm - restores the row through the shared
- *      applyRowState writer instead of relying on the projection walk.
+ *   8. **Click delegation** for: row clicks (forward to checkbox, except inside a table, where a click on empty space forwards nothing), checkbox changes
+ *      (tri-state transition + action dispatch), value-control changes (value-commit transition + action dispatch). A gesture that leaves `configuredOptions`
+ *      unchanged - a rejection, or an arm/disarm - restores the row through the shared applyRowState writer instead of relying on the projection walk. A table's
+ *      column is an option's row element, so every one of these paths serves it as it serves a row.
  *   9. **Category state persistence**: captures the current view's expand/collapse state on every toggle and on scope-change, restores it when entering a view,
  *      and carries a renamed controller's entries to its new key on every list-arriving action.
  *
@@ -435,7 +439,8 @@ export const mountOptionsView = ({ configTable, platform, signal, store }) => {
     schedulePostToggleSync();
   }, { capture: true, signal });
 
-  // Click delegation for rows. Forwards to the checkbox so a click in the row's whitespace toggles the option.
+  // Click delegation for rows. Forwards to the checkbox so a click in the row's whitespace toggles the option. A click anywhere inside a table is forwarded
+  // nowhere: a column's space is the empty part of a cell or a header, and reading it as a click on a row's whitespace would flip an option the user never aimed at.
   configTable.addEventListener("click", (event) => {
 
     // A secret option's reveal toggle is answered here and goes no further. It is neither an input nor a label, so the row forward below would otherwise read a
@@ -459,8 +464,11 @@ export const mountOptionsView = ({ configTable, platform, signal, store }) => {
      * deeper in the tree, and removing the item detaches the pressed button along with it - so the row lookup above already reads null by the time the event
      * arrives here, and the guard returns on `!row`. The token stays for the general case it names, which is any button a control puts inside a row and answers
      * without detaching itself.
+     *
+     * A table block is in the same list for the reason the comment above the listener gives: a column is a row element, so the row lookup finds one for a click
+     * on a cell's empty space, and the block is what says that space is not a row's whitespace.
      */
-    if(!row || event.target.closest("input, label, select, button")) {
+    if(!row || event.target.closest("input, label, select, button, .fo-option-table-block")) {
 
       return;
     }
@@ -703,17 +711,35 @@ const ensureRowsRendered = ({ details, state }) => {
   const fragment = document.createDocumentFragment();
   const deviceId = selectedDeviceId(state);
   const scopeKind = p.viewScope;
+  const tablesBuilt = new Set();
 
   for(const entry of categoryProjection.entries) {
 
-    fragment.appendChild(optionRow({ armed: state.armedOption === entry.expandedName, deviceId, entry, scopeKind }));
+    const placement = state.catalog.tableColumns[entry.expandedName.toLowerCase()];
+
+    if(placement === undefined) {
+
+      fragment.appendChild(optionRow({ armed: state.armedOption === entry.expandedName, deviceId, entry, scopeKind }));
+
+      continue;
+    }
+
+    // An option a table lays out renders as its column and never as a row. The table renders once, where the first of its options the projection carries would
+    // have rendered, so a table whose leading option this device is not offered still appears where its options do.
+    if(!tablesBuilt.has(placement.table)) {
+
+      tablesBuilt.add(placement.table);
+      fragment.appendChild(optionTable({ armedOption: state.armedOption, catalog: state.catalog, deviceId, entries: categoryProjection.entries, scopeKind,
+        table: placement.table }));
+    }
   }
 
   rowsContainer.appendChild(fragment);
   details.dataset.rowsRendered = "true";
 
-  // optionRow applies each row's full state through applyRowState at construction, so a freshly-materialized category arrives correct from its first render - no
-  // separate post-materialization apply pass is needed, and there is no window where a row exists without its derived state.
+  // optionRow applies each row's full state through applyRowState at construction, and optionTable applies its columns' the same way before laying the table out,
+  // so a freshly-materialized category arrives correct from its first render - no separate post-materialization apply pass is needed, and there is no window where
+  // a row or a table exists without its derived state.
 };
 
 /* Walk the projection and bring the table's presentation into agreement with the state: every open category holds its rows, and every row holds its derived state.
@@ -771,6 +797,13 @@ const applyProjectionToDom = ({ configTable, state }) => {
 
         applyRowState({ armed: state.armedOption === entry.expandedName, entry, row, scopeKind });
       }
+    }
+
+    // A table's columns are rows to the loop above, which finds each by its id inside its table. The table writer runs after them, since what it places on the
+    // table's rows is what the row writer has just written into each column.
+    for(const block of rowsContainer.querySelectorAll(".fo-option-table-block")) {
+
+      applyTableState({ block, entries: categoryProjection.entries });
     }
   }
 

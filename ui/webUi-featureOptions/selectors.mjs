@@ -344,7 +344,8 @@ export const tablePresentation = memoize({
  * @property {boolean} [forced] - Present on every member of an option declaring `includes`, and absent on every other option's: whether the option it names
  *           selects this member, so the row shows it ticked and locked whatever this option stores. The named option's selection is read as a plugin reads it,
  *           so a disabled one forces nothing, and one the page does not offer on this device forces as the plugin's own read would.
- * @property {string} [forcedBy] - Present beside `forced`: the name a forced member's title gives the option that decides it.
+ * @property {string} [forcedBy] - Present beside `forced`: the name a forced member's title gives the option that decides it, its column's heading where it
+ *           heads a column of the including option's own table and the page shows that column, and its expanded name anywhere else.
  * @property {string} label - The text the editor shows for this choice. An unknown member has no label of its own and shows its stored value.
  * @property {boolean} selected - Whether the row's shown value selects this member. For a forced member this is its own state, which a commit stores, rather than
  *           the tick the row shows.
@@ -471,6 +472,24 @@ const viewAdmitsOption = (scopes, viewKind) => {
   }
 };
 
+// Decide whether the page offers an option on the current view. The framework's own gate runs first: an option is offered here only at a view its declared scopes
+// admit, so a row the engine would refuse to resolve at this level is never composed. The plugin's validator then refines what survives, which is why it runs
+// second - it answers a device-kind question about rows the framework has already accepted, and never has to re-derive the scope rule to do it.
+const offersOption = ({ catalog, device, option, viewKind }) => viewAdmitsOption(option.scopes, viewKind) && catalog.validators.validOption(device, option);
+
+/* The name a forced member's title gives the option deciding it. Where the deciding option heads a column of the same table as the including one, and the page
+ * offers it here, the user reads it by its column's heading, whose cell on the forced cell's own row is the selection doing the deciding. Anywhere else, an
+ * ordinary row or a deciding option this device has no column for, the title names it by its expanded name, the one name that does not depend on what the page
+ * shows.
+ */
+const deciderName = ({ catalog, decider, device, expandedName, viewKind }) => {
+
+  const placement = catalog.tableColumns[decider.toLowerCase()];
+  const sharesTable = (placement !== undefined) && (placement.table === catalog.tableColumns[expandedName.toLowerCase()]?.table);
+
+  return (sharesTable && offersOption({ catalog, device, option: catalog.optionsByName[decider.toLowerCase()], viewKind })) ? placement.column.label : decider;
+};
+
 /* Resolve the list an option offers in the current context. An inline catalog list is its own answer and is used verbatim; a named source is the plugin's own
  * function, called with the controller, the device, and the raw entry.
  *
@@ -579,15 +598,7 @@ const computeProjection = (state) => {
 
     for(const option of (catalog.options[category.name] ?? [])) {
 
-      // The framework's own gate runs first: an option is offered here only at a view its declared scopes admit, so a row the engine would refuse to resolve at
-      // this level is never composed. The plugin's validator then refines what survives, which is why it runs second - it answers a device-kind question about
-      // rows the framework has already accepted, and never has to re-derive the scope rule to do it.
-      if(!viewAdmitsOption(option.scopes, viewKind)) {
-
-        continue;
-      }
-
-      if(!catalog.validators.validOption(device, option)) {
+      if(!offersOption({ catalog, device, option, viewKind })) {
 
         continue;
       }
@@ -663,8 +674,8 @@ const computeProjection = (state) => {
       if(offered) {
 
         const decider = catalog.includedOptions[expandedName.toLowerCase()];
-        const forced = (decider === undefined) ? undefined : { by: decider, values: resolveValueList({ catalog, configIndex: idx, controller: controllerId,
-          defaultWhenUnset: true, device: deviceId, domain, option: decider }) };
+        const forced = (decider === undefined) ? undefined : { by: deciderName({ catalog, decider, device, expandedName, viewKind }),
+          values: resolveValueList({ catalog, configIndex: idx, controller: controllerId, defaultWhenUnset: true, device: deviceId, domain, option: decider }) };
 
         choices = markChoices({ forced, offered, option, shown: value ?? defaultText, storedHere: (entryScope === viewScope) && (resolved.optionValue !== undefined) });
       }

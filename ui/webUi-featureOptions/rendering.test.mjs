@@ -4,8 +4,9 @@
  */
 "use strict";
 
-import { ALL_CHOICES, buildCatalogIndex, buildConfigIndex } from "../featureOptions.js";
-import { applyRowState, categoryShell, controlValueText, focusControl, optionRow, triStateTransition, valueCommitTransition } from "./rendering.mjs";
+import { ALL_CHOICES, buildCatalogIndex, buildConfigIndex, isValueOption } from "../featureOptions.js";
+import { applyRowState, applyTableState, categoryShell, controlValueText, focusControl, optionRow, optionTable, triStateTransition,
+  valueCommitTransition } from "./rendering.mjs";
 import { describe, test } from "node:test";
 import { initialState, reducer } from "./state.mjs";
 import assert from "node:assert/strict";
@@ -1388,7 +1389,7 @@ describe("the choice controls - construction", () => {
 
     const control = pickerRow(pickerState(), "Types").querySelector(".fo-option-value");
 
-    assert.equal(control.tagName, "FIELDSET", "several choices are a group");
+    assert.equal(control.tagName, "DIV", "several choices are a group");
     assert.equal(control.classList.contains("fo-option-value"), true, "the group is the control, so the class sits on it");
     assert.equal(control.classList.contains("fo-choice-group"), true);
     assert.equal(control.style.fontFamily, "", "member labels read in the inherited body font");
@@ -1399,7 +1400,7 @@ describe("the choice controls - construction", () => {
     using dom = createTestDom();
 
     /* The two classes answer different questions. `fo-option-value` is how the view finds whatever control a row is edited through, and `fo-field` is how the
-     * skin finds a field to dress. A picker's fieldset and a list editor's wrapper are controls without being fields - each is a box around native inputs of its
+     * skin finds a field to dress. A picker group and a list editor's wrapper are controls without being fields - each is a box around native inputs of its
      * own - so a field's surface keyed to either of them would paint a hard-edged rectangle behind the members it holds.
      */
     const state = pickerState();
@@ -1432,7 +1433,7 @@ describe("the choice presentation - what a declaration renders as", () => {
     const seven = pickerRow(state, "Seven").querySelector(".fo-option-value");
     const sixMembers = [...six.querySelectorAll(".fo-choice-checkbox")];
 
-    assert.equal(six.tagName, "FIELDSET", "six members still read at once, which is what a radio group is for");
+    assert.equal(six.tagName, "DIV", "six members still read at once, which is what a radio group is for");
     assert.equal(sixMembers.length, 6, "and all six are there");
     assert.ok(sixMembers.every((input) => input.type === "radio"), "as radios, since one of them is all the row can hold");
     assert.equal(seven.tagName, "SELECT", "the seventh member is where the dropdown's one-line face wins");
@@ -1447,7 +1448,7 @@ describe("the choice presentation - what a declaration renders as", () => {
     const state = pickerState();
 
     assert.equal(pickerRow(state, "Tier").querySelector(".fo-option-value").tagName, "SELECT", "a short list declared a dropdown stays a dropdown");
-    assert.equal(pickerRow(state, "SourcedRadio").querySelector(".fo-option-value").tagName, "FIELDSET",
+    assert.equal(pickerRow(state, "SourcedRadio").querySelector(".fo-option-value").tagName, "DIV",
       "and a source-backed list declared a radio group becomes one");
   });
 
@@ -1464,7 +1465,7 @@ describe("the choice presentation - what a declaration renders as", () => {
   });
 });
 
-/* The radio group. It is the checkbox group's own fieldset family wearing a different input, which is what lets the value read, the lock, the focus hand-off,
+/* The radio group. It is the checkbox group's own element and family wearing a different input, which is what lets the value read, the lock, the focus hand-off,
  * and the theme reach it without knowing which flavor they have. What these rows hold to is that the members carry the row's identity, that the row rests where
  * the projection says, and that a multiple choice beside it is untouched by any of it.
  */
@@ -1477,7 +1478,7 @@ describe("the radio group - construction and rest state", () => {
     const control = pickerRow(pickerState(), "Quality").querySelector(".fo-option-value");
     const inputs = [...control.querySelectorAll(".fo-choice-checkbox")];
 
-    assert.equal(control.tagName, "FIELDSET", "the same control a multiple choice builds");
+    assert.equal(control.tagName, "DIV", "the same control a multiple choice builds");
     assert.equal(control.classList.contains("fo-choice-group"), true, "in the same family, so the lock and the theme reach it unchanged");
     assert.deepEqual(inputs.map((input) => input.value), [ "low", "medium", "high" ], "the declared list, in the order it was declared");
     assert.deepEqual(inputs.map((input) => input.type), [ "radio", "radio", "radio" ]);
@@ -1749,7 +1750,7 @@ describe("the choice controls - applyRowState", () => {
     assert.equal(liveControl.getAttribute("aria-disabled"), null);
   });
 
-  test("a locked row disables every box of a group and marks the fieldset, and an unlocked one releases both", () => {
+  test("a locked row disables every box of a group and marks the group, and an unlocked one releases both", () => {
 
     using dom = createTestDom();
 
@@ -1831,7 +1832,7 @@ describe("focusControl", () => {
     assert.ok(document.activeElement === selectRow.querySelector(".fo-option-value"), "a dropdown takes focus itself");
 
     focusControl(groupRow.querySelector(".fo-option-value"));
-    assert.ok(document.activeElement === groupRow.querySelector(".fo-choice-checkbox"), "a fieldset is not focusable, so its first box takes it");
+    assert.ok(document.activeElement === groupRow.querySelector(".fo-choice-checkbox"), "a group is not focusable, so its first box takes it");
 
     focusControl(textRow.querySelector(".fo-option-value"));
     assert.ok(document.activeElement === textRow.querySelector(".fo-option-value"), "a text field takes focus itself");
@@ -2761,5 +2762,379 @@ describe("linked choices - a followed default", () => {
     assert.deepEqual(memberFacts(linkControl(state, "Kept")).map((member) => member.checked), [ false, true, false ], "and the group shows it");
     assert.equal(linkEntry(linkState({ configuredOptions: ["Disable.Link.Recorded"] }), "Kept").defaultText, "low",
       "a deciding option selecting nothing hands the row its declared default");
+  });
+});
+
+/* Option tables. The catalog below lays choice options over one inline list, declared in an order of the table's own rather than the catalog's: a radio single
+ * choice the others name, a list that always includes its selection, and a list off by default whose default follows it. The lists are grouped under a parent and
+ * the single choice is not, which is the mix that decides the block's dress.
+ */
+const TABLE_QUALITIES = [ { label: "High", value: "high" }, { label: "Medium", value: "medium" }, { label: "Low", value: "low" } ];
+
+const VIDEO_TABLE = {
+
+  columns: [ { label: "HKSV records", option: "Recorded" }, { label: "Available", option: "Available" }, { label: "Timeshift", option: "Buffered" } ],
+  description: "Native streaming qualities.",
+  rowLabel: "Quality"
+};
+
+const TABLE_OPTIONS = {
+
+  Video: [
+
+    { default: true, description: "Stream video natively.", name: "Native" },
+    { choices: TABLE_QUALITIES, default: true, defaultValue: ALL_CHOICES, description: "Offer the selected qualities.", group: "Native", includes: "Recorded",
+      multiple: true, name: "Available" },
+    { choices: TABLE_QUALITIES, default: false, defaultFrom: "Recorded", defaultValue: "low", description: "Buffer the selected qualities.", group: "Native",
+      multiple: true, name: "Buffered" },
+    { choices: TABLE_QUALITIES, default: true, defaultValue: "high", description: "Record from the selected quality.", name: "Recorded" }
+  ]
+};
+
+const tableState = ({ configuredOptions = [], device = false, query, validOption = () => true } = {}) => {
+
+  const catalog = {
+
+    ...buildCatalogIndex([{ description: "Video Options", name: "Video", tables: [VIDEO_TABLE] }], TABLE_OPTIONS),
+
+    choiceSources: {},
+    validators: { isController: () => false, validOption, validOptionCategory: () => true }
+  };
+
+  const base = reducer(initialState(), { catalog, configuredOptions, controllers: [], mode: "device-only", type: "model:loaded" });
+  const requested = reducer(base, { controllerId: null, type: "devices:requested" });
+  const loaded = reducer(requested, { controllerId: null, devices: LINK_DEVICES, error: "", seq: requested.devicesRequest.seq, type: "devices:loaded" });
+  const scoped = device ? reducer(loaded, { origin: "user", scope: DEVICE_SCOPE, type: "scope:changed" }) : loaded;
+
+  return (query === undefined) ? scoped : reducer(scoped, { query, type: "filter:changed" });
+};
+
+// Build the table a state's catalog declares, from the state's own projection, the way the view builds it on a category's first expand.
+const tableFor = (state) => {
+
+  const p = projection(state);
+  const entries = p.categories[0].entries;
+  const table = Object.values(state.catalog.tableColumns)[0].table;
+
+  return optionTable({ armedOption: state.armedOption, catalog: state.catalog, deviceId: (p.viewScope === "global") ? null : "dev-a", entries, scopeKind: p.viewScope,
+    table });
+};
+
+const columnIds = (block) => [...block.querySelectorAll(".fo-table-column")].map((column) => column.id);
+const rowLabelFacts = (block) => [...block.querySelectorAll(".fo-table-rowlabel")].map((label) => ({ text: label.textContent,
+  title: label.title, unknown: label.classList.contains("fo-choice-unknown") }));
+
+// Each cell of a column as the facts the rows below read: the member it holds, the grid row it sits on, and the text naming its input.
+const cellFacts = (block, name) => [...block.querySelectorAll("[id='row-" + name + "'] .fo-choice")].map((cell) => ({ row: cell.style.gridRow,
+  text: cell.querySelector(".fo-choice-text")?.textContent, value: cell.querySelector(".fo-choice-checkbox").value }));
+
+describe("option tables - structure", () => {
+
+  test("the block holds its caption, a grid the caption names, and one description line per column beneath, each opening with its heading", () => {
+
+    using dom = createTestDom();
+
+    const block = tableFor(tableState());
+    const caption = block.querySelector(".fo-table-caption");
+    const grid = block.querySelector(".fo-option-table");
+
+    assert.equal(block.classList.contains("fo-option-table-block"), true);
+    assert.equal(caption.textContent, "Native streaming qualities.");
+    assert.equal(grid.getAttribute("role"), "group", "the grid is one named group, the columns inside it");
+    assert.equal(grid.getAttribute("aria-labelledby"), caption.id, "and the caption is its name");
+    assert.deepEqual([...block.querySelectorAll(".fo-table-description")].map((line) => line.textContent), [ "HKSV records: Record from the selected quality.",
+      "Available: Offer the selected qualities.", "Timeshift: Buffer the selected qualities." ], "the descriptions read beneath the grid, in column order");
+    assert.ok(grid.compareDocumentPosition(block.querySelector(".fo-table-descriptions")) & Node.DOCUMENT_POSITION_FOLLOWING, "beneath the grid");
+  });
+
+  test("each column is its option's row element in the table's own order: a header holding the enable checkbox and its heading, then its choice group", () => {
+
+    using dom = createTestDom();
+
+    const block = tableFor(tableState());
+
+    assert.deepEqual(columnIds(block), [ "row-Video.Recorded", "row-Video.Available", "row-Video.Buffered" ], "the declared column order, not the catalog's");
+
+    for(const [ column, heading ] of [ [ "Video.Recorded", "HKSV records" ], [ "Video.Available", "Available" ], [ "Video.Buffered", "Timeshift" ] ]) {
+
+      const element = block.querySelector("[id='row-" + column + "']");
+      const [ head, group ] = element.children;
+
+      assert.equal(element.classList.contains("fo-option-row") && element.classList.contains("fo-table-column"), true, column + " is a row element and a column");
+      assert.equal(head.matches("label.fo-table-head"), true, column + "'s header is a label");
+      assert.equal(head.querySelector(".fo-option-checkbox").id, column, "the header's checkbox is the option's own, found by its expanded name");
+      assert.equal(head.querySelector(".fo-option-checkbox").name, column);
+      assert.equal(head.querySelector(".fo-option-label").textContent, heading, "the heading the column declares");
+      assert.equal(group.matches("div[role='group'].fo-option-value.fo-choice-group"), true, column + "'s value control is its choice group");
+    }
+
+    assert.deepEqual([...block.querySelectorAll("[id='row-Video.Recorded'] .fo-choice-checkbox")].map((box) => box.type + ":" + box.name),
+      [ "radio:Video.Recorded", "radio:Video.Recorded", "radio:Video.Recorded" ], "a single choice's cells are radio buttons sharing its name");
+    assert.deepEqual([...block.querySelectorAll("[id='row-Video.Available'] .fo-choice-checkbox")].map((box) => box.type), [ "checkbox", "checkbox", "checkbox" ]);
+  });
+
+  test("the row labels are the visible text, hidden from assistive tech, while each column's group is named by its heading and each cell by its row", () => {
+
+    using dom = createTestDom();
+
+    const block = tableFor(tableState());
+    const labels = block.querySelector(".fo-table-rowlabels");
+
+    assert.equal(labels.getAttribute("aria-hidden"), "true");
+    assert.equal(labels.querySelector(".fo-table-head").textContent, "Quality", "the row heading leads the column of labels");
+    assert.deepEqual(rowLabelFacts(block).map((label) => label.text), [ "High", "Medium", "Low" ]);
+
+    for(const group of block.querySelectorAll(".fo-table-column .fo-choice-group")) {
+
+      const heading = block.querySelector("[id='" + group.getAttribute("aria-labelledby") + "']");
+
+      assert.ok((heading !== null) && (heading.closest(".fo-table-column") === group.closest(".fo-table-column")), "a group is named by its own column's heading");
+      assert.equal(heading?.classList.contains("fo-option-label"), true);
+
+      // The description line sits beneath the grid, outside the column, so the group names it for assistive tech to read with the column.
+      const line = block.querySelector("[id='" + group.getAttribute("aria-describedby") + "']");
+
+      assert.equal(line?.classList.contains("fo-table-description"), true, "a group is described by a description line");
+      assert.equal(line?.textContent.startsWith(heading.textContent + ": "), true, "the line that opens with its own column's heading");
+    }
+
+    assert.deepEqual(cellFacts(block, "Video.Available").map((cell) => cell.text), [ "High", "Medium", "Low" ], "each cell's input is named by its row's text");
+  });
+
+  test("a single choice is a group of radio buttons in a column, wherever an ordinary row would offer it as a dropdown", () => {
+
+    using dom = createTestDom();
+
+    const state = sourcedTableState();
+
+    assert.equal(optionRow({ deviceId: null, entry: findEntry(state, "Modes", "Pick"), scopeKind: "global" }).querySelector(".fo-option-value").tagName, "SELECT",
+      "precondition: a source-backed single choice is a dropdown on an ordinary row");
+    assert.equal(sourcedTableFor(state).querySelector("[id='row-Modes.Pick'] .fo-option-value").tagName, "DIV", "and a group in its column");
+  });
+
+  test("an ordinary row's choice group is named by the row's own label, and every member's text sits in an element of its own", () => {
+
+    using dom = createTestDom();
+
+    const row = pickerRow(pickerState(), "Types");
+    const group = row.querySelector(".fo-choice-group");
+    const name = row.querySelector("[id='" + group.getAttribute("aria-labelledby") + "']");
+
+    assert.ok(name === row.querySelector(".fo-option-label"), "the group's name is the row's label");
+    assert.equal(name.textContent, "Detected types.");
+    assert.deepEqual([...group.querySelectorAll(".fo-choice")].map((member) => member.querySelector(".fo-choice-text")?.textContent), [ "A", "B", "C" ]);
+  });
+
+  test("every choice group is a div carrying the group role and the control's classes, on a row and in a column alike, named by the element naming its option", () => {
+
+    using dom = createTestDom();
+
+    // A column's group lays its members on the table's rows, which every engine does for a plain box, so the group is a div on a row and in a column alike, and
+    // the role is what makes it one group to assistive tech.
+    const rowGroup = pickerRow(pickerState(), "Types").querySelector(".fo-option-value");
+    const columnGroup = tableFor(tableState()).querySelector("[id='row-Video.Available'] .fo-option-value");
+
+    for(const { group, labelId, where } of [ { group: rowGroup, labelId: "label-Pick.Types", where: "a row" },
+      { group: columnGroup, labelId: "label-Video.Available", where: "a column" } ]) {
+
+      assert.equal(group.tagName, "DIV", "the group on " + where + " is a div");
+      assert.equal(group.getAttribute("role"), "group", "carrying the group role");
+      assert.deepEqual([...group.classList], [ "fo-option-value", "fo-choice-group" ], "and the classes the view and the skin find it by");
+      assert.equal(group.getAttribute("aria-labelledby"), labelId, "named by the element naming its option");
+    }
+
+    assert.equal(rowGroup.hasAttribute("aria-describedby"), false, "a row's label is its description, so its group names no description line");
+  });
+
+  test("an option the engine reads as value-centric edits a value on its row, a default declared as undefined included", () => {
+
+    using dom = createTestDom();
+
+    // The declaration's presence is what makes an option value-centric to the engine, so a row offering no field for it would leave a value the engine reads
+    // with no way to set it.
+    const open = { default: false, defaultValue: undefined, description: "An open value.", name: "Value" };
+    const catalog = { ...buildCatalogIndex([{ description: "Open Options", name: "Open" }], { Open: [open] }),
+      validators: { isController: () => false, validOption: () => true, validOptionCategory: () => true } };
+    const state = reducer(initialState(), { catalog, configuredOptions: [], controllers: [], mode: "device-only", type: "model:loaded" });
+
+    assert.equal(isValueOption(catalog, "Open.Value"), true, "precondition: the engine reads the option as value-centric");
+    assert.equal(optionRow({ deviceId: null, entry: findEntry(state, "Open", "Value"), scopeKind: "global" }).querySelector(".fo-option-value")?.tagName, "INPUT");
+  });
+});
+
+/* A table over a source, for the rows the columns' own lists decide. The source hands each option a list of its own, overlapping the others' in part, so the order
+ * a row is first offered in, the rows only one column offers, and the matching of a stored value against a row are each visible.
+ */
+const SOURCED_OPTIONS = {
+
+  Modes: [
+
+    { choices: "modes", default: true, defaultValue: "", description: "The front modes.", multiple: true, name: "Front" },
+    { choices: "modes", default: true, defaultValue: "", description: "The back modes.", multiple: true, name: "Back" },
+    { choices: "modes", default: true, defaultValue: "", description: "The picked mode.", name: "Pick" }
+  ]
+};
+
+const SOURCED_TABLE = { columns: [ { label: "Front", option: "Front" }, { label: "Back", option: "Back" }, { label: "Pick", option: "Pick" } ], description: "Modes.",
+  rowLabel: "Mode" };
+
+const MODE_LISTS = {
+
+  Back: [ { label: "B", value: "b" }, { label: "D", value: "d" } ],
+  Front: [ { label: "A", value: "a" }, { label: "B", value: "b" }, { label: "C", value: "c" } ],
+  Pick: [ { label: "D", value: "d" }, { label: "A", value: "a" } ]
+};
+
+const sourcedTableState = ({ configuredOptions = [] } = {}) => {
+
+  const catalog = {
+
+    ...buildCatalogIndex([{ description: "Mode Options", name: "Modes", tables: [SOURCED_TABLE] }], SOURCED_OPTIONS),
+
+    choiceSources: { modes: ({ option }) => MODE_LISTS[option.name] },
+    validators: { isController: () => false, validOption: () => true, validOptionCategory: () => true }
+  };
+
+  return reducer(initialState(), { catalog, configuredOptions, controllers: [], mode: "device-only", type: "model:loaded" });
+};
+
+const sourcedTableFor = (state) => optionTable({ armedOption: null, catalog: state.catalog, deviceId: null, entries: projection(state).categories[0].entries,
+  scopeKind: "global", table: SOURCED_TABLE });
+
+describe("option tables - rows", () => {
+
+  test("rows are the members the columns offer, in the order first offered, then each column's unknown members in column order, matched by folded value", () => {
+
+    using dom = createTestDom();
+
+    // Front stores a value no list offers in one casing and Back stores it in another, so the two share the row Front's spelling opens, while each of Back's and
+    // Pick's other unknown values opens a row of its own.
+    const block = sourcedTableFor(sourcedTableState({ configuredOptions: [ "Enable.Modes.Front=a,ZED", "Enable.Modes.Back=zed,yy", "Enable.Modes.Pick=q" ] }));
+    const unknown = { title: "Not offered for this device.", unknown: true };
+    const offered = { title: "", unknown: false };
+
+    assert.deepEqual(rowLabelFacts(block), [ { text: "A", ...offered }, { text: "B", ...offered }, { text: "C", ...offered }, { text: "D", ...offered },
+      { text: "ZED", ...unknown }, { text: "yy", ...unknown }, { text: "q", ...unknown } ], "an appended row's label wears the unknown member's mark and title");
+    assert.equal(block.querySelector(".fo-option-table").style.getPropertyValue("--fo-table-rows"), "7", "the row count reaches the grid's template");
+    assert.deepEqual(cellFacts(block, "Modes.Front").map(({ row, value }) => row + ":" + value), [ "1:a", "2:b", "3:c", "5:ZED" ]);
+    assert.deepEqual(cellFacts(block, "Modes.Back").map(({ row, value }) => row + ":" + value), [ "2:b", "4:d", "5:zed", "6:yy" ],
+      "each member sits on its own row, a row the column does not offer left empty");
+    assert.deepEqual(cellFacts(block, "Modes.Pick").map(({ row, value }) => row + ":" + value), [ "4:d", "1:a", "7:q" ]);
+  });
+
+  test("a member the row writer rebuilds is still a cell, placed on its row by the writer that runs after it", () => {
+
+    using dom = createTestDom();
+
+    const block = sourcedTableFor(sourcedTableState());
+    const stored = sourcedTableState({ configuredOptions: ["Enable.Modes.Back=b,zed"] });
+    const entries = projection(stored).categories[0].entries;
+
+    assert.equal(rowLabelFacts(block).length, 4, "precondition: no column stores a value its list lacks");
+
+    // The new member is one the group did not hold, so the row writer replaces every member of the column, and the table writer then places what it built.
+    applyRowState({ entry: entries.find((entry) => entry.name === "Back"), row: block.querySelector("[id='row-Modes.Back']"), scopeKind: "global" });
+    applyTableState({ block, entries });
+
+    assert.deepEqual(cellFacts(block, "Modes.Back"), [ { row: "2", text: "B", value: "b" }, { row: "4", text: "D", value: "d" },
+      { row: "5", text: "zed", value: "zed" } ], "each rebuilt member wraps its text as the builder did and sits on its row");
+    assert.equal(block.querySelector(".fo-option-table").style.getPropertyValue("--fo-table-rows"), "5");
+  });
+
+  test("a row label follows a stored unknown value that changes at an equal row count, and a walk that moves no row keeps every label node", () => {
+
+    using dom = createTestDom();
+
+    const block = sourcedTableFor(sourcedTableState({ configuredOptions: ["Enable.Modes.Back=b,zed"] }));
+    const labels = () => [...block.querySelectorAll(".fo-table-rowlabel")];
+
+    // The view's walk over a block: the row writer over each column, then the table writer, from the projection of what is stored.
+    const walk = (configuredOptions) => {
+
+      const entries = projection(sourcedTableState({ configuredOptions })).categories[0].entries;
+
+      for(const entry of entries) {
+
+        applyRowState({ entry, row: block.querySelector("[id='row-" + entry.expandedName + "']"), scopeKind: "global" });
+      }
+
+      applyTableState({ block, entries });
+    };
+
+    const before = labels();
+
+    walk(["Enable.Modes.Back=b,zed"]);
+
+    assert.ok(labels().every((label, index) => label === before[index]), "a walk that moves no row leaves every label node where it was");
+
+    walk(["Enable.Modes.Back=b,yy"]);
+
+    assert.deepEqual(rowLabelFacts(block).map((label) => label.text + (label.unknown ? " (unknown)" : "")), [ "A", "B", "C", "D", "yy (unknown)" ],
+      "the unknown row's label reads the value the second walk stores, at an equal row count");
+  });
+
+  test("the block hides when no column shows, each description line shows with its column, and a column the projection stops carrying hides", () => {
+
+    using dom = createTestDom();
+
+    const hiddenLines = (block) => [...block.querySelectorAll(".fo-table-description")].map((line) => line.classList.contains("fo-hidden"));
+
+    // A search matching one column's description alone hides the others and their lines, and one matching none of them hides the block.
+    const one = tableFor(tableState({ query: "buffer" }));
+
+    assert.equal(one.classList.contains("fo-hidden"), false, "a block with a column showing shows");
+    assert.deepEqual(hiddenLines(one), [ true, true, false ], "the description lines follow their columns");
+    assert.equal(tableFor(tableState({ query: "nothing matches this" })).classList.contains("fo-hidden"), true, "a block with no column showing hides");
+
+    // A device the deciding option is not offered on: re-deriving a block built with that column hides it and lays the rows out over the rest.
+    const block = tableFor(tableState());
+    const absent = tableState({ device: true, validOption: (device, option) => !device || (option.name !== "Recorded") });
+
+    applyTableState({ block, entries: projection(absent).categories[0].entries });
+
+    assert.equal(block.querySelector("[id='row-Video.Recorded']").classList.contains("fo-hidden"), true, "the column with no option behind it hides");
+    assert.deepEqual(hiddenLines(block), [ true, false, false ]);
+    assert.equal(block.classList.contains("fo-hidden"), false);
+  });
+
+  test("the block wears the grouped dress when every column it lays out is a grouped option's, and not while one of them is not", () => {
+
+    using dom = createTestDom();
+
+    assert.equal(tableFor(tableState()).classList.contains("grouped-option"), false, "the ungrouped recorded quality keeps the block plain");
+    assert.equal(tableFor(tableState({ device: true, validOption: (device, option) => !device || (option.name !== "Recorded") })).classList.contains("grouped-option"),
+      true, "with that column absent, every column left is grouped");
+  });
+
+  test("a forced cell names its deciding option by that option's column heading, and by its expanded name where the device has no such column", () => {
+
+    using dom = createTestDom();
+
+    // The recorded quality's default is High, the first row, so that is the cell its column forces.
+    const high = (block) => block.querySelector("[id='row-Video.Available'] .fo-choice").title;
+
+    assert.equal(high(tableFor(tableState())), "Always included with the selection of HKSV records.",
+      "the deciding option heads a column of the same table, so its heading names it");
+
+    const absent = tableFor(tableState({ device: true, validOption: (device, option) => !device || (option.name !== "Recorded") }));
+
+    assert.deepEqual(columnIds(absent), [ "row-Video.Available", "row-Video.Buffered" ], "precondition: the device has no column for the deciding option");
+    assert.equal(high(absent), "Always included with the selection of Video.Recorded.", "so the expanded name names it, as on an ordinary row");
+  });
+
+  test("a forced cell names a deciding option heading a column of another table by its expanded name", () => {
+
+    using dom = createTestDom();
+
+    // The deciding option heads the first table and the including option the second, so the heading that would name it stands in another table, beside none of
+    // the rows this cell's column reads by.
+    const tables = [ { columns: [{ label: "HKSV records", option: "Recorded" }], description: "Recorded qualities.", rowLabel: "Quality" },
+      { columns: [{ label: "Available", option: "Available" }], description: "Offered qualities.", rowLabel: "Quality" } ];
+    const catalog = { ...buildCatalogIndex([{ description: "Video Options", name: "Video", tables }], TABLE_OPTIONS), choiceSources: {},
+      validators: { isController: () => false, validOption: () => true, validOptionCategory: () => true } };
+    const state = reducer(initialState(), { catalog, configuredOptions: [], controllers: [], mode: "device-only", type: "model:loaded" });
+    const block = optionTable({ armedOption: null, catalog, deviceId: null, entries: projection(state).categories[0].entries, scopeKind: "global", table: tables[1] });
+
+    assert.equal(block.querySelector("[id='row-Video.Available'] .fo-choice").title, "Always included with the selection of Video.Recorded.");
   });
 });

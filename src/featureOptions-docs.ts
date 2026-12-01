@@ -66,6 +66,11 @@ const EMPTY_DEFAULT_LABEL = "none";
 // domain the catalog cannot enumerate, so the table reads it out as the word it means rather than printing a character a reader would have to go look up.
 const ALL_CHOICES_LABEL = "all";
 
+// The words a link between options reads as. A followed default's cell names the option whose selection it is, and an including option's description says whose
+// selection it always carries, each naming that option by its expanded name in a code span, the form a user types it in.
+const FOLLOWED_DEFAULT_PREFIX = "the selection of ";
+const INCLUDES_PREFIX = " Always includes the selection of ";
+
 // Whether a value option declares no value as its default: the empty string, or a defaultValue key present with an undefined value. The renderer and the default
 // cell both ask this one question, so the "none" word and the cell that shows it alone agree on which defaults are empty.
 function hasEmptyDefault(option: FeatureOptionEntry): boolean {
@@ -236,18 +241,27 @@ export function renderFeatureOptionsReference<TOptionMeta = unknown, TCategoryMe
       // invalid config value - through the one renderer that also words every spelling standing for something else. The legend reads every default as what applies
       // when the option is left unset, so a value option that is off by default says so first and names its value as what enabling it applies: "disabled, 30 when
       // enabled". An empty default reads "none" alone whether the option is on or off, because being off and having no value are the same state...the wrapped form
-      // would say it twice. A toggle shows enabled / disabled, and every cell reads `default` by truthiness.
+      // would say it twice. An option following another's selection names that option in place of its declared value, which answers only when the option it
+      // follows selects nothing, so it reads as a selection whatever its declaration holds and takes the wrap like any other default when it is off. A toggle shows
+      // enabled / disabled, and every cell reads `default` by truthiness. The option a link names is the index's, the expanded name the catalog build composed.
+      const followed = catalog.followedOptions[key.toLowerCase()];
+      const shownDefault = (followed === undefined) ? renderDefaultValue(option) : FOLLOWED_DEFAULT_PREFIX + renderCodeSpan(followed);
       const defaultCell = isValueOption(catalog, key) ?
-        ((option.default || hasEmptyDefault(option)) ? renderDefaultValue(option) : "disabled, " + renderDefaultValue(option) + " when enabled") :
+        ((option.default || ((followed === undefined) && hasEmptyDefault(option))) ? shownDefault : "disabled, " + shownDefault + " when enabled") :
         (option.default ? "enabled" : "disabled");
+
+      // The sentence an including option's description carries, naming the option whose selection it always includes, or nothing for an option that includes none.
+      const included = catalog.includedOptions[key.toLowerCase()];
+      const includesSentence = (included === undefined) ? "" : INCLUDES_PREFIX + renderCodeSpan(included) + ".";
 
       // The optional plugin-private scope suffix, appended to the description cell. Omitted cleanly when the hook returns `undefined`.
       const scopeSuffix = describeOptionScope?.(option, category) ?? "";
 
-      // The full description cell: the option description, any inline choices, the bolded default, then any scope suffix. The description, the choices, and the
-      // rendered default are catalog-derived text and are escaped for safe table embedding, a choice's value as a code span and everything else as plain text; the
-      // scope suffix is hook-owned markup the plugin controls (e.g. a "<BR>") and passes through verbatim.
-      const descriptionCell = escapeCellText(option.description) + renderChoices(option) + " **(default: " + defaultCell + ")**." + scopeSuffix;
+      // The full description cell: the option description, any inline choices, the sentence naming what it always includes, the bolded default, then any scope
+      // suffix. The description, the choices, and the rendered default are catalog-derived text and are escaped for safe table embedding, a choice's value and a
+      // linked option's name as a code span and everything else as plain text; the scope suffix is hook-owned markup the plugin controls (e.g. a "<BR>") and
+      // passes through verbatim.
+      const descriptionCell = escapeCellText(option.description) + renderChoices(option) + includesSentence + " **(default: " + defaultCell + ")**." + scopeSuffix;
 
       return { descriptionCell, keyCell };
     });

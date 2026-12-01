@@ -11,9 +11,10 @@
  *   - **Pure functional core.** Catalog and config indices ({@link CatalogIndex}, {@link ConfigIndex}) carry every derived view of the catalog and configured options;
  *     pure builders ({@link buildCatalogIndex}, {@link buildConfigIndex}) construct them from raw inputs; pure transforms ({@link applySetOption},
  *     {@link applyClearOption}, {@link normalizeConfiguredOptions}) compute new configured-options arrays without mutation; pure queries ({@link resolveScope},
- *     {@link getDefaultValue}, {@link isValueOption}, {@link hasValueContent}, {@link optionExists}, {@link isDependencyMet}, {@link expandOption},
- *     {@link enumerateConfiguredEntries}) answer scope-aware questions over those indices. This is the single source of truth for option-array semantics, consumed
- *     wherever immutable state is the discipline (reducer-driven UIs, server-side renderers, time-travel debuggers, future consumers we have not built yet).
+ *     {@link resolveValueDefault}, {@link resolveValueList}, {@link getDefaultValue}, {@link isValueOption}, {@link hasValueContent}, {@link optionExists},
+ *     {@link isDependencyMet}, {@link expandOption}, {@link enumerateConfiguredEntries}) answer scope-aware questions over those indices. This is the single
+ *     source of truth for option-array semantics, consumed wherever immutable state is the discipline (reducer-driven UIs, server-side renderers, time-travel
+ *     debuggers, future consumers we have not built yet).
  *
  *   - **Imperative class façade.** {@link FeatureOptions} bundles a {@link CatalogIndex}, a configured-options array, and a {@link ConfigIndex} into one object whose
  *     mutating methods (`setOption` / `clearOption` / the setters) delegate to the pure transforms internally. This is the legacy-friendly surface used by every
@@ -50,7 +51,7 @@
  * given" - so it reduces that request to clearing the scope.
  *
  * An option declaring {@link FeatureOptionEntry.multiple} is the exception, because for a list "on, with nothing selected" is a selection like any other and has
- * to be tellable from the bare enable that resolves the registered default. Its zero-length payload therefore reads canonically at either scope, so
+ * to be tellable from the bare enable that resolves the option's default. Its zero-length payload therefore reads canonically at either scope, so
  * `Enable.Motion.SmartDetect=` and `Enable.Motion.SmartDetect.ABC123=` each store the empty selection. The exception reaches the empty payload alone: an all-"="
  * payload is base64-padding-shaped and stays with the legacy reading for every option.
  *
@@ -169,19 +170,34 @@ export const ALL_CHOICES = "*";
  *
  * @property choices         - Optional. The list of values this option offers, which makes its editor a picker rather than a free-text field. A string names a
  *                             source the plugin's webUI registers in its `ui.choices` bag; an array is a fixed list declared inline. Either way the editor offers
- *                             the list and the configuration stores the chosen value, or values for a `multiple` option. Storage, scope resolution, and
- *                             {@link FeatureOptions.value} never consult it, and parsing consults it at one point alone: a legacy `Enable.Option.segment` entry reads
- *                             its single trailing segment against the declaration, an inline member as the value and any other legal identifier as the scope it
- *                             names, so declaring `choices` changes how such an entry parses. A source resolver receives the controller,
- *                             the device (undefined at global and controller scope), and the option, and returns the list for that context; it must be a pure,
- *                             cheap function of those three, since it runs on every projection recompute - the same cadence as the webUI's `validOption`. A
- *                             string naming a source no resolver answers to fails the webUI at catalog load. An inline list is validated here at catalog build,
- *                             members and default alike; a source-backed default cannot be, because the domain it draws on exists only on the page that holds the
- *                             device record.
+ *                             the list and the configuration stores the chosen value, or values for a `multiple` option. Storage and scope resolution never
+ *                             consult it, {@link FeatureOptions.value} reads it only through a followed default (see `defaultFrom`), and parsing consults it at one
+ *                             point alone: a legacy `Enable.Option.segment` entry reads its single trailing segment against the declaration, an inline member as the
+ *                             value and any other legal identifier as the scope it names, so declaring `choices` changes how such an entry parses. A source
+ *                             resolver receives the controller, the device (undefined at global and controller scope), and the option, and returns the list for
+ *                             that context; it must be a pure, cheap function of those three, since it runs on every projection recompute - the same cadence as
+ *                             the webUI's `validOption`. A string naming a source no resolver answers to fails the webUI at catalog load. An inline list is
+ *                             validated here at catalog build, members and default alike; a source-backed default cannot be, because the domain it draws on
+ *                             exists only on the page that holds the device record.
  * @property default         - Default enabled/disabled state for this feature option.
- * @property defaultValue    - Optional. Default value for value-based feature options.
+ * @property defaultFrom     - Optional. Another choice option in this category, named relative to the category as `group` names its parent, whose selection is
+ *                             this option's default. While this option stores no selection of its own, every read that answers its default answers that option's
+ *                             selection, read as a plugin reads it at the same identity and over the same domain (see {@link resolveValueDefault}), and
+ *                             `defaultValue` answers whenever that selection is empty. {@link FeatureOptions.valueList}, {@link FeatureOptions.value} and the
+ *                             settings page all follow it, while {@link FeatureOptions.valueDefault} keeps answering the declaration. An option that is off by
+ *                             default follows while it is off, and enabling it stores the selection it shows at that moment, so from then on it stays put. The
+ *                             option it names declares the same `choices`, a single choice follows no `multiple` one, and no chain of links leads back to where it
+ *                             started; {@link buildCatalogIndex} refuses anything else.
+ * @property defaultValue    - Optional. Default value for value-based feature options. On an option declaring `defaultFrom`, the default that answers whenever the
+ *                             option it follows selects nothing.
  * @property description     - Description of the feature option for display or documentation.
  * @property group           - Optional. Grouping/category for the feature option.
+ * @property includes        - Optional. Another choice option in this category, named as `defaultFrom` names one, whose selection this option always includes. It
+ *                             states a rule the plugin enforces: the settings page shows that option's selected members ticked and locked in this option's list
+ *                             and the generated documentation states the rule, while no read applies it - {@link FeatureOptions.valueList} answers this option's
+ *                             own selection, and a disabled option still reads empty. The page never writes an included member into this option's stored list
+ *                             and never removes one the list already holds. Declared on a `multiple` option whose `choices` match the named option's;
+ *                             {@link buildCatalogIndex} refuses anything else.
  * @property inputSize       - Optional. Width, in characters, of a field the user TYPES a value into. Defaults to 5. Every such field reads it - the free-text
  *                             field, the masked field a `secret` declares, and the field a list editor takes its next entry in - while a control that OFFERS a
  *                             list sizes itself to the members it holds and reads nothing here.
@@ -246,9 +262,11 @@ export interface FeatureOptionEntry<TMeta = unknown> {
 
   choices?: string | readonly FeatureOptionChoice[];
   default: boolean;
+  defaultFrom?: string;
   defaultValue?: number | string;
   description: string;
   group?: string;
+  includes?: string;
   inputSize?: number;
   meta?: TMeta;
   multiple?: boolean;
@@ -369,9 +387,16 @@ export interface RemovedListEntry {
  *
  * @property categories             - The raw category list, preserved for callers that need to iterate it (rendering, validation, log enumeration).
  * @property defaults               - Lowercased-key map from canonical option name (the form {@link expandOption} produces) to its catalog-declared default.
+ * @property followedOptions        - Lowercased-key map from the canonical name of an option declaring {@link FeatureOptionEntry.defaultFrom} to the expanded name of
+ *                                    the option it follows, composed at catalog build from the category-relative name the link declares, so every read of a
+ *                                    followed default finds that option in O(1) and none composes its name again. The value keeps the catalog's own casing, as
+ *                                    `groupParents` does. Empty for a catalog declaring no `defaultFrom`.
  * @property groupParents           - Lowercased-key reverse index from a child option's canonical name to its parent group's expanded name. The value keeps the
  *                                    catalog's own casing, which is the spelling scope resolution and the webUI read it back as.
  * @property groups                 - Forward index from a parent group's expanded name to its child options' expanded names.
+ * @property includedOptions        - Lowercased-key map from the canonical name of an option declaring {@link FeatureOptionEntry.includes} to the expanded name of
+ *                                    the option whose selection it includes, composed and cased as `followedOptions` is. Empty for a catalog declaring no
+ *                                    `includes`.
  * @property multipleOptionNames    - Every {@link FeatureOptionEntry.multiple} option's expanded name, in the catalog's own casing and declaration order,
  *                                    precomputed so a consumer asking which options store a list needs no second walk of the categories and options maps.
  * @property options                - The raw options map, preserved alongside categories for the same reason.
@@ -393,8 +418,10 @@ export interface CatalogIndex {
 
   readonly categories: readonly FeatureCategoryEntry[];
   readonly defaults: Readonly<Record<string, boolean>>;
+  readonly followedOptions: Readonly<Record<string, string>>;
   readonly groupParents: Readonly<Record<string, string>>;
   readonly groups: Readonly<Record<string, readonly string[]>>;
+  readonly includedOptions: Readonly<Record<string, string>>;
   readonly multipleOptionNames: readonly string[];
   readonly options: Readonly<Record<string, readonly FeatureOptionEntry[]>>;
   readonly optionsByName: Readonly<Record<string, FeatureOptionEntry>>;
@@ -524,10 +551,10 @@ export interface ConsolidatedValueArgs {
  * stored value read against.
  *
  * @property controller       - Optional controller scope identifier.
- * @property defaultWhenUnset - Optional. Read an option that is enabled at an explicit scope with nothing stored as its registered default rather than as the
- *                              empty list. It reaches that one state and no other: a disabled option, an option the catalog does not carry, and one that is not
- *                              value-centric all still read empty, and a `multiple` option whose selection the user emptied stays empty, since emptying it was
- *                              a choice the user made rather than a value they omitted.
+ * @property defaultWhenUnset - Optional. Read an option that is enabled at an explicit scope with nothing stored as its default, the one
+ *                              {@link resolveValueDefault} answers, rather than as the empty list. It reaches that one state and no other: a disabled option, an
+ *                              option the catalog does not carry, and one that is not value-centric all still read empty, and a `multiple` option whose selection
+ *                              the user emptied stays empty, since emptying it was a choice the user made rather than a value they omitted.
  * @property device           - Optional device scope identifier.
  * @property domain           - Optional. The values the option offers in this context, which a plugin derives from whatever the device reported. Supplying it is
  *                              what lets the read drop a stored value the device no longer offers and expand an {@link ALL_CHOICES} default. Omit it for an
@@ -1040,7 +1067,7 @@ function firstSpellingByFold(values: readonly string[]): Map<string, string> {
  * Matching folds case, and a match answers in the domain's spelling: a stored "medium" selects a domain's "Medium" and reads back as "Medium", because the domain
  * is the authority on how the values it offers are spelled. The fold is matching-only - nothing stored is rewritten - and it lives at this chokepoint alone,
  * which is the honest scope to state: {@link FeatureOptions.value} and the readers built on it are handed no domain, so they answer stored or declared text
- * verbatim.
+ * verbatim, and a followed default in the spelling the followed option's own read gives it.
  *
  * An entry no member of the domain folds to is reported rather than discarded, in the text it was stored as, since the domain has no spelling to offer for a
  * value it does not carry. A device that stops offering a value the user chose earlier - a detection type a firmware update withdrew, a relay output a smaller
@@ -1396,10 +1423,10 @@ function catalogError(detail: string, entry: string): Error {
 }
 
 // Validate a catalog entry's picker declarations, throwing on any combination the engine cannot honor. `style` is editor vocabulary the engine never reads. `choices`
-// reaches the parser at the legacy single trailing segment and valueList as the domain an inline list supplies, and `multiple` reaches the empty selection the
-// grammar spells, value() answers and logFeature words, along with the split valueList reads. What these declarations mostly need is catalog integrity, which has one
-// home: they are checked here beside the renderer declaration, and a plugin learns about a malformed catalog when it builds one rather than when a user opens the
-// settings page.
+// reaches the parser at the legacy single trailing segment, and valueList and a followed default as the domain an inline list supplies, and `multiple` reaches the
+// empty selection the grammar spells, value() answers and logFeature words, along with the split valueList reads. What these declarations mostly need is catalog
+// integrity, which has one home: they are checked here beside the renderer declaration, and a plugin learns about a malformed catalog when it builds one rather
+// than when a user opens the settings page.
 //
 // A source-backed list is the one declaration this cannot fully check. The domain a source derives exists only on the page holding the device record, so neither
 // its members nor whether the default names one of them is knowable here; the webUI checks what it can see in turn, rejecting a source name no resolver answers to.
@@ -1495,6 +1522,138 @@ function validateChoiceDeclaration(option: FeatureOptionEntry, entry: string): v
   }
 }
 
+/* Whether one option's choices declaration matches another's: one source name, or inline lists equal member for member in value, label, and order. Every check
+ * relating one option's list to another's asks here, since a selection means the same thing on another option only when the rows it picks among are the same
+ * rows, and a list labelled or ordered another way is a different list however its values compare. Each caller refuses an option declaring no choices before it
+ * asks, so each side here declares some.
+ */
+function sameChoiceDeclarations(left: NonNullable<FeatureOptionEntry["choices"]>, right: NonNullable<FeatureOptionEntry["choices"]>): boolean {
+
+  if((typeof left === "string") || (typeof right === "string")) {
+
+    return left === right;
+  }
+
+  return (left.length === right.length) && left.every((choice, index) => {
+
+    const other = right[index];
+
+    return (choice.value === other?.value) && (choice.label === other.label);
+  });
+}
+
+// The fields an option declares a link to another option through. Each refusal a link draws opens with the field's own phrase, so the error names the field the
+// plugin wrote.
+const LINK_FIELDS = [ "defaultFrom", "includes" ] as const;
+
+type LinkField = typeof LINK_FIELDS[number];
+
+const LINK_PHRASES: Readonly<Record<LinkField, string>> = { defaultFrom: "a defaultFrom", includes: "an includes" };
+
+// One link a catalog declares: the option declaring it, by its expanded name and its entry, the field it is declared through, and the expanded name it names.
+interface CatalogLink {
+
+  entry: string;
+  field: LinkField;
+  option: FeatureOptionEntry;
+  target: string;
+}
+
+/* Refuse every link the engine cannot honor. The check runs once the whole catalog has registered, as the group check does, so a link may name an option declared
+ * after it, and each refusal names the option declaring the link.
+ *
+ * A link relates choice options over one shared list: a followed default is read against the list the dependent offers, and an included member is shown as one of
+ * the dependent's own members, so options with no list, or with different lists, have nothing a link could carry between them. A list can follow or include a
+ * single choice's selection, which is one of its members, while a single choice cannot follow a list, whose selection need not be one member. An included member
+ * is a member a list shows ticked, so only a list includes. And a walk from link to link has to end, because reading a followed default reads the option it
+ * follows, which may follow another in turn.
+ */
+function validateLinks(links: readonly CatalogLink[], optionsByName: Readonly<Record<string, FeatureOptionEntry>>): void {
+
+  const outgoing = createRegistry<CatalogLink[]>();
+
+  for(const link of links) {
+
+    const phrase = LINK_PHRASES[link.field];
+
+    // The declaring option's own faults are named first, since each is a fault whatever the link names: the first refusal an author meets is then one they fix
+    // in the option they wrote, rather than one about the option it names whose fix only uncovers the fault behind it.
+    if(link.option.choices === undefined) {
+
+      throw catalogError(phrase + " on an option without choices", link.entry);
+    }
+
+    if((link.field === "includes") && !isMultipleOption(link.option)) {
+
+      throw catalogError("an includes outside a multiple choice", link.entry);
+    }
+
+    const named = optionsByName[link.target.toLowerCase()];
+
+    if(!named) {
+
+      throw catalogError(phrase + " naming \"" + link.target + "\", which no option registers,", link.entry);
+    }
+
+    if(named === link.option) {
+
+      throw catalogError(phrase + " naming the option itself", link.entry);
+    }
+
+    if(named.choices === undefined) {
+
+      throw catalogError(phrase + " naming \"" + link.target + "\", which declares no choices,", link.entry);
+    }
+
+    if(!sameChoiceDeclarations(link.option.choices, named.choices)) {
+
+      throw catalogError(phrase + " naming \"" + link.target + "\", whose choices differ,", link.entry);
+    }
+
+    if((link.field === "defaultFrom") && !isMultipleOption(link.option) && isMultipleOption(named)) {
+
+      throw catalogError("a defaultFrom on a single choice naming the multiple choice \"" + link.target + "\"", link.entry);
+    }
+
+    (outgoing[link.entry.toLowerCase()] ??= []).push(link);
+  }
+
+  // A depth-first walk over the links, whichever field each one is declared through. Reaching an option already on the walk's current path closes a cycle, which
+  // the link closing it names; an option whose links have all been walked ends the walk there, since nothing past it leads back.
+  const onPath = new Set<string>();
+  const walked = new Set<string>();
+
+  const walk = (key: string): void => {
+
+    if(walked.has(key)) {
+
+      return;
+    }
+
+    onPath.add(key);
+
+    for(const link of outgoing[key] ?? []) {
+
+      const next = link.target.toLowerCase();
+
+      if(onPath.has(next)) {
+
+        throw catalogError("a link cycle through \"" + link.target + "\"", link.entry);
+      }
+
+      walk(next);
+    }
+
+    onPath.delete(key);
+    walked.add(key);
+  };
+
+  for(const key of Object.keys(outgoing)) {
+
+    walk(key);
+  }
+}
+
 // Build one of the catalog index's registries. Every registry here is keyed on names a plugin declares, so it starts from no prototype: a membership test or a
 // bracket read then answers only for what the catalog registered and never for a property every plain object inherits. The assertion is what carries the key and
 // value types across, since `Object.create` is declared to return `any`.
@@ -1505,11 +1664,14 @@ function createRegistry<T>(): Record<string, T> {
 
 /**
  * Build the catalog-derived index from raw categories + options. The result carries the raw inputs alongside every derivation needed for O(1) catalog queries -
- * defaults, value-options registry, groups (both directions), renderers, the raw-entry lookup, and the longest-first cache the entry parser consumes. Throws when a
- * built-in formatter name on a `render` declaration does not resolve, and on any picker declaration the engine cannot honor (see {@link FeatureOptionEntry.choices}
- * and {@link FeatureOptionEntry.multiple}), and when two entries expand to the same lowercased name, and when a `group` names a parent no option registers,
- * refusing a broken parent/child relation at load time rather than leaving a child with no resolvable ancestor, surfacing the misconfiguration at load time
- * rather than degrading a display path in silence.
+ * defaults, value-options registry, groups (both directions), renderers, the raw-entry lookup, the link registries, and the longest-first
+ * cache the entry parser consumes. Throws when a built-in formatter name on a `render` declaration does not resolve, and on any picker declaration the engine
+ * cannot honor (see {@link FeatureOptionEntry.choices} and {@link FeatureOptionEntry.multiple}), and when two entries expand to the same lowercased name, and when a
+ * `group` names a parent no option registers, refusing a broken parent/child relation at load time rather than leaving a child with no resolvable ancestor,
+ * surfacing the misconfiguration at load time rather than degrading a display path in silence. A link between options is refused on the same terms (see
+ * {@link FeatureOptionEntry.defaultFrom} and {@link FeatureOptionEntry.includes}): one naming no option or its own, one on or naming an option without choices,
+ * one between options whose choices differ, an `includes` on an option that is not `multiple`, a `defaultFrom` on a single choice naming a `multiple` one, and
+ * links that lead back to where they started.
  *
  * The index is the catalog-side input to every other pure helper in this module. Build it once per catalog; reuse it across every configured-options mutation
  * because the catalog is unchanged across those mutations. Categories without an entry in the options map are skipped silently (a plugin defines a category for
@@ -1523,8 +1685,11 @@ function createRegistry<T>(): Record<string, T> {
 export function buildCatalogIndex(categories: readonly FeatureCategoryEntry[], options: Readonly<Record<string, readonly FeatureOptionEntry[]>>): CatalogIndex {
 
   const defaults = createRegistry<boolean>();
+  const followedOptions = createRegistry<string>();
   const groupParents = createRegistry<string>();
   const groups = createRegistry<string[]>();
+  const includedOptions = createRegistry<string>();
+  const links: CatalogLink[] = [];
   const multipleOptionNames: string[] = [];
   const optionsByName = createRegistry<FeatureOptionEntry>();
   const renderers = createRegistry<(value: string) => string>();
@@ -1617,6 +1782,18 @@ export function buildCatalogIndex(categories: readonly FeatureCategoryEntry[], o
         (groups[expandedGroup] ??= []).push(entry);
         groupParents[key] = expandedGroup;
       }
+
+      // Gather the option's links as the loop meets them, each named in full the way its group is, so the check after the loop reads them without walking the
+      // categories again.
+      for(const field of LINK_FIELDS) {
+
+        const target = option[field];
+
+        if(target !== undefined) {
+
+          links.push({ entry, field, option, target: expandOption(category, target) });
+        }
+      }
     }
   }
 
@@ -1639,12 +1816,24 @@ export function buildCatalogIndex(categories: readonly FeatureCategoryEntry[], o
     }
   }
 
+  validateLinks(links, optionsByName);
+
+  // Each accepted link's expanded name goes into its field's registry under the declaring option's key, written from the one list the check above has just
+  // accepted, so a registry holds exactly the name the catalog validated and every reader finds it there rather than composing it a second way.
+  const linkRegistries: Readonly<Record<LinkField, Record<string, string>>> = { defaultFrom: followedOptions, includes: includedOptions };
+
+  for(const link of links) {
+
+    linkRegistries[link.field][link.entry.toLowerCase()] = link.target;
+  }
+
   // Cache the value-option names sorted longest-first. parseEntry consumes this directly on every Enable-entry parse; precomputing here means the sort runs once
   // per catalog change rather than once per parse. The list mirrors valueOptions's key set, so any future mutation that touches valueOptions must rebuild through
   // this method to keep the two views consistent.
   const sortedValueOptionNames = Object.keys(valueOptions).sort((a, b) => b.length - a.length);
 
-  return { categories, defaults, groupParents, groups, multipleOptionNames, options, optionsByName, renderers, scopes, sortedValueOptionNames, valueOptions };
+  return { categories, defaults, followedOptions, groupParents, groups, includedOptions, multipleOptionNames, options, optionsByName, renderers, scopes,
+    sortedValueOptionNames, valueOptions };
 }
 
 /**
@@ -1978,7 +2167,7 @@ export function normalizeConfiguredOptions(catalog: CatalogIndex, configuredOpti
  * also modernizes anything still in the legacy form.
  *
  * An option declaring {@link FeatureOptionEntry.multiple} reads a SUPPLIED empty value as content-bearing rather than as nothing given: the empty selection is a
- * state the list can be in, told apart from the bare enable that resolves the registered default, so it composes the bare-delimiter entry at either scope. This
+ * state the list can be in, told apart from the bare enable that resolves the option's default, so it composes the bare-delimiter entry at either scope. This
  * turns on the caller supplying the value, not on what the value says: omit `value` and a list behaves like every other option, composing the bare entry
  * globally and reducing to a clear at a scope.
  *
@@ -2371,6 +2560,166 @@ export function resolveScope({ catalog, configIndex, controller, defaultReturnVa
 }
 
 /**
+ * Answer a value option's default text at an identity: the selection of the option its {@link FeatureOptionEntry.defaultFrom} names when that selection is not
+ * empty, and its own declared `defaultValue` otherwise. What an option follows is its entry in the catalog's {@link CatalogIndex.followedOptions}, the expanded
+ * name the catalog build composed, so the read composes no name of its own, and an option declaring no `defaultFrom` answers its declaration, as
+ * {@link FeatureOptions.valueDefault} does, for one registry miss more.
+ *
+ * The followed option's selection is read as a plugin reads it - {@link resolveValueList} with `defaultWhenUnset`, at the same identity and over the caller's
+ * domain - so a followed option that is disabled, or whose selection is empty or names nothing the domain offers, hands the answer back to `defaultValue`, and one
+ * that follows another option in turn answers through that one. The selection comes back in the list grammar, a single choice's as its one member. This is the
+ * one statement of the default every read answers: {@link FeatureOptions.value} for an option nobody configured, {@link FeatureOptions.valueList} at its
+ * `defaultWhenUnset` substitution, and the settings page's preview and the default its commits compare against.
+ *
+ * @param args
+ * @param args.catalog     - The catalog index.
+ * @param args.configIndex - The configured-options lookup index.
+ * @param args.controller  - Optional controller scope identifier.
+ * @param args.device      - Optional device scope identifier.
+ * @param args.domain      - Optional. The values the option offers in this context, the domain a followed selection is read against. See
+ *                           {@link ValueListArgs.domain}.
+ * @param args.option      - The option key (case-insensitive).
+ *
+ * @returns The default text, or `undefined` for an option that is not value-centric and for one the catalog does not carry.
+ *
+ * @category Feature Options
+ */
+export function resolveValueDefault({ catalog, configIndex, controller, device, domain, option }: {
+
+  catalog: CatalogIndex;
+  configIndex: ConfigIndex;
+  controller?: string;
+  device?: string;
+  domain?: readonly string[];
+  option: string;
+}): string | undefined {
+
+  const key = option.toLowerCase();
+  const followed = catalog.followedOptions[key];
+
+  if(followed === undefined) {
+
+    return catalog.valueOptions[key]?.toString();
+  }
+
+  const selection = resolveValueList({ catalog, configIndex, controller, defaultWhenUnset: true, device, domain, option: followed });
+
+  return selection.length ? formatValueList(selection) : catalog.valueOptions[key]?.toString();
+}
+
+/**
+ * Answer what a picker option's stored value selects, resolved through the scope hierarchy: the pure form of {@link FeatureOptions.valueList}, which delegates
+ * here, so a reducer-driven consumer holding the catalog and configured-options indices reads a list exactly as a plugin does. See that method for the readings
+ * each domain gives and for what `defaultWhenUnset` changes.
+ *
+ * @param args
+ * @param args.catalog          - The catalog index.
+ * @param args.configIndex      - The configured-options lookup index.
+ * @param args.controller       - Optional controller scope identifier.
+ * @param args.defaultWhenUnset - Optional. Read an option enabled with nothing stored as its default. See {@link ValueListArgs}.
+ * @param args.device           - Optional device scope identifier.
+ * @param args.domain           - Optional values available in this context.
+ * @param args.option           - Feature option to read (case-insensitive).
+ *
+ * @returns The selected values, or an empty list when the option resolves to none.
+ *
+ * @category Feature Options
+ */
+export function resolveValueList({ catalog, configIndex, controller, defaultWhenUnset, device, domain, option }: ValueListArgs & {
+
+  catalog: CatalogIndex;
+  configIndex: ConfigIndex;
+}): readonly string[] {
+
+  const entry = catalog.optionsByName[option.toLowerCase()];
+
+  if(!entry || !isValueOption(catalog, option)) {
+
+    return [];
+  }
+
+  const reading: ValueReading = { catalog, configIndex, controller, device, domain, option };
+  const resolvedValue = resolvedValueText(reading, resolveScope(reading));
+
+  // The substitution keys on the one resolution that means "enabled here, nothing given" and on no other. `null` is disabled or not value-centric, where there
+  // is nothing to default to, and the empty string is a list the user emptied on purpose, where the default is precisely what they said they did not want. An
+  // option carrying no registered default substitutes undefined and falls through to the empty list below, exactly as it reads without the flag.
+  const value = (defaultWhenUnset && (resolvedValue === undefined)) ? resolveValueDefault(reading) : resolvedValue;
+
+  if((value === null) || (value === undefined)) {
+
+    return [];
+  }
+
+  // The caller's domain wins, then the inline list the catalog already holds - restating a static list at the call site would give the same option a second
+  // declaration of what it offers. A source-backed option has neither, since the domain it draws on lives on the page.
+  const resolvedDomain = domain ?? inlineChoices(entry)?.map((choice) => choice.value);
+
+  if(resolvedDomain) {
+
+    return selectValues({ domain: resolvedDomain, multiple: isMultipleOption(entry), value }).selected;
+  }
+
+  return isMultipleOption(entry) ? parseValueList(value) : [value];
+}
+
+// The arguments one read of one option at one identity takes: the catalog and configured-options indices, the identity, the option, and the domain a list is read
+// against. The scope walk accepts the same object, so a read that walks the hierarchy and then renders the result hands the walk and the rendering the one object
+// it built.
+interface ValueReading {
+
+  catalog: CatalogIndex;
+  configIndex: ConfigIndex;
+  controller?: string;
+  defaultReturnValue?: boolean;
+  device?: string;
+  domain?: readonly string[];
+  option: string;
+}
+
+/* Render a resolved view into the value vocabulary every value read answers in - a string, `null` for a disabled option, `undefined` for one enabled at an
+ * explicit scope with nothing stored - closing an option nobody configured with its default. The class's `value` and `consolidatedValue` render through here and
+ * so does resolveValueList, so the order the readings are taken in is stated once and no read can come to take a resolution differently from another.
+ *
+ * The reading arrives whole, as the object the caller's scope walk was handed, rather than spread into an arguments object of its own. `value` is a hot path, and
+ * sharing the walk's object holds a read to the one object its walk needs anyway, so following a default costs an option declaring no `defaultFrom` nothing but
+ * one lookup more where nothing was configured.
+ */
+function resolvedValueText(reading: ValueReading, resolved: ResolvedOptionEntry): Nullable<string | undefined> {
+
+  // If the option has been explicitly disabled at any scope, or wasn't configured and its default is disabled, there's no value.
+  if(!resolved.enabled) {
+
+    return null;
+  }
+
+  // If we found a non-empty explicit value in the index, return it. An empty string is deliberately treated as unspecified for an option storing a single value -
+  // from the user's perspective an empty value is the same as not setting one - so it falls through to the default or "enabled, no value" resolution below rather
+  // than being returned verbatim.
+  if(resolved.optionValue) {
+
+    return resolved.optionValue;
+  }
+
+  // A list reads its stored empty the other way: the user unchecked everything, which is a selection they made and not a value they omitted, so it comes back
+  // verbatim. Only the stored empty reaches here - a non-empty value returned above - so the catalog lookup runs on the one state that needs it.
+  if((resolved.optionValue === "") && isMultipleOption(reading.catalog.optionsByName[reading.option.toLowerCase()])) {
+
+    return resolved.optionValue;
+  }
+
+  // The option is enabled but has no explicit value. If it wasn't configured at any scope (scope is "none"), its default answers, read at the same identity and
+  // over the same domain as the option itself.
+  if(resolved.scope === "none") {
+
+    return resolveValueDefault(reading) ?? null;
+  }
+
+  // The option is enabled at an explicit scope but no value was provided...return undefined to indicate "enabled, no value."
+  return undefined;
+}
+
+/**
  * Return the catalog-declared default for a feature option, falling back to a caller-supplied default for options that don't appear in the catalog at all.
  *
  * @param args
@@ -2616,9 +2965,9 @@ export class FeatureOptions {
    * Return the value-centric default an option's catalog declaration registers, rendered as a string.
    *
    * The value-axis companion to {@link FeatureOptions.defaultValue | defaultValue}, which answers the boolean axis. This reports the declaration alone - no scope
-   * resolution, no expansion - so an {@link ALL_CHOICES} default comes back as the wildcard itself and reading it against a domain stays
-   * {@link FeatureOptions.valueList | valueList}'s job. A declared-empty default answers the empty string, which is the declaration as written and a different
-   * answer from the `undefined` that says there is no value-centric default here at all.
+   * resolution, no expansion, and no followed default, which {@link resolveValueDefault} answers - so an {@link ALL_CHOICES} default comes back as the wildcard
+   * itself and reading it against a domain stays {@link FeatureOptions.valueList | valueList}'s job. A declared-empty default answers the empty string, which is
+   * the declaration as written and a different answer from the `undefined` that says there is no value-centric default here at all.
    *
    * @param option        - Feature option to check (case-insensitive).
    *
@@ -2747,15 +3096,15 @@ export class FeatureOptions {
     return isValueOption(this.#catalog, option);
   }
 
-  // One level's state of an option, read through the public readers alone so each level resolves exactly what `test` and `value` answer from that vantage. An
-  // enabled value-centric option with nothing stored resolves its registered default, and `valueDefault` answers the declaration in string form, so the stringified
-  // user input the registry stores and a catalog default typed as `number | string` always compare as strings. `value` answers null for an option that is not
-  // value-centric and `valueDefault` undefined, so such an option carries no value, exactly as a disabled one does.
+  // One level's state of an option, read through `test` and `value` so each level resolves exactly what they answer from that vantage. An enabled value-centric
+  // option with nothing stored resolves its default at that level's identity - the one `value` answers for an option nobody configured - in string form, so the
+  // stringified user input the registry stores and a catalog default typed as `number | string` always compare as strings. `value` answers null for an option
+  // that is not value-centric and its default is undefined, so such an option carries no value, exactly as a disabled one does.
   #featureState(option: string, device?: string, controller?: string): FeatureLogState {
 
     const enabled = this.test(option, device, controller);
 
-    return { enabled, value: enabled ? (this.value(option, device, controller) ?? this.valueDefault(option)) : undefined };
+    return { enabled, value: enabled ? (this.value(option, device, controller) ?? this.#defaultText(option, device, controller)) : undefined };
   }
 
   // The line one level's state earns against the state it inherits, as the arguments a logger takes, or undefined where the level earns none. This one statement of
@@ -2837,11 +3186,13 @@ export class FeatureOptions {
    *
    * The caller names the owners it is configuring - a device, a controller, a device beneath its controller, or no owner at all - and the call reads the option at
    * each level they reach through {@link FeatureOptions.test} and {@link FeatureOptions.value}: the device as it resolves beneath its controller, the controller on
-   * its own, the global level, and the catalog default above them all. The walk runs lowest first, comparing each level with the one above it, and the first level
-   * that differs from what it inherits is where the setting was made, so that level names the line. A device line writes through the device's logger under
+   * its own, the global level, and the option's default above them all. The walk runs lowest first, comparing each level with the one above it, and the first
+   * level that differs from what it inherits is where the setting was made, so that level names the line. A device line writes through the device's logger under
    * `label`; a controller line writes through the controller's logger and a global line through the plugin's, each under `kindLabel` when the caller supplies one.
    * A level that restates the one above it - a device entry equal to the global one - is not where the setting was made and names nothing, and a call where every
-   * level matches the catalog default is silent.
+   * level matches the option's default is silent. A level that sets nothing resolves the default `value` answers there, so an option declaring
+   * {@link FeatureOptionEntry.defaultFrom} that nobody configured follows the option it names at every level, and reads as set only where what it follows
+   * differs from the level above.
    *
    * Each line is written once. A written line is remembered by its level, its owner, the option, and the label it carried, so the devices a global or controller
    * setting governs announce it once between them and a repeated call stays silent. Changing the catalog or the configured options - through any setter, or through
@@ -2922,9 +3273,10 @@ export class FeatureOptions {
 
     levels.push({ label: kindLabel ?? label, log, scope: "global", state: this.#featureState(option) });
 
-    // The catalog default is the state the global level inherits. It closes the walk without ever naming a line of its own.
+    // The option's default is the state the global level inherits, its value the one an unconfigured global read answers. It closes the walk without ever naming a
+    // line of its own.
     const defaultEnabled = this.defaultValue(option);
-    const defaultState: FeatureLogState = { enabled: defaultEnabled, value: defaultEnabled ? this.valueDefault(option) : undefined };
+    const defaultState: FeatureLogState = { enabled: defaultEnabled, value: defaultEnabled ? this.#defaultText(option) : undefined };
 
     // The first level, lowest first, that differs from the level above it is where the setting was made, so it names the line and the walk ends there whether or not
     // the line is written. A level that restates what it inherits made no setting, and a call where no level differs is silent.
@@ -3130,12 +3482,18 @@ export class FeatureOptions {
     return true;
   }
 
-  // The reads that answer what an option resolves to for an identity walk the hierarchy through here, so the arguments the walk takes are stated once rather than
-  // at each reader. That is what keeps `scope`, `test`, `value`, and `consolidatedValue` from coming to disagree about what an option resolves to for a given
-  // identity. `isDependencyMet` is the exception by design: it delegates whole to its pure function, which resolves the parent option through the same core.
+  // The arguments every read of an option at an identity takes, stated once rather than at each reader. The reads that answer what an option resolves to walk the
+  // hierarchy with them, and `value` and `consolidatedValue` render their walk's result with the same object, which is what keeps `scope`, `test`, `value`, and
+  // `consolidatedValue` from coming to disagree about what an option resolves to for a given identity. `isDependencyMet` is the exception by design: it delegates
+  // whole to its pure function, which resolves the parent option through the same core.
+  #reading(option: string, device?: string, controller?: string): ValueReading {
+
+    return { catalog: this.#catalog, configIndex: this.#configIndex, controller, defaultReturnValue: this.defaultReturnValue, device, option };
+  }
+
   #resolve(option: string, device?: string, controller?: string): ResolvedOptionEntry {
 
-    return resolveScope({ catalog: this.#catalog, configIndex: this.#configIndex, controller, defaultReturnValue: this.defaultReturnValue, device, option });
+    return resolveScope(this.#reading(option, device, controller));
   }
 
   /**
@@ -3166,43 +3524,19 @@ export class FeatureOptions {
     return this.#resolve(option, device, controller).enabled;
   }
 
-  // Render a resolved view into the value vocabulary `value` and `consolidatedValue` both answer in - a string, `null` for a disabled option, `undefined` for one
-  // enabled at an explicit scope with nothing stored. Both reads render through here, so neither can come to read a resolution differently from the other.
-  #valueOf(option: string, resolved: ResolvedOptionEntry): Nullable<string | undefined> {
+  // An option's default at an identity, as resolveValueDefault answers it with no domain - the reading `value` gives an option nobody configured. logFeature
+  // reads a level's default through here, so the state it compares a level against is the one the reads answer.
+  #defaultText(option: string, device?: string, controller?: string): string | undefined {
 
-    // If the option has been explicitly disabled at any scope, or wasn't configured and its default is disabled, there's no value.
-    if(!resolved.enabled) {
-
-      return null;
-    }
-
-    // If we found a non-empty explicit value in the index, return it. An empty string is deliberately treated as unspecified for an option storing a single value -
-    // from the user's perspective an empty value is the same as not setting one - so it falls through to the default or "enabled, no value" resolution below rather
-    // than being returned verbatim.
-    if(resolved.optionValue) {
-
-      return resolved.optionValue;
-    }
-
-    // A list reads its stored empty the other way: the user unchecked everything, which is a selection they made and not a value they omitted, so it comes back
-    // verbatim. Only the stored empty reaches here - a non-empty value returned above - so the catalog lookup runs on the one state that needs it.
-    if((resolved.optionValue === "") && isMultipleOption(this.#catalog.optionsByName[option.toLowerCase()])) {
-
-      return resolved.optionValue;
-    }
-
-    // The option is enabled but has no explicit value. If it wasn't configured at any scope (scope is "none"), fall back to the registered default value.
-    if(resolved.scope === "none") {
-
-      return this.valueDefault(option) ?? null;
-    }
-
-    // The option is enabled at an explicit scope but no value was provided...return undefined to indicate "enabled, no value."
-    return undefined;
+    return resolveValueDefault(this.#reading(option, device, controller));
   }
 
   /**
    * Return the value associated with a value-centric feature option, traversing the scope hierarchy.
+   *
+   * An option nobody configured at any scope answers its default, as {@link resolveValueDefault} answers it with no domain: the selection of the option its
+   * {@link FeatureOptionEntry.defaultFrom} names, in the spelling that option's own read gives it, and its registered default otherwise, which
+   * {@link FeatureOptions.valueDefault} goes on answering whatever the option follows.
    *
    * @param option        - Feature option to check.
    * @param device        - Optional device scope identifier.
@@ -3221,26 +3555,31 @@ export class FeatureOptions {
       return null;
     }
 
-    return this.#valueOf(option, this.#resolve(option, device, controller));
+    // One reading serves the walk and the rendering alike, so the read allocates nothing past what its walk needs. See resolvedValueText.
+    const reading = this.#reading(option, device, controller);
+
+    return resolvedValueText(reading, resolveScope(reading));
   }
 
   // The precedence {@link FeatureOptions.consolidatedValue} and {@link FeatureOptions.consolidatedFlag} both implement: an explicit entry at the resolved scope
   // wins outright, in every state it can be in; otherwise the caller's fallback; otherwise the value the render function itself answers at scope "none", which
   // for the boolean axis is already the catalog default (resolveScope's own "none" branch computes resolved.enabled through the identical call defaultValue()
-  // makes) and for the value axis is #valueOf's own internal default-closing branch. One statement of the precedence; each public method supplies only how it
-  // reads a resolved entry.
+  // makes) and for the value axis is resolvedValueText's own default-closing branch. One statement of the precedence; each public method supplies only how it
+  // reads a resolved entry. The render is handed the reading the walk took, so a render that reads a default reads it at the identity the walk resolved, through
+  // the one object the walk needs anyway.
   #resolveConsolidated<T>({ controller, device, fallback, option, render }: {
 
     controller?: string;
     device?: string;
     fallback?: T;
     option: string;
-    render: (resolved: ResolvedOptionEntry) => T;
+    render: (resolved: ResolvedOptionEntry, reading: ValueReading) => T;
   }): T {
 
-    const resolved = this.#resolve(option, device, controller);
+    const reading = this.#reading(option, device, controller);
+    const resolved = resolveScope(reading);
 
-    return (resolved.scope !== "none") ? render(resolved) : (fallback ?? render(resolved));
+    return (resolved.scope !== "none") ? render(resolved, reading) : (fallback ?? render(resolved, reading));
   }
 
   /**
@@ -3281,8 +3620,9 @@ export class FeatureOptions {
    *
    * One rule decides it, and it is one rule because a setting a user can reach in two places needs a single statement of which one answers. A configured option
    * rules in every state it can be in - enabled with a value, disabled, or enabled with no value at all - because configuring an option is the user saying what
-   * they want, so `fallback` never outranks an entry the user wrote. An option nobody has configured yields to the property. The catalog's registered default
-   * closes the chain, so an unconfigured option with no property beside it answers exactly what {@link FeatureOptions.value | value} answers.
+   * they want, so `fallback` never outranks an entry the user wrote. An option nobody has configured yields to the property. The option's default, as
+   * {@link resolveValueDefault} answers it, closes the chain, so an unconfigured option with no property beside it answers exactly what
+   * {@link FeatureOptions.value | value} answers.
    *
    * Configured-ness here is the resolution's own scope rather than {@link FeatureOptions.exists | exists}. The walk honors the entry's declared scopes, so an entry
    * written where the option does not apply cannot make it configured for an identity it never reaches; `exists` reads the configured entries alone and is blind to
@@ -3299,7 +3639,7 @@ export class FeatureOptions {
    * @param args.fallback   - Optional. The configuration property that answers for an option nobody has configured. See {@link ConsolidatedValueArgs}.
    * @param args.option     - Feature option to read (case-insensitive).
    *
-   * @returns The configured entry's value, the fallback, or the registered default, in the vocabulary described above.
+   * @returns The configured entry's value, the fallback, or the option's default, in the vocabulary described above.
    *
    * @example
    *
@@ -3320,14 +3660,14 @@ export class FeatureOptions {
     }
 
     // The precedence itself is the shared step's, so the only thing left here is how a resolved entry reads on the value axis: what the user wrote decides at
-    // any scope that answers for this identity, and at no scope the property answers first with the catalog's registered default behind it.
-    return this.#resolveConsolidated({ controller, device, fallback, option, render: (entry) => this.#valueOf(option, entry) });
+    // any scope that answers for this identity, and at no scope the property answers first with the option's default behind it.
+    return this.#resolveConsolidated({ controller, device, fallback, option, render: (resolved, reading) => resolvedValueText(reading, resolved) });
   }
 
   /**
-   * Return what a picker option's stored value selects, resolved through the scope hierarchy. The list read that pairs with {@link FeatureOptions.value | value},
-   * which stays the single resolution: this method asks it what the option resolves to and then reads that text against a domain, rather than walking the
-   * hierarchy a second time.
+   * Return what a picker option's stored value selects, resolved through the scope hierarchy. The list read that pairs with {@link FeatureOptions.value | value}:
+   * it delegates to {@link resolveValueList}, which renders the resolution through the same reading `value` does and then reads that text against a domain, so
+   * the two can never disagree about what an option resolves to.
    *
    * The domain decides how much reading happens. Supply one - the values the device actually reports - and the result is the members of that domain the stored
    * value selects, in domain order, with an {@link ALL_CHOICES} default expanded and any value the device no longer offers dropped. Supply none and an option
@@ -3337,13 +3677,14 @@ export class FeatureOptions {
    * An option that resolves to nothing reads as the empty list - disabled at some scope, enabled with no value, emptied on purpose, unknown to the catalog, or
    * not value-centric at all. There is no separate "nothing here" answer to check for, so a caller iterates the result and is done.
    *
-   * Asking for `defaultWhenUnset` changes exactly one of those readings: an option enabled at an explicit scope with nothing stored answers its registered
-   * default, read against the same domain and expanded the same way a stored value would be. The others hold - an emptied selection is a choice the user made
-   * and stays empty, and a disabled option has no value to substitute for.
+   * An option nobody configured reads its default, and asking for `defaultWhenUnset` extends that to exactly one more of the readings above: an option enabled at
+   * an explicit scope with nothing stored answers its default too. In each case the default is {@link resolveValueDefault}'s - the followed option's selection for
+   * an option declaring {@link FeatureOptionEntry.defaultFrom}, its registered default otherwise - read against the same domain and expanded the same way a stored
+   * value would be. The others hold - an emptied selection is a choice the user made and stays empty, and a disabled option has no value to substitute for.
    *
    * @param args
    * @param args.controller       - Optional controller scope identifier.
-   * @param args.defaultWhenUnset - Optional. Read an option enabled with nothing stored as its registered default. See {@link ValueListArgs}.
+   * @param args.defaultWhenUnset - Optional. Read an option enabled with nothing stored as its default. See {@link ValueListArgs}.
    * @param args.device           - Optional device scope identifier.
    * @param args.domain           - Optional values available in this context.
    * @param args.option           - Feature option to read.
@@ -3362,35 +3703,7 @@ export class FeatureOptions {
    */
   public valueList({ controller, defaultWhenUnset, device, domain, option }: ValueListArgs): readonly string[] {
 
-    const entry = this.#catalog.optionsByName[option.toLowerCase()];
-
-    if(!entry || !this.isValue(option)) {
-
-      return [];
-    }
-
-    const resolvedValue = this.value(option, device, controller);
-
-    // The substitution keys on the one resolution that means "enabled here, nothing given" and on no other. `null` is disabled or not value-centric, where there
-    // is nothing to default to, and the empty string is a list the user emptied on purpose, where the default is precisely what they said they did not want. An
-    // option carrying no registered default substitutes undefined and falls through to the empty list below, exactly as it reads without the flag.
-    const value = (defaultWhenUnset && (resolvedValue === undefined)) ? this.valueDefault(option) : resolvedValue;
-
-    if((value === null) || (value === undefined)) {
-
-      return [];
-    }
-
-    // The caller's domain wins, then the inline list the catalog already holds - restating a static list at the call site would give the same option two
-    // declarations of what it offers. A source-backed option has neither, since the domain it draws on lives on the page.
-    const resolvedDomain = domain ?? inlineChoices(entry)?.map((choice) => choice.value);
-
-    if(resolvedDomain) {
-
-      return selectValues({ domain: resolvedDomain, multiple: isMultipleOption(entry), value }).selected;
-    }
-
-    return isMultipleOption(entry) ? parseValueList(value) : [value];
+    return resolveValueList({ catalog: this.#catalog, configIndex: this.#configIndex, controller, defaultWhenUnset, device, domain, option });
   }
 
   /**

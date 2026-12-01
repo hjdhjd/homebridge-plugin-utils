@@ -5,6 +5,7 @@
 "use strict";
 
 import { ALL_CHOICES, buildCatalogIndex } from "../featureOptions.js";
+import { FOLLOWED_CASES, FOLLOWED_CATEGORIES, FOLLOWED_DEVICE, FOLLOWED_OPTIONS } from "./followedDefault.fixtures.mjs";
 import { configIndex, editsHeld, modelLoaded, projection, scopeCacheKey, scopingControllerId, selectedController, selectedControllerId, selectedDevice, selectedDeviceId,
   stagingPending, tablePresentation } from "./selectors.mjs";
 import { controllerNoticeCopy, initialState, reducer } from "./state.mjs";
@@ -1355,5 +1356,97 @@ describe("projection - a list member the device does not offer", () => {
 
     assert.deepEqual(action, { args: { enabled: true, id: "dev-a", option: "List.Preset", value: "a,b" }, type: "option:set" },
       "the edit stores the members the device offers, and nothing it never offered");
+  });
+});
+
+/* The followed-default case table, read through the projection. The engine's suite reads the same rows through `FeatureOptions.valueList`, and each row answers
+ * one selection on the engine's side and the page's alike: here it is the selection the row previews, which is what the page shows a dependent that nobody
+ * configured.
+ */
+describe("projection - the followed-default case table", () => {
+
+  const followedState = ({ configuredOptions, device }) => {
+
+    const catalog = {
+
+      ...buildCatalogIndex(FOLLOWED_CATEGORIES, FOLLOWED_OPTIONS),
+
+      choiceSources: {},
+      validators: { isController: () => false, validOption: () => true, validOptionCategory: () => true }
+    };
+
+    const base = reducer(initialState(), { catalog, configuredOptions, controllers: [], mode: "device-only", type: "model:loaded" });
+    const requested = reducer(base, { controllerId: null, type: "devices:requested" });
+    const loaded = reducer(requested, { controllerId: null, devices: [{ firmwareRevision: "1", manufacturer: "X", model: "Y", name: "Camera",
+      serialNumber: FOLLOWED_DEVICE }], error: "", seq: requested.devicesRequest.seq, type: "devices:loaded" });
+
+    return (device === undefined) ? loaded : reducer(loaded, { origin: "user", scope: { controllerId: null, deviceId: device, kind: "device" }, type: "scope:changed" });
+  };
+
+  for(const row of FOLLOWED_CASES) {
+
+    test(row.name, () => {
+
+      const entry = projection(followedState(row)).categories[0].entries.find((candidate) => candidate.expandedName === row.option);
+
+      assert.equal(entry.scope, "none", "precondition: the dependent is configured nowhere");
+      assert.deepEqual(entry.choices.filter((choice) => choice.selected).map((choice) => choice.value), row.expected);
+    });
+  }
+});
+
+/* The members an including option's row carries. Every member of such an option carries whether the option it names forces it, beside the name a forced member's
+ * title gives that option; every other option's members keep the shape they have always had, which the rows above compare exactly.
+ */
+describe("projection - an including option's members", () => {
+
+  const QUALITIES = [ { label: "High", value: "high" }, { label: "Low", value: "low" } ];
+
+  const includingState = (configuredOptions) => {
+
+    const catalog = {
+
+      ...buildCatalogIndex([{ description: "Include Options", name: "Inc" }], { Inc: [
+
+        { choices: QUALITIES, default: true, defaultValue: "high", description: "The deciding quality.", name: "Decider" },
+        { choices: QUALITIES, default: true, defaultValue: "low", description: "The including list.", includes: "Decider", multiple: true, name: "Including" }
+      ] }),
+
+      choiceSources: {},
+      validators: { isController: () => false, validOption: () => true, validOptionCategory: () => true }
+    };
+
+    return reducer(initialState(), { catalog, configuredOptions, controllers: [], mode: "device-only", type: "model:loaded" });
+  };
+
+  const including = (configuredOptions) => projection(includingState(configuredOptions)).categories[0].entries.find((entry) => entry.name === "Including");
+  const decider = (configuredOptions) => projection(includingState(configuredOptions)).categories[0].entries.find((entry) => entry.name === "Decider");
+
+  test("marks the members the named option selects as forced, leaving each member's own selection as it is", () => {
+
+    assert.deepEqual(including([]).choices, [ { forced: true, forcedBy: "Inc.Decider", label: "High", selected: false, unknown: false, value: "high" },
+      { forced: false, forcedBy: "Inc.Decider", label: "Low", selected: true, unknown: false, value: "low" } ]);
+    assert.deepEqual(decider([]).choices, [ { label: "High", selected: true, unknown: false, value: "high" }, { label: "Low", selected: false, unknown: false,
+      value: "low" } ], "the option it names keeps the members every other option carries");
+  });
+
+  test("reads the named option as the plugin reads it, so a disabled one forces nothing and a stored one forces its own selection", () => {
+
+    assert.deepEqual(including(["Disable.Inc.Decider"]).choices.map((choice) => choice.forced), [ false, false ]);
+    assert.deepEqual(including(["Enable.Inc.Decider=low"]).choices.map((choice) => choice.forced), [ false, true ]);
+  });
+
+  test("reads the named option at the device in view, so a selection stored at that device decides what its page forces", () => {
+
+    const base = includingState([ "Enable.Inc.Decider=high", "Enable.Inc.Decider.dev-a=low" ]);
+    const requested = reducer(base, { controllerId: null, type: "devices:requested" });
+    const loaded = reducer(requested, { controllerId: null, devices: [{ firmwareRevision: "1", manufacturer: "X", model: "Y", name: "Device A",
+      serialNumber: "dev-a" }], error: "", seq: requested.devicesRequest.seq, type: "devices:loaded" });
+    const scoped = reducer(loaded, { origin: "user", scope: { controllerId: null, deviceId: "dev-a", kind: "device" }, type: "scope:changed" });
+    const forcedValues = (state) => projection(state).categories[0].entries.find((entry) => entry.name === "Including").choices.filter((choice) => choice.forced)
+      .map((choice) => choice.value);
+
+    assert.deepEqual(forcedValues(loaded), ["high"], "the global page forces the global selection");
+    assert.deepEqual(forcedValues(scoped), ["low"], "and the device's page the selection stored at that device");
   });
 });

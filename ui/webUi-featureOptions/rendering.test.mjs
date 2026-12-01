@@ -2537,3 +2537,229 @@ describe("the list editor - reading and writing its value", () => {
     assert.equal(live.getAttribute("aria-disabled"), null);
   });
 });
+
+/* Linked choices on the page. An included member is a member another option decides, so the row shows it ticked and locked with a title naming that option,
+ * while what a commit stores stays the option's own selection. A followed default is the default the row previews and the default a commit compares against.
+ * The catalog below carries each kind of link over one list: a radio single choice the others name, a list that always includes its selection, and lists whose
+ * default follows it, on by default and off.
+ */
+const LINK_CATEGORIES = [{ description: "Link Options", name: "Link" }];
+
+const LINK_QUALITIES = [ { label: "High", value: "high" }, { label: "Medium", value: "medium" }, { label: "Low", value: "low" } ];
+
+const LINK_OPTIONS = {
+
+  Link: [
+
+    { choices: LINK_QUALITIES, default: true, defaultValue: "high", description: "The recorded quality.", name: "Recorded" },
+    { choices: LINK_QUALITIES, default: true, defaultValue: ALL_CHOICES, description: "The available qualities.", includes: "Recorded", multiple: true,
+      name: "Available" },
+    { choices: LINK_QUALITIES, default: false, defaultFrom: "Recorded", defaultValue: "low", description: "The buffered qualities.", multiple: true,
+      name: "Buffered" },
+    { choices: LINK_QUALITIES, default: true, defaultFrom: "Recorded", defaultValue: "low", description: "The kept qualities.", multiple: true, name: "Kept" }
+  ]
+};
+
+const LINK_DEVICES = [{ firmwareRevision: "1", manufacturer: "X", model: "Y", name: "Camera", serialNumber: "dev-a" }];
+
+const linkState = ({ configuredOptions = [], device = false, validOption = () => true } = {}) => {
+
+  const catalog = {
+
+    ...buildCatalogIndex(LINK_CATEGORIES, LINK_OPTIONS),
+
+    choiceSources: {},
+    validators: { isController: () => false, validOption, validOptionCategory: () => true }
+  };
+
+  const base = reducer(initialState(), { catalog, configuredOptions, controllers: [], mode: "device-only", type: "model:loaded" });
+  const requested = reducer(base, { controllerId: null, type: "devices:requested" });
+  const loaded = reducer(requested, { controllerId: null, devices: LINK_DEVICES, error: "", seq: requested.devicesRequest.seq, type: "devices:loaded" });
+
+  return device ? reducer(loaded, { origin: "user", scope: DEVICE_SCOPE, type: "scope:changed" }) : loaded;
+};
+
+const linkEntry = (state, optionName) => findEntry(state, "Link", optionName);
+
+const linkControl = (state, optionName, { armed = false } = {}) => {
+
+  const device = state.scope.kind === "device";
+
+  return optionRow({ armed, deviceId: device ? "dev-a" : null, entry: linkEntry(state, optionName), scopeKind: device ? "device" : "global" })
+    .querySelector(".fo-option-value");
+};
+
+// Each member box of a group, read as the facts the rows below assert: whether it shows checked, whether a user can operate it, the title its label wears for a
+// pointer, and the title the box itself wears, which is what assistive tech reads as the box's description.
+const memberFacts = (control) => [...control.querySelectorAll(".fo-choice-checkbox")].map((box) => ({ boxTitle: box.title, checked: box.checked,
+  disabled: box.disabled, title: box.closest(".fo-choice").title, value: box.value }));
+
+const FORCED_TITLE = "Always included with the selection of Link.Recorded.";
+
+describe("linked choices - a forced member", () => {
+
+  test("renders checked, locked and titled whatever state the row is in, and leaves every other member to the row's own lock", () => {
+
+    using dom = createTestDom();
+
+    // The row enabled at its default, enabled with a stored list that leaves the forced member out, explicitly disabled, inheriting at a device, and armed at a
+    // device. The forced member reads the same in each; the members around it follow the row's own lock, live only where the row is.
+    const rows = [
+
+      { control: linkControl(linkState(), "Available"), live: true, name: "enabled at its default" },
+      { control: linkControl(linkState({ configuredOptions: ["Enable.Link.Available=low"] }), "Available"), live: true, name: "enabled with its own list" },
+      { control: linkControl(linkState({ configuredOptions: ["Disable.Link.Available"] }), "Available"), live: false, name: "disabled" },
+      { control: linkControl(linkState({ configuredOptions: ["Enable.Link.Available=low"], device: true }), "Available"), live: false, name: "inheriting" },
+      { control: linkControl(linkState({ configuredOptions: ["Disable.Link.Available.dev-a"], device: true }), "Available", { armed: true }), live: true,
+        name: "armed" }
+    ];
+
+    for(const { control, live, name } of rows) {
+
+      const [ high, ...others ] = memberFacts(control);
+
+      assert.deepEqual(high, { boxTitle: FORCED_TITLE, checked: true, disabled: true, title: FORCED_TITLE, value: "high" },
+        "the forced member when the row is " + name);
+      assert.ok(others.every((member) => (member.disabled === !live) && (member.title === "") && (member.boxTitle === "")),
+        "the other members when the row is " + name);
+    }
+  });
+
+  test("an arming gesture hands focus past a forced member to the first member the user can operate", () => {
+
+    using dom = createTestDom();
+
+    const control = linkControl(linkState({ configuredOptions: ["Disable.Link.Available.dev-a"], device: true }), "Available", { armed: true });
+
+    document.body.appendChild(control);
+    focusControl(control);
+
+    assert.equal(document.activeElement?.value, "medium", "the forced first member is locked, so focus lands on the next one");
+  });
+
+  test("a commit stores the option's own selection, never adding the forced member to a list that lacks it", () => {
+
+    using dom = createTestDom();
+
+    const state = linkState({ configuredOptions: ["Enable.Link.Available=low"] });
+    const control = linkControl(state, "Available");
+
+    // The user ticks Medium beside the stored Low. High shows ticked because the recorded quality decides it, and stays out of the stored list all the same.
+    control.querySelector(".fo-choice-checkbox[value='medium']").checked = true;
+
+    const { action } = valueCommitTransition({ catalog: state.catalog, configIndex: buildConfigIndex(state.catalog, state.configuredOptions), control,
+      controllerId: null, deviceId: null, entry: linkEntry(state, "Available") });
+
+    assert.equal(controlValueText(control), "medium,low", "the value read takes the forced member's own state, which is unselected");
+    assert.deepEqual(action, { args: { enabled: true, id: undefined, option: "Link.Available", value: "medium,low" }, type: "option:set" });
+  });
+
+  test("unticking a member of an unset list that defaults to every quality stores the rest, the forced member among them", () => {
+
+    using dom = createTestDom();
+
+    const state = linkState();
+    const control = linkControl(state, "Available");
+
+    control.querySelector(".fo-choice-checkbox[value='low']").checked = false;
+
+    const { action } = valueCommitTransition({ catalog: state.catalog, configIndex: buildConfigIndex(state.catalog, state.configuredOptions), control,
+      controllerId: null, deviceId: null, entry: linkEntry(state, "Available") });
+
+    assert.equal(action.args.value, "high,medium", "the forced member's own state is the default selection it shows, which holds every quality");
+  });
+
+  test("a member the list stored before it became forced stays stored through an edit", () => {
+
+    using dom = createTestDom();
+
+    // High is stored and the recorded quality picks it, so it is forced and its own state is selected. Unticking Low leaves High in the stored list.
+    const state = linkState({ configuredOptions: ["Enable.Link.Available=high,low"] });
+    const control = linkControl(state, "Available");
+
+    control.querySelector(".fo-choice-checkbox[value='low']").checked = false;
+
+    assert.equal(controlValueText(control), "high", "the stored member is kept by its own state, not by the tick another option forces");
+  });
+
+  test("a disabled deciding option forces nothing, and a deciding option the device does not offer still forces, titled by its expanded name", () => {
+
+    using dom = createTestDom();
+
+    const disabled = memberFacts(linkControl(linkState({ configuredOptions: ["Disable.Link.Recorded"] }), "Available"));
+
+    assert.deepEqual(disabled.map((member) => member.title), [ "", "", "" ], "a disabled option selects nothing, so no member is forced");
+    assert.deepEqual(disabled.map((member) => member.boxTitle), [ "", "", "" ], "and no box is described as forced");
+    assert.deepEqual(disabled.map((member) => member.disabled), [ false, false, false ], "and the row's own lock alone decides");
+
+    // The device validator offers every option but the recorded quality on this device. The plugin's own read has no validator, so the page forces as it does.
+    const unoffered = linkState({ configuredOptions: ["Enable.Link.Recorded=medium"], device: true,
+      validOption: (device, option) => !device || (option.name !== "Recorded") });
+
+    assert.equal(linkEntry(unoffered, "Recorded"), undefined, "precondition: the device has no row for the deciding option");
+    assert.deepEqual(memberFacts(linkControl(unoffered, "Available")).find((member) => member.value === "medium"),
+      { boxTitle: FORCED_TITLE, checked: true, disabled: true, title: FORCED_TITLE, value: "medium" }, "the deciding option's selection is forced all the same");
+  });
+});
+
+describe("linked choices - a followed default", () => {
+
+  // Run the value commit the view runs for a group's change, after setting the group's boxes to the values named.
+  const commitSelection = (state, optionName, values) => {
+
+    const control = linkControl(state, optionName);
+
+    for(const box of control.querySelectorAll(".fo-choice-checkbox")) {
+
+      box.checked = values.includes(box.value);
+    }
+
+    return valueCommitTransition({ catalog: state.catalog, configIndex: buildConfigIndex(state.catalog, state.configuredOptions), control, controllerId: null,
+      deviceId: null, entry: linkEntry(state, optionName) }).action;
+  };
+
+  test("on an option on by default, a selection equal to the followed default clears, and one equal only to the declared default writes", () => {
+
+    using dom = createTestDom();
+
+    const state = linkState({ configuredOptions: ["Enable.Link.Recorded=medium"] });
+
+    assert.deepEqual(commitSelection(state, "Kept", ["medium"]), { args: { id: undefined, option: "Link.Kept" }, type: "option:cleared" },
+      "the followed selection is what the option resolves to with nothing stored, so storing it says nothing and the option keeps following");
+    assert.deepEqual(commitSelection(state, "Kept", ["low"]), { args: { enabled: true, id: undefined, option: "Link.Kept", value: "low" }, type: "option:set" },
+      "the declared default is a selection of its own here, and clearing to it would lose it");
+  });
+
+  test("on an option off by default, the preview follows the deciding option while off, and an enable stores the selection it shows", () => {
+
+    using dom = createTestDom();
+
+    // An option off by default follows while it is off, and switching it on stores exactly what it shows, at global and at a device alike.
+    for(const device of [ false, true ]) {
+
+      const state = linkState({ configuredOptions: ["Enable.Link.Recorded=medium"], device });
+      const control = linkControl(state, "Buffered");
+      const deviceId = device ? "dev-a" : null;
+
+      assert.deepEqual(memberFacts(control).map((member) => member.checked), [ false, true, false ], "the locked preview is the recorded quality");
+
+      const { action } = triStateTransition({ catalog: state.catalog, checkbox: checkboxStub(true), configIndex: buildConfigIndex(state.catalog,
+        state.configuredOptions), control, controllerId: null, deviceId, entry: linkEntry(state, "Buffered") });
+
+      assert.deepEqual(action, { args: { enabled: true, id: deviceId ?? undefined, option: "Link.Buffered", value: "medium" }, type: "option:set" },
+        (device ? "a device" : "the global view") + " stores the selection the row showed");
+    }
+  });
+
+  test("the row previews the followed selection and carries it as its default text", () => {
+
+    using dom = createTestDom();
+
+    const state = linkState({ configuredOptions: ["Enable.Link.Recorded=medium"] });
+
+    assert.equal(linkEntry(state, "Kept").defaultText, "medium", "the default text is the followed selection in the list grammar");
+    assert.deepEqual(memberFacts(linkControl(state, "Kept")).map((member) => member.checked), [ false, true, false ], "and the group shows it");
+    assert.equal(linkEntry(linkState({ configuredOptions: ["Disable.Link.Recorded"] }), "Kept").defaultText, "low",
+      "a deciding option selecting nothing hands the row its declared default");
+  });
+});

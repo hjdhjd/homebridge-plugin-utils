@@ -11,6 +11,7 @@ import { ALL_CHOICES, FeatureOptions, applyClearOption, applyClearScope, applyMo
   composeScopeId, decodeEntryAddress, enumerateConfiguredEntries, enumerateScopeEntries, expandOption, formatValueList, getDefaultValue, hasValueContent,
   isDependencyMet, isValidChoice, isValidScopeId, isValueOption, normalizeConfiguredOptions, optionExists, parseValueList, removedListEntries, resolveScope,
   scopeSafeId, selectValues } from "./featureOptions.ts";
+import { FOLLOWED_CASES, FOLLOWED_CATEGORIES, FOLLOWED_OPTIONS } from "../ui/webUi-featureOptions/followedDefault.fixtures.mjs";
 import type { FeatureCategoryEntry, FeatureOptionEntry, FeatureOptionFormatter, RemovedListEntry } from "./featureOptions.ts";
 import { describe, test } from "node:test";
 import type { CapturingLog } from "./testing/index.ts";
@@ -3902,8 +3903,10 @@ describe("FeatureOptions - the choices declarations are inert to the engine", ()
     const pickers = buildCatalogIndex(MOTION_CATEGORY, PICKERS);
 
     assert.deepEqual(pickers.defaults, plain.defaults, "defaults");
+    assert.deepEqual(pickers.followedOptions, plain.followedOptions, "followedOptions");
     assert.deepEqual(pickers.groupParents, plain.groupParents, "groupParents");
     assert.deepEqual(pickers.groups, plain.groups, "groups");
+    assert.deepEqual(pickers.includedOptions, plain.includedOptions, "includedOptions");
     assert.deepEqual(pickers.renderers, plain.renderers, "renderers");
     assert.deepEqual(pickers.scopes, plain.scopes, "scopes");
     assert.deepEqual(pickers.sortedValueOptionNames, plain.sortedValueOptionNames, "sortedValueOptionNames");
@@ -4079,6 +4082,262 @@ describe("FeatureOptions - valueList", () => {
       "list entries stored in any casing select, and read back as the device spells them");
     assert.deepEqual(options.valueList({ device: "dev1", domain: CASED, option: "Pick.SourcedSingle" }), ["Alpha"],
       "and a single choice answers the domain's spelling of the value it names");
+  });
+});
+
+/* Links between choice options. A followed default changes what an option's value is, so every read answering a default answers it - the list read, the single
+ * value read, and the consolidated read alike - while the declaration read keeps answering what the catalog wrote. An included selection is a rule the plugin
+ * enforces, so no read applies it, and the list read answers exactly what it answers without the link.
+ */
+describe("FeatureOptions - linked choices", () => {
+
+  const QUALITIES = [ { label: "High", value: "high" }, { label: "Medium", value: "medium" }, { label: "Low", value: "low" } ];
+
+  const STREAM: FeatureCategoryEntry[] = [{ description: "Stream Options", name: "Stream" }];
+
+  const LINKED: Record<string, FeatureOptionEntry[]> = {
+
+    Stream: [
+
+      { choices: QUALITIES, default: true, defaultValue: "high", description: "The recorded quality.", name: "Recorded" },
+      { choices: QUALITIES, default: true, defaultValue: ALL_CHOICES, description: "The available qualities.", includes: "Recorded", multiple: true,
+        name: "Available" },
+      { choices: QUALITIES, default: true, defaultFrom: "Recorded", defaultValue: "low", description: "The buffered qualities.", multiple: true, name: "Buffered" },
+      { choices: QUALITIES, default: true, defaultFrom: "Recorded", defaultValue: "medium", description: "The preview quality.", name: "Preview" },
+      { choices: QUALITIES, default: false, defaultFrom: "Recorded", defaultValue: "low", description: "The spare qualities.", multiple: true, name: "Spare" }
+    ]
+  };
+
+  const linked = (configured: string[] = []): FeatureOptions => new FeatureOptions(STREAM, structuredClone(LINKED), configured);
+
+  describe("link declaration validation", () => {
+
+    // Each row is a single-fault catalog beside a legal option to name, and each assertion matches the refusal's own phrase and the declaring option, so a check
+    // firing for the wrong reason fails here rather than in a consumer.
+    const withOptions = (options: FeatureOptionEntry[]): Record<string, FeatureOptionEntry[]> => ({ Stream: options });
+    const recorded: FeatureOptionEntry = { choices: QUALITIES, default: true, defaultValue: "high", description: "Recorded.", name: "Recorded" };
+    const list = (fields: Partial<FeatureOptionEntry>): FeatureOptionEntry => ({ choices: QUALITIES, default: true, defaultValue: "low", description: "A list.",
+      multiple: true, name: "Linked", ...fields });
+
+    test("refuses a link naming no option, through each field", () => {
+
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ recorded, list({ defaultFrom: "Recordd" }) ])),
+        /FeatureOptions: a defaultFrom naming "Stream\.Recordd", which no option registers, declared on option "Stream\.Linked"\./);
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ recorded, list({ includes: "Recordd" }) ])),
+        /FeatureOptions: an includes naming "Stream\.Recordd", which no option registers, declared on option "Stream\.Linked"\./);
+    });
+
+    test("refuses an option naming itself", () => {
+
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([list({ defaultFrom: "Linked" })])),
+        /a defaultFrom naming the option itself declared on option "Stream\.Linked"/);
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([list({ includes: "linked" })])),
+        /an includes naming the option itself declared on option "Stream\.Linked"/);
+    });
+
+    test("refuses a link declared on an option without choices", () => {
+
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ recorded, { default: true, defaultFrom: "Recorded", defaultValue: "low", description: "Free.",
+        multiple: true, name: "Linked" } ])), /a defaultFrom on an option without choices declared on option "Stream\.Linked"/);
+    });
+
+    test("refuses a link naming an option without choices", () => {
+
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ { default: true, defaultValue: "high", description: "Text.", name: "Recorded" },
+        list({ includes: "Recorded" }) ])), /an includes naming "Stream\.Recorded", which declares no choices, declared on option "Stream\.Linked"/);
+    });
+
+    test("refuses a link between options whose choices differ in value, label, order, or source", () => {
+
+      const relabelled = QUALITIES.map((choice) => ((choice.value === "low") ? { ...choice, label: "Lowest" } : choice));
+      const reordered = [...QUALITIES].reverse();
+
+      for(const choices of [ QUALITIES.slice(0, 2), relabelled, reordered, "qualities" ]) {
+
+        assert.throws(() => buildCatalogIndex(STREAM, withOptions([ { ...recorded, choices }, list({ defaultFrom: "Recorded" }) ])),
+          /a defaultFrom naming "Stream\.Recorded", whose choices differ, declared on option "Stream\.Linked"/);
+      }
+
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ { ...recorded, choices: "qualities" }, list({ choices: "others", defaultFrom: "Recorded" }) ])),
+        /a defaultFrom naming "Stream\.Recorded", whose choices differ/);
+    });
+
+    test("refuses an includes on an option that is not a multiple choice", () => {
+
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ recorded, list({ defaultValue: "low", includes: "Recorded", multiple: false }) ])),
+        /an includes outside a multiple choice declared on option "Stream\.Linked"/);
+    });
+
+    test("refuses a single choice following a multiple choice", () => {
+
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ list({ name: "Offered" }), list({ defaultFrom: "Offered", multiple: false }) ])),
+        /a defaultFrom on a single choice naming the multiple choice "Stream\.Offered" declared on option "Stream\.Linked"/);
+    });
+
+    test("refuses a cycle over the links, whichever field each step follows", () => {
+
+      // Options naming each other through different fields, and a chain that closes the loop only at its last step, so a walk that followed a single field, or
+      // looked a single step ahead, would let one of them through.
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ list({ defaultFrom: "Second", name: "First" }), list({ includes: "First", name: "Second" }) ])),
+        /a link cycle through "Stream\.First" declared on option "Stream\.Second"/);
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ list({ defaultFrom: "Second", name: "First" }), list({ defaultFrom: "Third", name: "Second" }),
+        list({ defaultFrom: "First", name: "Third" }) ])), /a link cycle through "Stream\.First" declared on option "Stream\.Third"/);
+    });
+
+    test("refuses a cycle wherever the links declare it, one no walk from the first declared link reaches included", () => {
+
+      // The first link declared is legal and leads straight out of the links, so a walk begun from it alone would end before reaching the options that follow
+      // each other.
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ recorded, list({ defaultFrom: "Recorded", name: "First" }), list({ defaultFrom: "Third",
+        name: "Second" }), list({ defaultFrom: "Second", name: "Third" }) ])), /a link cycle through "Stream\.Second" declared on option "Stream\.Third"/);
+    });
+
+    test("names the declaring option's own fault before any fault of the option it names", () => {
+
+      // Each link below also names an option with a fault of its own, a list of other choices or no option at all, so a check reading the named option first
+      // would report that one and leave the declaring option's fault for the next build to find.
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([ list({ choices: QUALITIES.slice(0, 2), defaultValue: "high", name: "Offered" }),
+        list({ defaultValue: "low", includes: "Offered", multiple: false }) ])), /an includes outside a multiple choice declared on option "Stream\.Linked"/);
+      assert.throws(() => buildCatalogIndex(STREAM, withOptions([{ default: true, defaultFrom: "Missing", defaultValue: "low", description: "Free.",
+        name: "Linked" }])), /a defaultFrom on an option without choices declared on option "Stream\.Linked"/);
+    });
+
+    test("accepts every legal link, including a chain, a name in another casing, and an option declared after the link", () => {
+
+      assert.doesNotThrow(() => buildCatalogIndex(STREAM, withOptions([ list({ defaultFrom: "recorded", includes: "Recorded", name: "Linked" }),
+        list({ defaultFrom: "Linked", name: "Chained" }), { ...recorded, defaultFrom: "Single", name: "Recorded" }, { ...recorded, name: "Single" },
+        { ...recorded, choices: "qualities", name: "Sourced" }, list({ choices: "qualities", includes: "Sourced", name: "SourcedList" }) ])));
+    });
+  });
+
+  test("an option nobody configured reads the followed selection, and the declared default where the followed option selects nothing", () => {
+
+    assert.deepEqual(linked(["Enable.Stream.Recorded=medium"]).valueList({ option: "Stream.Buffered" }), ["medium"], "the followed selection, with no flag asked");
+    assert.deepEqual(linked().valueList({ option: "Stream.Buffered" }), ["high"], "the followed option's own default when it is unset too");
+    assert.deepEqual(linked(["Disable.Stream.Recorded"]).valueList({ option: "Stream.Buffered" }), ["low"], "a disabled followed option hands back the declaration");
+    assert.deepEqual(linked(["Enable.Stream.Recorded=medium"]).valueList({ domain: [ "high", "low" ], option: "Stream.Buffered" }), ["low"],
+      "and so does one whose selection the caller's domain does not offer");
+  });
+
+  test("a category-level option follows an option of its own category, named from the category it expands to", () => {
+
+    // An option with an empty name expands to its category's name alone, so the category the link is composed against is that whole name rather than what is
+    // left after taking a name and a dot off the end.
+    const options = new FeatureOptions(STREAM, { Stream: [ { choices: QUALITIES, default: true, defaultValue: "high", description: "Recorded.", name: "Recorded" },
+      { choices: QUALITIES, default: true, defaultFrom: "Recorded", defaultValue: "low", description: "The category.", multiple: true, name: "" } ] },
+    ["Enable.Stream.Recorded=medium"]);
+
+    assert.deepEqual(options.valueList({ option: "Stream" }), ["medium"]);
+  });
+
+  test("a follower whose own name holds a dot follows, through the value read and the list read alike", () => {
+
+    // A name holding a dot expands to a key whose category its name cannot tell apart from the rest, so what the follower follows has to be the name the catalog
+    // build composed rather than one recovered from the follower's key.
+    const options = new FeatureOptions([{ description: "Video Options", name: "Video" }], { Video: [
+      { choices: QUALITIES, default: true, defaultValue: "high", description: "The recorded quality.", name: "Recording.Quality" },
+      { choices: QUALITIES, default: true, defaultFrom: "Recording.Quality", defaultValue: "medium", description: "The preview quality.", name: "Recording.Preview" }
+    ] }, ["Enable.Video.Recording.Quality=low"]);
+
+    assert.equal(options.value("Video.Recording.Preview"), "low");
+    assert.deepEqual(options.valueList({ option: "Video.Recording.Preview" }), ["low"]);
+  });
+
+  test("registers each link's expanded name under the declaring option's lowercased name, in the registry of the field declaring it", () => {
+
+    const catalog = buildCatalogIndex(STREAM, LINKED);
+    const unlinked = buildCatalogIndex(CATEGORIES, OPTIONS);
+
+    assert.deepEqual({ ...catalog.followedOptions }, { "stream.buffered": "Stream.Recorded", "stream.preview": "Stream.Recorded", "stream.spare": "Stream.Recorded" },
+      "each follower, keyed as every registry is, to the option it follows in the catalog's own casing");
+    assert.deepEqual({ ...catalog.includedOptions }, { "stream.available": "Stream.Recorded" }, "and each including option to the option it includes");
+    assert.deepEqual(Object.keys(unlinked.followedOptions), [], "a catalog declaring no link registers no follower");
+    assert.deepEqual(Object.keys(unlinked.includedOptions), [], "and no including option");
+  });
+
+  test("a bare enable reads the followed selection only when the caller asks for the default", () => {
+
+    const options = linked([ "Enable.Stream.Recorded=medium", "Enable.Stream.Buffered.dev1" ]);
+
+    assert.deepEqual(options.valueList({ defaultWhenUnset: true, device: "dev1", option: "Stream.Buffered" }), ["medium"]);
+    assert.deepEqual(options.valueList({ device: "dev1", option: "Stream.Buffered" }), [], "the same read without the flag is the empty list it always was");
+  });
+
+  test("a stored selection is the option's own, whatever it follows", () => {
+
+    assert.deepEqual(linked([ "Enable.Stream.Recorded=medium", "Enable.Stream.Buffered=high,low" ]).valueList({ option: "Stream.Buffered" }), [ "high", "low" ]);
+    assert.deepEqual(linked([ "Enable.Stream.Recorded=medium", "Enable.Stream.Buffered=" ]).valueList({ defaultWhenUnset: true, option: "Stream.Buffered" }), [],
+      "an emptied selection stays empty rather than following");
+  });
+
+  test("value and consolidatedValue answer the followed selection for an unconfigured single choice, while valueDefault answers the declaration", () => {
+
+    const options = linked(["Enable.Stream.Recorded=low"]);
+
+    assert.equal(options.value("Stream.Preview"), "low", "the single value read follows");
+    assert.equal(options.consolidatedValue({ option: "Stream.Preview" }), "low", "and so does the consolidated read, with no property beside it");
+    assert.equal(options.consolidatedValue({ fallback: "high", option: "Stream.Preview" }), "high", "a property still answers before the default");
+    assert.equal(options.valueDefault("Stream.Preview"), "medium", "the declaration read reports the catalog as written");
+    assert.equal(linked(["Disable.Stream.Recorded"]).value("Stream.Preview"), "medium", "a followed option selecting nothing hands back the declaration");
+    assert.equal(options.value("Stream.Preview", "dev1"), "low", "a device with no entry of its own follows at its own identity");
+  });
+
+  test("consolidatedValue follows at the device it is asked about, where the followed option holds a selection of that device's own", () => {
+
+    const options = linked([ "Enable.Stream.Recorded=low", "Enable.Stream.Recorded.dev1=high" ]);
+
+    assert.equal(options.value("Stream.Preview", "dev1"), "high", "precondition: the value read follows at the device");
+    assert.equal(options.consolidatedValue({ device: "dev1", option: "Stream.Preview" }), "high", "the consolidated read follows at the same identity");
+    assert.equal(options.consolidatedValue({ option: "Stream.Preview" }), "low", "and reads the global selection at the global identity");
+  });
+
+  test("includes leaves the list read exactly as it reads without the link, and a disabled option reads empty", () => {
+
+    const unlinked = structuredClone(LINKED);
+
+    delete unlinked["Stream"]?.find((option) => option.name === "Available")?.includes;
+
+    for(const configured of [ [], ["Enable.Stream.Available=low"], [ "Enable.Stream.Available=", "Enable.Stream.Recorded=medium" ], ["Disable.Stream.Available"] ]) {
+
+      const withLink = linked([...configured]).valueList({ defaultWhenUnset: true, option: "Stream.Available" });
+      const withoutLink = new FeatureOptions(STREAM, structuredClone(unlinked), [...configured]).valueList({ defaultWhenUnset: true, option: "Stream.Available" });
+
+      assert.deepEqual(withLink, withoutLink, "the read is the option's own for " + JSON.stringify(configured));
+    }
+
+    assert.deepEqual(linked(["Disable.Stream.Available"]).valueList({ option: "Stream.Available" }), [], "the included selection does not survive a disable");
+    assert.deepEqual(linked(["Enable.Stream.Available=low"]).valueList({ option: "Stream.Available" }), ["low"], "nor is it added to a stored selection");
+  });
+
+  test("logFeature compares each level against the default the reads answer, so an unconfigured follower is silent and a bare enable names what it follows", () => {
+
+    const silent = capturingLog();
+
+    linked(["Enable.Stream.Recorded=low"]).logFeature({ label: "Preview quality", log: silent, option: "Stream.Preview" });
+
+    assert.deepEqual(silent.entries, [], "a follower nobody configured made no setting of its own");
+
+    const enabled = capturingLog();
+
+    linked([ "Enable.Stream.Recorded=medium", "Enable.Stream.Spare" ]).logFeature({ label: "Spare qualities", log: enabled, option: "Stream.Spare" });
+
+    assert.deepEqual(enabled.entries, [{ level: "info", message: "%s enabled for %s.", params: [ "Spare qualities", "medium" ] }],
+      "a bare enable announces the selection the option follows, which is what the plugin's own default read answers");
+  });
+
+  // The shared case table: the page's suite reads the same rows through its projection, and each row answers one selection on the engine's side and the page's
+  // alike.
+  describe("the followed-default case table, read through the list read", () => {
+
+    for(const row of FOLLOWED_CASES) {
+
+      test(row.name, () => {
+
+        const options = new FeatureOptions(FOLLOWED_CATEGORIES, structuredClone(FOLLOWED_OPTIONS), [...row.configuredOptions]);
+
+        assert.deepEqual(options.valueList({ defaultWhenUnset: true, device: row.device, option: row.option }), row.expected);
+      });
+    }
   });
 });
 

@@ -410,6 +410,40 @@ describe("renderFeatureOptionsReference - default-off value options and inline c
   });
 });
 
+describe("renderFeatureOptionsReference - linked choices", () => {
+
+  const categories: FeatureCategoryEntry[] = [{ description: "Stream", name: "Stream" }];
+  const QUALITIES = [ { label: "High", value: "high" }, { label: "Low", value: "low" } ];
+
+  test("names the followed option in a followed default's cell, wrapped when the option is off by default, whatever its declaration holds", () => {
+
+    // The declared default answers only when the followed option selects nothing, so the cell names the option it follows instead - an empty declaration
+    // included, since a followed default is a selection rather than no value, which is also why the off-by-default wrap reaches it.
+    const output = renderFeatureOptionsReference({ categories, options: { Stream: [
+
+      { choices: QUALITIES, default: true, defaultValue: "high", description: "Recorded.", name: "Recorded" },
+      { choices: QUALITIES, default: true, defaultFrom: "Recorded", defaultValue: "low", description: "Buffered.", multiple: true, name: "Buffered" },
+      { choices: QUALITIES, default: false, defaultFrom: "Recorded", defaultValue: "", description: "Spare.", multiple: true, name: "Spare" }
+    ] } });
+
+    assert.ok(output.includes("Buffered. Choices: `high` (High), `low` (Low). **(default: the selection of `Stream.Recorded`)**."));
+    assert.ok(output.includes("Spare. Choices: `high` (High), `low` (Low). **(default: disabled, the selection of `Stream.Recorded` when enabled)**."));
+    assert.ok(!output.includes("default: none"), "an empty declaration behind a followed default never reads as none");
+  });
+
+  test("states an includes link as a sentence after the choices, naming the option whose selection it always includes", () => {
+
+    const output = renderFeatureOptionsReference({ categories, options: { Stream: [
+
+      { choices: QUALITIES, default: true, defaultValue: "high", description: "Recorded.", name: "Recorded" },
+      { choices: QUALITIES, default: true, defaultValue: ALL_CHOICES, description: "Available.", includes: "Recorded", multiple: true, name: "Available" }
+    ] } });
+
+    assert.ok(output.includes("Available. Choices: `high` (High), `low` (Low). Always includes the selection of `Stream.Recorded`. **(default: all)**."));
+    assert.ok(output.includes("Recorded. Choices: `high` (High), `low` (Low). **(default: high)**."), "the option it names reads as it always has");
+  });
+});
+
 describe("renderFeatureOptionsReference - conditional legend", () => {
 
   test("emits the value-notation legend exactly once when the catalog has a value option", () => {

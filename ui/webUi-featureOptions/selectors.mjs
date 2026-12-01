@@ -5,7 +5,8 @@
 "use strict";
 
 import { EMPTY_CATALOG, controllerNoticeCopy } from "./state.mjs";
-import { buildConfigIndex, expandOption, isDependencyMet, isValidChoice, isValueOption, resolveScope, selectValues } from "../featureOptions.js";
+import { buildConfigIndex, expandOption, isDependencyMet, isValidChoice, isValueOption, resolveScope, resolveValueDefault, resolveValueList,
+  selectValues } from "../featureOptions.js";
 import { memoize } from "./store.mjs";
 
 /**
@@ -340,8 +341,13 @@ export const tablePresentation = memoize({
 
 /**
  * @typedef {Object} ProjectionChoice
+ * @property {boolean} [forced] - Present on every member of an option declaring `includes`, and absent on every other option's: whether the option it names
+ *           selects this member, so the row shows it ticked and locked whatever this option stores. The named option's selection is read as a plugin reads it,
+ *           so a disabled one forces nothing, and one the page does not offer on this device forces as the plugin's own read would.
+ * @property {string} [forcedBy] - Present beside `forced`: the name a forced member's title gives the option that decides it.
  * @property {string} label - The text the editor shows for this choice. An unknown member has no label of its own and shows its stored value.
- * @property {boolean} selected - Whether the row's shown value selects this member.
+ * @property {boolean} selected - Whether the row's shown value selects this member. For a forced member this is its own state, which a commit stores, rather than
+ *           the tick the row shows.
  * @property {boolean} unknown - Whether this member is a stored value the option's current list does not offer, kept so a choice a device stopped reporting stays
  *           visible and editable rather than disappearing on the next write.
  * @property {string} value - The text the configuration stores for this choice.
@@ -352,6 +358,9 @@ export const tablePresentation = memoize({
  * @property {readonly ProjectionChoice[] | undefined} choices - The option's resolved list with the row's selection marked, or undefined for an option that
  *           declares none - the same absence spelling `value` uses. An inline catalog list resolves to itself; a named source is called for the current controller
  *           and device. The offered members come first in declaration order, then any stored value the list does not carry.
+ * @property {string | undefined} defaultText - The default a value-centric option shows and compares a commit against, as `resolveValueDefault` answers it at
+ *           this view's identity over the members the row offers: the followed option's selection for an option declaring `defaultFrom`, its declared default
+ *           otherwise, and the empty string where it declares none. Undefined for an option that is not value-centric.
  * @property {string} description - The option's display description.
  * @property {boolean} enabled - The resolved enabled state at the highest-precedence scope where the option was found (or the catalog default at scope "none").
  * @property {string} expandedName - The canonical `category.option` identifier.
@@ -364,7 +373,8 @@ export const tablePresentation = memoize({
  * @property {import("../featureOptions.js").OptionScope} scope - The scope at which the option resolved ("device" / "controller" / "global" / "none"). On a
  *           controller's own options page - where the selected device IS the in-scope controller - an entry stored at that serial reports "controller" whichever
  *           step resolution reached it at, because the serial is the controller's and the entry governs every device beneath it.
- * @property {string | undefined} value - The resolved value for value-centric options when enabled; undefined for booleans and disabled options.
+ * @property {string | undefined} value - The resolved value for value-centric options when enabled, `defaultText` where nothing is configured at any scope;
+ *           undefined for booleans and disabled options.
  * @property {boolean} visible - The option's row should be displayed under the current search query, filter mode, and dependency state.
  */
 
@@ -461,47 +471,58 @@ const viewAdmitsOption = (scopes, viewKind) => {
   }
 };
 
-/* Resolve the list an option offers in the current context, and read its selection against the row's shown value.
- *
- * An inline catalog list is its own answer and is used verbatim; a named source is the plugin's own function, called with the controller, the device, and the raw
- * entry. What comes back is never mutated - the resolved members are copied into fresh records here - so a plugin may hand back a cached array as readily as a
- * fresh one.
+/* Resolve the list an option offers in the current context. An inline catalog list is its own answer and is used verbatim; a named source is the plugin's own
+ * function, called with the controller, the device, and the raw entry.
  *
  * A resolver answering in the wrong shape is a plugin bug and surfaces as a throw, which is the stance the validators already take: a picker rendering an empty or
  * malformed list would leave the user looking at a control that cannot express anything, with nothing on screen saying why.
+ */
+const offeredChoices = ({ catalog, controller, device, option }) => {
+
+  const declared = option.choices;
+
+  if(typeof declared !== "string") {
+
+    return declared;
+  }
+
+  const offered = catalog.choiceSources[declared]({ controller, device, option });
+
+  if(!Array.isArray(offered)) {
+
+    throw new TypeError("The choice source \"" + declared + "\" did not return a list.");
+  }
+
+  for(const choice of offered) {
+
+    if(!isValidChoice(choice)) {
+
+      throw new TypeError("The choice source \"" + declared + "\" returned an invalid choice.");
+    }
+  }
+
+  return offered;
+};
+
+/* Read an offered list's selection against the row's shown value. What the list holds is never mutated - its members are copied into fresh records here - so a
+ * plugin's source may hand back a cached array as readily as a fresh one.
  *
  * The offered members come first, each marked with whether the shown value selects it, and a value the list does not carry follows, marked unknown and selected,
  * wherever the row could otherwise write it away. A single choice keeps its unknown member at every scope, because the value it inherits is what the row reads
  * and the user can change it. A list keeps its unknown members only where the row's value is stored at the scope in view: that is what keeps a choice the device
  * stopped reporting on screen instead of silently dropping out of the configuration the next time the row is written. An inherited or default list member the
  * device does not offer is absent - it has no box, so the group cannot write it onto this scope when the user edits the members it does offer.
+ *
+ * An option declaring `includes` marks every member with whether the option it names selects it, beside the name the row titles a forced member with. The named
+ * option's selection holds only offered members, so a value the list does not carry is never forced, and the mark leaves each member's own selection as it is:
+ * that selection is what a commit stores, so being forced never adds a member to the stored list and never takes one away.
  */
-const resolveChoices = ({ catalog, controller, device, option, shown, storedHere }) => {
+const markChoices = ({ forced, offered, option, shown, storedHere }) => {
 
-  let declared = option.choices;
-
-  if(typeof declared === "string") {
-
-    const source = declared;
-
-    declared = catalog.choiceSources[source]({ controller, device, option });
-
-    if(!Array.isArray(declared)) {
-
-      throw new TypeError("The choice source \"" + source + "\" did not return a list.");
-    }
-
-    for(const choice of declared) {
-
-      if(!isValidChoice(choice)) {
-
-        throw new TypeError("The choice source \"" + source + "\" returned an invalid choice.");
-      }
-    }
-  }
-
-  const selection = selectValues({ domain: declared.map((choice) => choice.value), multiple: option.multiple === true, value: shown });
-  const choices = declared.map((choice) => ({ label: choice.label, selected: selection.selected.includes(choice.value), unknown: false, value: choice.value }));
+  const selection = selectValues({ domain: offered.map((choice) => choice.value), multiple: option.multiple === true, value: shown });
+  const mark = (value) => ((forced === undefined) ? {} : { forced: forced.values.includes(value), forcedBy: forced.by });
+  const choices = offered.map((choice) => ({ ...mark(choice.value), label: choice.label, selected: selection.selected.includes(choice.value), unknown: false,
+    value: choice.value }));
 
   if((option.multiple === true) && !storedHere) {
 
@@ -510,7 +531,7 @@ const resolveChoices = ({ catalog, controller, device, option, shown, storedHere
 
   for(const entry of selection.unknown) {
 
-    choices.push({ label: entry, selected: true, unknown: true, value: entry });
+    choices.push({ ...mark(entry), label: entry, selected: true, unknown: true, value: entry });
   }
 
   return choices;
@@ -597,38 +618,55 @@ const computeProjection = (state) => {
         visible = optionDependencyMet;
       }
 
-      // Resolve the displayable value for value-centric options. Mirrors the FeatureOptions.value() semantics: explicit configured value wins, otherwise the
-      // catalog-declared default when the option is enabled at no explicit scope ("none"), otherwise undefined (enabled at scope but no value provided).
+      // The list the option offers here, resolved ahead of its default and its selection, because each reads over the members the row offers: a followed default
+      // reads the option it follows against them, and the members an including option shows forced are the named option's selection among them.
+      const offered = (option.choices === undefined) ? undefined : offeredChoices({ catalog, controller, device, option });
+      const domain = offered?.map((choice) => choice.value);
+      const valueCentric = isValueOption(catalog, expandedName);
+
+      // The option's default as the plugin reads it at this identity, through the one function the engine's own reads answer a default with, so the row previews,
+      // and a commit compares against, exactly what the plugin's reads answer for an option nobody configured. An option declaring no default shows the empty text.
+      const defaultText = valueCentric ? (resolveValueDefault({ catalog, configIndex: idx, controller: controllerId, device: deviceId, domain,
+        option: expandedName }) ?? "") : undefined;
+
+      // Resolve the displayable value for value-centric options: an explicit configured value wins, otherwise the option's default when it is enabled at no explicit
+      // scope ("none"), otherwise undefined (enabled at scope but no value provided).
       let value;
 
-      if(isValueOption(catalog, expandedName) && resolved.enabled) {
+      if(valueCentric && resolved.enabled) {
 
         if(resolved.optionValue !== undefined) {
 
           value = resolved.optionValue;
         } else if(resolved.scope === "none") {
 
-          value = catalog.valueOptions[expandedName.toLowerCase()]?.toString();
+          value = defaultText;
         }
       }
 
-      /* Resolve the option's list, if it declares one, against the value the row SHOWS - the resolved value where there is one, and otherwise the catalog default
-       * text, which is the same formula the renderer applies to a row that resolves to nothing. A locked or unset picker therefore previews its default selection
-       * exactly as a text row previews its default text.
+      /* Mark the option's list, if it declares one, against the value the row SHOWS - the resolved value where there is one, and otherwise the option's default,
+       * the same text the renderer shows for a row that resolves to nothing. A locked or unset picker therefore previews its default selection exactly as a text
+       * row previews its default text.
        *
        * The selection is settled here, once, so the renderer and the deviation rule read one answer rather than each deriving their own. The one selection this
        * does NOT describe is an armed row's, which is empty by the arming gesture's own rule and is written from the armed flag at render time.
        *
        * The row's value is stored at the scope in view exactly when resolution found a stored value and found it at the scope the page presents. An entry at a
-       * broader scope is inherited, the catalog default is no entry at all, and an entry here carrying no value - a Disable, or a bare enable - shows the default,
+       * broader scope is inherited, the option's default is no entry at all, and an entry here carrying no value - a Disable, or a bare enable - shows the default,
        * so none of those stores the value the row shows.
+       *
+       * An including option's forced members are the named option's selection read as the plugin reads it, over this row's members and at this identity, which
+       * is what lets a disabled deciding option force nothing and one the page does not offer here force all the same.
        */
       let choices;
 
-      if(option.choices !== undefined) {
+      if(offered) {
 
-        choices = resolveChoices({ catalog, controller, device, option, shown: value ?? String(option.defaultValue ?? ""),
-          storedHere: (entryScope === viewScope) && (resolved.optionValue !== undefined) });
+        const decider = catalog.includedOptions[expandedName.toLowerCase()];
+        const forced = (decider === undefined) ? undefined : { by: decider, values: resolveValueList({ catalog, configIndex: idx, controller: controllerId,
+          defaultWhenUnset: true, device: deviceId, domain, option: decider }) };
+
+        choices = markChoices({ forced, offered, option, shown: value ?? defaultText, storedHere: (entryScope === viewScope) && (resolved.optionValue !== undefined) });
       }
 
       counts.total++;
@@ -652,6 +690,7 @@ const computeProjection = (state) => {
       entries.push({
 
         choices,
+        defaultText,
         description: option.description,
         enabled: resolved.enabled,
         expandedName,

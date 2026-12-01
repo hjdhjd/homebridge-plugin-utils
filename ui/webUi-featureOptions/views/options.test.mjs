@@ -2484,3 +2484,73 @@ describe("mountOptionsView - a controller list arriving without a model", () => 
     assert.equal(configTable.classList.contains("fo-options-busy"), false, "and the new key's list landing lifts the window");
   });
 });
+
+/* Linked choices at the view layer. A change to the deciding option moves every row it decides in the walk that change triggers, because the forced members and
+ * the followed default are derived from the projection like every other part of a row, and nothing the deciding option's change commits reaches the rows it
+ * decides.
+ */
+const LINK_QUALITIES = [ { label: "High", value: "high" }, { label: "Medium", value: "medium" }, { label: "Low", value: "low" } ];
+
+const LINK_OPTIONS = {
+
+  Link: [
+
+    { choices: LINK_QUALITIES, default: true, defaultValue: "high", description: "The recorded quality.", name: "Recorded" },
+    { choices: LINK_QUALITIES, default: true, defaultValue: "*", description: "The available qualities.", includes: "Recorded", multiple: true, name: "Available" },
+    { choices: LINK_QUALITIES, default: true, defaultFrom: "Recorded", defaultValue: "low", description: "The kept qualities.", multiple: true, name: "Kept" }
+  ]
+};
+
+const linkSetup = () => {
+
+  const catalog = {
+
+    ...buildCatalogIndex([{ description: "Link Options", name: "Link" }], LINK_OPTIONS),
+
+    choiceSources: {},
+    validators: { isController: () => false, validOption: () => true, validOptionCategory: () => true }
+  };
+
+  const store = new FeatureOptionsStore({ initialState: initialState(), reducer });
+  const configTable = document.createElement("div");
+
+  document.body.appendChild(configTable);
+  store.dispatch({ catalog, configuredOptions: [], controllers: [], mode: "device-only", type: "model:loaded" });
+  mountOptionsView({ configTable, platform: () => "test-plugin", signal: new AbortController().signal, store });
+  store.dispatch({ origin: "boot", scope: { kind: "global" }, type: "scope:changed" });
+
+  const details = configTable.querySelector("details[data-category='Link']");
+
+  details.open = true;
+  details.dispatchEvent(new Event("toggle", { bubbles: false }));
+
+  return { configTable, store };
+};
+
+// The facts a member box shows: whether it reads checked, whether a user can operate it, and the title its label wears.
+const linkMembers = (configTable, optionName) => [...configTable.querySelectorAll("[id='row-Link." + optionName + "'] .fo-choice-checkbox")]
+  .map((box) => ({ checked: box.checked, disabled: box.disabled, title: box.closest(".fo-choice").title, value: box.value }));
+
+describe("mountOptionsView - linked choices", () => {
+
+  test("forced members and a followed default follow the deciding option in the walk its change triggers", () => {
+
+    using dom = createTestDom();
+
+    const { configTable, store } = linkSetup();
+
+    assert.deepEqual(linkMembers(configTable, "Available")[0], { checked: true, disabled: true, title: "Always included with the selection of Link.Recorded.",
+      value: "high" }, "precondition: the recorded quality's default is forced");
+
+    configTable.querySelector("[id='row-Link.Recorded'] .fo-choice-checkbox[value='medium']").click();
+
+    assert.deepEqual(store.state.configuredOptions, ["Enable.Link.Recorded=medium"], "the pick commits the deciding option alone");
+    assert.deepEqual(linkMembers(configTable, "Available"), [
+
+      { checked: true, disabled: false, title: "", value: "high" },
+      { checked: true, disabled: true, title: "Always included with the selection of Link.Recorded.", value: "medium" },
+      { checked: true, disabled: false, title: "", value: "low" }
+    ], "the newly recorded quality is forced, and the quality recorded before it is an ordinary member showing its own selection again");
+    assert.deepEqual(linkMembers(configTable, "Kept").map((member) => member.checked), [ false, true, false ], "and the followed default moved with it");
+  });
+});

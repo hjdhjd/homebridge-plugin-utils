@@ -21,8 +21,9 @@ import { createSvgElement } from "../webUi-svg.mjs";
  *   - {@link applyRowState} - the single writer for every state-dependent attribute of a row (tri-state, value-input state, label color, visibility, dependency
  *     badge), derived from the projection entry. The construction path and the per-mutation update walk both call it, so a freshly-built row and a re-derived row run
  *     identical code - no derived attribute can be set on one path and forgotten on the other. This is what makes the row DOM a pure function of the projection.
- *   - {@link controlValueText} - reads what a row's value control currently holds, in the form storing it would take. The single answer to that question, shared by
- *     the transitions below and by the view's abandonment check, so no caller has to know which controls answer to `.value` and which compose theirs from parts.
+ *   - {@link controlValueText} - reads what a row's value control currently holds, in the form storing it would take, a forced member as its own selection
+ *     rather than its tick. The single answer to that question, shared by the transitions below and by the view's abandonment check, so no caller has to know
+ *     which controls answer to `.value` and which compose theirs from parts.
  *   - {@link focusControl} - hands focus to the part of a control a user would act in, which an arming gesture owes them.
  *   - {@link triStateTransition} - the click-time state machine. Given the current DOM state of a checkbox plus the projection entry and configuration, computes only
  *     the action to dispatch. The resulting DOM state is not returned: the dispatch updates the store, and the view re-derives the row through {@link applyRowState}
@@ -759,7 +760,9 @@ const createChoiceLabel = ({ member, name, type }) => createElement("label", {
  * single answer to "what would committing this control store" - the transitions, the write rule, and the view's abandonment check all ask here rather than
  * reaching for a `.value` that only some controls have.
  *
- * A boolean row has no control at all and reads as the empty string, which is what lets every caller pass whatever the row carries without checking first.
+ * A boolean row has no control at all and reads as the empty string, which is what lets every caller pass whatever the row carries without checking first. A
+ * group's forced member reads its own selection rather than the tick it shows, so a commit stores what the option itself selects: being forced never adds a
+ * member to the stored list and never drops one the list already held.
  *
  * @param {HTMLElement | null} control - The row's value control, or null when the row has none.
  * @returns {string} The value the control holds, in the form storing it would take.
@@ -773,7 +776,8 @@ export const controlValueText = (control) => {
 
   if(control.matches(".fo-choice-group")) {
 
-    return formatValueList([...control.querySelectorAll(".fo-choice-checkbox")].filter((box) => box.checked).map((box) => box.value));
+    return formatValueList([...control.querySelectorAll(".fo-choice-checkbox")].filter((box) => (isForcedMember(box) ? (box.dataset.ownSelected === "true") :
+      box.checked)).map((box) => box.value));
   }
 
   /* A list editor reads as its items FOLLOWED BY whatever is still sitting in its entry field. The trailing text matters because a commit can arrive without the
@@ -800,7 +804,8 @@ export const controlValueText = (control) => {
  * nodes stay in place when the list has not changed, so the control the user has open does not shift underneath them.
  *
  * An armed row is the deliberate exception to showing the resolved value: arming asks for the option's FIRST value, so the control presents empty - nothing typed,
- * nothing picked, no box checked - and the default display belongs to rows describing what resolution already yields rather than to a prompt awaiting entry.
+ * nothing picked, no box checked but a forced one, which another option decides - and the default display belongs to rows describing what resolution already
+ * yields rather than to a prompt awaiting entry.
  */
 const writeControlValue = ({ armed, control, entry }) => {
 
@@ -827,15 +832,16 @@ const writeControlValue = ({ armed, control, entry }) => {
 
   if(document.activeElement !== control) {
 
-    control.value = armed ? "" : (entry.value ?? defaultDisplay(entry.option));
+    control.value = armed ? "" : (entry.value ?? entry.defaultText);
   }
 };
 
 /**
  * Hand focus to whatever part of a control the user would act in. One of the functions that branch on control kind to read, write, or focus its value, called
- * when an arming gesture opens a row and owes the user somewhere to go next. A group's focus belongs on its first member, since the fieldset itself is not
- * focusable, and a row with no control at all is a quiet no-op. The first member serves both flavors: an armed group has nothing checked, so there is no picked
- * member for focus to prefer over it, and taking focus is not taking a choice - a radio is selected by being operated, never by being focused.
+ * when an arming gesture opens a row and owes the user somewhere to go next. A group's focus belongs on its first enabled member, since the fieldset itself is
+ * not focusable and a forced member stays locked in a live row, and a row with no control at all is a quiet no-op. The first such member serves both flavors: an
+ * armed group has nothing of its own checked, so there is no picked member for focus to prefer over it, and taking focus is not taking a choice - a radio is
+ * selected by being operated, never by being focused.
  *
  * @param {HTMLElement | null} control - The row's value control, or null when the row has none.
  */
@@ -848,7 +854,7 @@ export const focusControl = (control) => {
 
   if(control.matches(".fo-choice-group")) {
 
-    control.querySelector(".fo-choice-checkbox")?.focus();
+    control.querySelector(".fo-choice-checkbox:not(:disabled)")?.focus();
 
     return;
   }
@@ -921,9 +927,48 @@ const writeChoiceGroup = ({ armed, control, entry }) => {
 
   for(const [ index, member ] of members.entries()) {
 
-    boxes[index].checked = !armed && member.selected;
+    writeChoiceMember({ armed, box: boxes[index], member });
   }
 };
+
+// The title a forced member carries, opening the sentence that names the option deciding it.
+const FORCED_CHOICE_TITLE = "Always included with the selection of ";
+
+/* Write one member of a picker group. An ordinary member is checked exactly when the projection selects it, and never while the row is armed. A forced member -
+ * one the option an `includes` names selects - shows checked whatever the row holds, armed or not, because the plugin includes it whatever this option holds. It
+ * records its own selection on its input, which is what a commit reads in its place, and it names the option deciding it twice: on its label, where a pointer
+ * resting anywhere on the member finds it, and on its box, because assistive tech reads a box's own title as its description and not every engine hands it the
+ * label's. A member that stops being forced sheds the record and both titles, so from the next pass on its box reads as any other's.
+ */
+const writeChoiceMember = ({ armed, box, member }) => {
+
+  const label = box.closest(".fo-choice");
+  const own = !armed && member.selected;
+
+  if(member.forced) {
+
+    box.checked = true;
+    box.dataset.ownSelected = String(own);
+    label.title = FORCED_CHOICE_TITLE + member.forcedBy + ".";
+    box.title = label.title;
+
+    return;
+  }
+
+  box.checked = own;
+  box.removeAttribute("title");
+  delete box.dataset.ownSelected;
+
+  // An unknown member keeps the title its builder gave it. A member the option offers carries a title only while it is forced, so this is where the title goes.
+  if(!member.unknown) {
+
+    label.removeAttribute("title");
+  }
+};
+
+// Whether a group member is forced. The writer records a forced member's own selection on its input and no other member's, so the record is the mark, and the
+// lock and the value read ask the same question of the same attribute.
+const isForcedMember = (box) => box.dataset.ownSelected !== undefined;
 
 /* Write a list editor from the projection: rebuild its items only when they differ from what is already shown, and empty the entry field.
  *
@@ -940,7 +985,7 @@ const writeListEditor = ({ armed, control, entry }) => {
 
   // An armed row shows an empty list for the same reason an armed field shows empty text: arming asks for the option's first value, and previewing a default here
   // would put entries on screen that the user would then have to remove to say what they meant.
-  const items = armed ? [] : parseValueList(entry.value ?? defaultDisplay(entry.option));
+  const items = armed ? [] : parseValueList(entry.value ?? entry.defaultText);
   const rendered = [...control.querySelectorAll(".fo-list-item")];
   const field = control.querySelector(".fo-list-entry");
 
@@ -962,14 +1007,15 @@ const writeListEditor = ({ armed, control, entry }) => {
 
 // Apply a row's lock to whichever control it carries. A text field locks on readOnly and disabled together - the pair that both refuses typing and takes the field
 // out of the tab order - a dropdown has no readOnly to speak of and locks on disabled alone, and a group locks each of its own boxes, since the boxes are what a
-// user would otherwise click. Every kind carries aria-disabled, which is what assistive tech reads regardless of how the lock was applied.
+// user would otherwise click. A forced member stays locked whatever the row's lock says, since the option deciding it is what moves it. Every kind carries
+// aria-disabled, which is what assistive tech reads regardless of how the lock was applied.
 const applyControlLock = ({ control, locked }) => {
 
   if(control.matches(".fo-choice-group")) {
 
     for(const box of control.querySelectorAll(".fo-choice-checkbox")) {
 
-      box.disabled = locked;
+      box.disabled = locked || isForcedMember(box);
     }
   } else if(control.matches(".fo-list-editor")) {
 
@@ -1002,10 +1048,6 @@ const applyControlLock = ({ control, locked }) => {
 const createSecretField = ({ option }) => createElement("div", { classList: ["fo-secret-field"] },
   [ createValueInput({ option }), createSecretToggle({ subject: "value" }) ]);
 
-// Render the catalog's `defaultValue` as the displayable string used by both the input element and the deviation comparison. Empty string is the consistent
-// representation across every consumer so the input reads empty when disabled and the deviation check treats an empty input as "matches default."
-const defaultDisplay = (option) => option.defaultValue?.toString() ?? "";
-
 // Whether the option is set at a strictly higher scope that the current view actually inherits from. Drives the "fall back to inheritance" branch of the tri-state
 // machine: a checked checkbox that goes unchecked returns to indeterminate when upstream is set, otherwise stays explicitly unchecked.
 //
@@ -1035,6 +1077,9 @@ const hasUpstreamOption = ({ catalog, configIndex, controllerId, deviceId, expan
 /* Whether the committed value differs from what the option would resolve to on its own. The comparison is by what the value MEANS, which is not the same question
  * as whether the text matches, and each control family below compares its own committed text against the default through its own grammar.
  *
+ * The default is the projection's, the one the plugin's reads answer for the option with nothing stored. For an option following another's selection that is
+ * the followed selection, so a commit equal to it clears and goes on following, while one equal only to the declared default is a choice of its own and is kept.
+ *
  * A choice group's value is a SET. The same members chosen in a different order say the same thing, and every member chosen says exactly what an all-choices
  * default says - so the two sides are read through the shared selection derivation and compared as selections. That is what lets a group the user brings back to
  * fully checked clear its entry and resume tracking a domain the plugin derives, rather than freezing today's members into the configuration as a literal list.
@@ -1047,7 +1092,7 @@ const hasUpstreamOption = ({ catalog, configIndex, controllerId, deviceId, expan
  */
 const valueDeviatesFromDefault = ({ committed, entry }) => {
 
-  const defaultText = defaultDisplay(entry.option);
+  const { defaultText } = entry;
 
   if(entry.multiple && entry.choices) {
 

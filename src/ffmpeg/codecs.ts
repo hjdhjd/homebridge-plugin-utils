@@ -24,12 +24,12 @@
  * @module
  */
 import { EOL, cpus } from "node:os";
+import type { Logger, VersionParts } from "../util.ts";
 import { armDeadline, systemClock } from "../clock.ts";
+import { composeSignals, versionAtLeast } from "../util.ts";
 import { env, platform } from "node:process";
 import type { Clock } from "../clock.ts";
 import type { ExecException } from "node:child_process";
-import type { Logger } from "../util.ts";
-import { composeSignals } from "../util.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync } from "node:fs";
@@ -71,18 +71,12 @@ export function parseFfmpegVersion(stdout: string): string {
 /**
  * A parsed FFmpeg version, split into its numeric triple. Produced by {@link parseFfmpegVersionParts}; consumed by {@link ffmpegVersionAtLeast}.
  *
- * @property major - The leading integer (e.g., 6, 7, 8, 10). 0 when the version string doesn't begin with a digit.
- * @property minor - The second numeric segment. 0 when absent or non-numeric.
- * @property patch - The third numeric segment. 0 when absent or non-numeric.
+ * `major` holds the version's leading integer, such as 6, 7, 8 or 10, and is 0 when the version string does not begin with a digit. `minor` and `patch` hold its
+ * second and third numeric segments, each 0 when that segment is absent or not numeric.
  *
  * @category FFmpeg
  */
-export interface FfmpegVersionParts {
-
-  major: number;
-  minor: number;
-  patch: number;
-}
+export type FfmpegVersionParts = VersionParts;
 
 /**
  * Parse an FFmpeg version string into its numeric triple. Splits on `.` and `-` so real-world version strings parse correctly across release tarballs ("8.1.1"),
@@ -119,8 +113,8 @@ export function parseFfmpegVersionParts(version: string): FfmpegVersionParts {
 
 /**
  * Return `true` when `parts` represents an FFmpeg version at least as new as the requested major/minor/patch. Compares major, then minor, then patch - the canonical
- * semver ordering. This is the single source of truth for version-gating comparisons across the library; both the `FfmpegCodecs.ffmpegAtLeast` instance method and the
- * test-side fixtures delegate here so the boundary logic lives in one implementation.
+ * semver ordering - through {@link util!versionAtLeast | versionAtLeast}, the library's one comparison of a version triple, which this delegates to. The
+ * `FfmpegCodecs.ffmpegAtLeast` instance method and the test-side fixtures delegate here, so every FFmpeg gate shares that one implementation.
  *
  * @param parts - A parsed version triple as produced by {@link parseFfmpegVersionParts}.
  * @param major - The minimum major version to accept.
@@ -143,17 +137,7 @@ export function parseFfmpegVersionParts(version: string): FfmpegVersionParts {
  */
 export function ffmpegVersionAtLeast(parts: FfmpegVersionParts, major: number, minor = 0, patch = 0): boolean {
 
-  if(parts.major !== major) {
-
-    return parts.major > major;
-  }
-
-  if(parts.minor !== minor) {
-
-    return parts.minor > minor;
-  }
-
-  return parts.patch >= patch;
+  return versionAtLeast(parts, major, minor, patch);
 }
 
 /**

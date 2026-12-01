@@ -1,20 +1,20 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
- * homebridge-double.test.ts: Unit tests for the Homebridge test double - the loader's resolution of Homebridge's own hap-nodejs copy and classes and its failure
- * sentences, the API double's calls through Homebridge's own API and bridge service with their call record, restore, server log, strict throw, and the held set
- * with its check, which takes every accessory's warnings too, the change and warning record on every accessory it makes with its take, HomeKit's read and write
- * paths with the refusal error they reject with and its mark of a handler fault, the status matcher, the handler accessors, and, in child processes, the builder
- * that checks every API double it made after each test's own cleanups, read from a test run of the child's own, the testing entry point that loads neither
- * Homebridge nor HAP and registers no exit listener, the first API double a process builds, whose construction warning throws with nothing printed, and a process
- * that exits on its own, leaving no temporary cache folder.
+ * homebridge-double.test.ts: Unit tests for the Homebridge test double - the loader's resolution of Homebridge's own hap-nodejs copy and classes, its floor on
+ * Homebridge's release and its failure sentences, the API double's calls through Homebridge's own API and bridge service with their call record, restore, the
+ * save each call writes when Homebridge postpones it, server log, strict throw, and the held set with its check, which takes every accessory's warnings too, the
+ * change and warning record on every accessory it makes with its take, HomeKit's read and write paths with the refusal error they reject with and its mark of a
+ * handler fault, the status matcher, the handler accessors, and, in child processes, the builder that checks every API double it made after each test's own
+ * cleanups, read from a test run of the child's own, the testing entry point that loads neither Homebridge nor HAP and registers no exit listener, the first API
+ * double a process builds, whose construction warning throws with nothing printed, and a process that exits on its own, leaving no temporary cache folder.
  */
 import { ChangeReason, CharacteristicWarningType, HAPStatus } from "../homebridge-enums.ts";
 import type { Controller, DynamicPlatformPlugin, PlatformAccessory } from "homebridge";
 import { HomeKitRequestError, HomebridgeServerWarning, TestHomebridgeApi, assertNoServerWarnings, hapStatus, hasGetHandler, hasSetHandler, loadHomebridge,
   triggerGet, triggerSet, watchServerWarnings } from "./homebridge-double.ts";
-import { assertNoUnhandledRejections, expectAt, makeScratchRoot } from "./index.ts";
 import { describe, test } from "node:test";
 import { dirname, join } from "node:path";
+import { expectAt, makeScratchRoot } from "./index.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { mkdir, readdir, realpath, writeFile } from "node:fs/promises";
 import type { TestContext } from "node:test";
@@ -35,10 +35,10 @@ const PLATFORM = "TestPlatform";
 // The sentence hapStatus fails with on a refusal marked a handler fault.
 const FAULT_SENTENCE = "HAP reported a handler fault rather than a deliberate refusal with a HAP status.";
 
-// What Homebridge's bridge service logs as it skips a duplicate registration, and the error lines it logs when a save fails, which a row's throw quotes.
+// What Homebridge's bridge service logs as it skips a duplicate registration, and as it leaves out of a save an accessory it cannot save, before the reason,
+// which a row's throw quotes.
 const SKIPPING_DUPLICATE = "Skipping duplicate.";
-const SAVE_FAILED = "Failed to save cached accessories to disk: ";
-const SAVE_NOT_PERSISTED = "Your accessories will not persist between restarts until this issue is resolved.";
+const CANNOT_BE_SAVED = "can not be saved to the accessory cache, and will not be there after a restart: ";
 
 // The testing entry point and the test loader, which a child process imports by URL.
 const INDEX_URL = new URL("./index.ts", import.meta.url).href;
@@ -54,11 +54,12 @@ const CHILD_EXIT_BOUND_MS = 10000;
 // The prefix every row's scratch folder is named with, so a folder a killed run leaves behind names this suite.
 const SCRATCH_PREFIX = "hbpu-homebridge-double-";
 
-// A fake Homebridge package, its entry point present for resolution alone, and a fake hap-nodejs Homebridge requires, for the loader's failure rows.
+// A fake Homebridge package, its entry point present for resolution alone and its manifest carrying the double's floor, so each row reaches the step it tests,
+// and a fake hap-nodejs Homebridge requires, for the loader's failure rows.
 const FAKE_HOMEBRIDGE = {
 
   "node_modules/homebridge/dist/index.js": "export {};\n",
-  "node_modules/homebridge/package.json": JSON.stringify({ main: "dist/index.js", name: "homebridge", type: "module" })
+  "node_modules/homebridge/package.json": JSON.stringify({ main: "dist/index.js", name: "homebridge", type: "module", version: "2.5.1" })
 };
 
 const FAKE_HAP = {
@@ -335,6 +336,30 @@ describe("loadHomebridge", () => {
     });
   });
 
+  test("rejects a Homebridge older than 2.5.1 by the version its manifest carries, a prerelease of 2.5.1 and a manifest without one among them, before it " +
+    "requires hap-nodejs", async () => {
+
+    // Each version gets a fake Homebridge of its own, whose fake has no hap-nodejs, so a version the floor accepts reaches the hap-nodejs step and rejects there.
+    // Each reading agrees with Homebridge's own semver.gte(version, "2.5.1").
+    const refused = [ "2.5.0", "2.5.1-beta.3", "1.11.0", "2.4.9", undefined ];
+    const accepted = [ "2.5.1", "2.5.1+build.5", "2.5.1+build-5", "2.5.2-beta.0", "2.6.0", "2.10.0", "3.0.0-alpha.1", "2.5.10" ];
+
+    await Promise.all([ ...refused, ...accepted ].map(async (version) => {
+
+      await using root = await makeScratchRoot(SCRATCH_PREFIX);
+
+      await writeTree(root.path, { ...FAKE_HOMEBRIDGE,
+        "node_modules/homebridge/package.json": JSON.stringify({ main: "dist/index.js", name: "homebridge", type: "module", version }) });
+
+      const packageRoot = join(await realpath(root.path), "node_modules", "homebridge");
+      const message = refused.includes(version) ?
+        "Homebridge " + String(version) + " at " + packageRoot + " is older than 2.5.1, the oldest release the Homebridge test double runs on." :
+        "The hap-nodejs package could not be required from Homebridge's entry point at " + join(packageRoot, "dist", "index.js") + ".";
+
+      await assert.rejects(loadHomebridge(pathToFileURL(join(root.path, "probe.mjs"))), { message }, "Homebridge " + String(version) + " must meet the floor's reading");
+    }));
+  });
+
   test("rejects with a sentence naming Homebridge's entry point when hap-nodejs cannot be required from it", async () => {
 
     await using root = await makeScratchRoot(SCRATCH_PREFIX);
@@ -404,10 +429,12 @@ describe("loadHomebridge", () => {
 
 describe("TestHomebridgeApi - accessory calls", () => {
 
-  test("register refuses an accessory that is not a PlatformAccessory with a TypeError before recording, the accessories ahead of it already stamped", () => {
+  test("register and publish check every accessory before they stamp any, so one that is not a PlatformAccessory draws a TypeError with nothing stamped or " +
+    "recorded", () => {
 
     const api = setup();
     const lamp = accessoryNamed(api, "Lamp");
+    const doorbell = accessoryNamed(api, "Doorbell");
     const bare = new hap.Accessory("Bare", hap.uuid.generate("homebridge-plugin-utils.homebridge-double-test.bare")) as unknown as PlatformAccessory;
 
     assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [ lamp, bare ]), {
@@ -416,7 +443,14 @@ describe("TestHomebridgeApi - accessory calls", () => {
       name: "TypeError"
     });
 
-    assert.equal(lamp._associatedPlugin, PLUGIN, "Homebridge stamps each accessory as it checks it, so the one ahead of the refusal carries the stamp");
+    assert.throws(() => api.publishExternalAccessories(PLUGIN, [ doorbell, bare ]), {
+
+      message: "homebridge-test attempt to register an accessory that isn't PlatformAccessory!",
+      name: "TypeError"
+    });
+
+    assert.equal(lamp._associatedPlugin, undefined, "Homebridge checks every accessory before it stamps any, so the one ahead of the refusal carries no stamp");
+    assert.equal(doorbell._associatedPlugin, undefined, "and so does the one ahead of it in the publish");
     assert.deepEqual(api.calls, [], "a refused call must record nothing");
     assert.equal(lamp._associatedHAPAccessory.bridged, false, "and must bridge nothing");
   });
@@ -476,21 +510,28 @@ describe("TestHomebridgeApi - accessory calls", () => {
     assert.deepEqual(api.calls.map((call) => call.accessories), [ [lamp], [ duplicate, fan ] ], "the call carrying the duplicate is recorded as made");
   });
 
-  test("register past the bridge's accessory limit reaches the caller with HAP's refusal and no call recorded", () => {
+  test("register past the bridge's accessory limit throws Homebridge's error for the accessory HAP refuses, records the call, and bridges the rest", () => {
 
-    // HAP's bridge refuses an accessory once it holds its limit, the refusal Homebridge's server lets reach the plugin, so the call that carried it never counts.
+    // HAP's bridge refuses an accessory once it holds its limit, and Homebridge's server logs the refusal at error, leaves that accessory uncached and off the
+    // bridge, and carries on, so the call is recorded and throws the line.
     const api = setup();
     const accessories = Array.from({ length: 150 }, (_, index) => accessoryNamed(api, "Lamp " + String(index)));
+    const refused = expectAt(accessories, 149);
 
-    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, accessories), /Cannot Bridge more than \d+ Accessories/);
-    assert.deepEqual(api.calls.map(({ kind }) => kind), [], "a call HAP refuses at the bridge adds no entry");
+    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, accessories),
+      warnedWith(api, "could not be added to the bridge 'Homebridge' and is not registered: Cannot Bridge more than 149 Accessories"));
+    assert.deepEqual(api.calls.map(({ kind }) => kind), ["register"], "the call is recorded, as Homebridge handled it");
+    assert.equal(accessories.filter((accessory) => accessory._associatedHAPAccessory.bridged).length, 149, "the bridge takes the accessories up to its limit");
+    assert.equal(refused._associatedPlugin, PLUGIN, "the API stamped the refused accessory before its server met the refusal");
+    assert.equal(refused._associatedHAPAccessory.bridged, false, "and the refused accessory stays off the bridge");
   });
 
   test("register skips an accessory whose UUID is still on the bridge after its cache entry is gone", () => {
 
-    // The cache entry goes the way Homebridge's server lets it: an update puts a new object under the UUID, and an unregister of that object takes it out of the
-    // cache before HAP refuses to remove it from a bridge it was never on. The original stays bridged with nothing cached under its UUID. The new object was never
-    // registered, so Homebridge's save cannot write it and the update throws, until the unregister takes it out of the cache.
+    // The cache entry goes the way Homebridge's server lets it: an update puts a new object in the cached one's place under the UUID, and an unregister of that
+    // object takes it out of the cache and passes over the bridge, which never held it. The original stays bridged with nothing cached under its UUID. The new
+    // object was never registered, so Homebridge's save cannot write it, and the update throws that error through the save the double writes at the call's end,
+    // since the registration's save before it leaves Homebridge postponing the update's.
     const api = setup();
     const lamp = accessoryNamed(api, "Lamp");
     const replacement = new api.platformAccessory("Lamp", lamp.UUID);
@@ -498,53 +539,52 @@ describe("TestHomebridgeApi - accessory calls", () => {
 
     api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
 
-    assert.throws(() => api.updatePlatformAccessories([replacement]), warnedWith(api, SAVE_FAILED, SAVE_NOT_PERSISTED));
-    assert.throws(() => api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [replacement]), /Cannot find the bridged Accessory to remove/);
+    assert.throws(() => api.updatePlatformAccessories([replacement]),
+      warnedWith(api, CANNOT_BE_SAVED + "Cannot serialize accessory 'Lamp' - missing associated plugin"));
+
+    api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [replacement]);
+
     assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [late]), warnedWith(api, "same UUID as existing bridged accessory"));
     assert.equal(late._associatedHAPAccessory.bridged, false, "a UUID the bridge holds must be skipped even with no cache entry");
     assert.equal(lamp._associatedHAPAccessory.bridged, true, "the accessory holding the UUID must stay bridged");
+    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "update", "unregister", "register" ]);
   });
 
-  test("update caches an accessory never registered and puts each accessory it is handed in place of the cached one sharing its UUID", () => {
+  test("update ignores an accessory Homebridge does not cache with its warning, so a copy of that accessory registers afterward", () => {
 
-    // The fan was never registered, so it carries no stamp Homebridge's save can write, and every call that saves while it stays cached fails and throws, as each
-    // such save fails under Homebridge. The row reads what each call leaves in the cache.
     const api = setup();
-    const fan = accessoryNamed(api, "Fan");
-    const fanCopy = new api.platformAccessory("Fan", fan.UUID);
-
-    assert.throws(() => api.updatePlatformAccessories([fan]), warnedWith(api, SAVE_FAILED, SAVE_NOT_PERSISTED));
-    assert.deepEqual(api.calls, [{ accessories: [fan], kind: "update" }]);
-    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [fanCopy]), warnedWith(api, SKIPPING_DUPLICATE, SAVE_FAILED, SAVE_NOT_PERSISTED));
-    assert.equal(fanCopy._associatedHAPAccessory.bridged, false, "an update caches what it is handed, registered or not, so a later registration is a duplicate");
-
-    // A cache that kept the first object beside its successor would still hold the UUID once the successor left it, and the final registration would be skipped.
     const lamp = accessoryNamed(api, "Lamp");
-    const successor = new api.platformAccessory("Lamp", lamp.UUID);
-    const fresh = new api.platformAccessory("Lamp", lamp.UUID);
+    const fan = accessoryNamed(api, "Fan");
+    const fanCopy = new api.platformAccessory("Fan Copy", fan.UUID);
 
-    assert.throws(() => api.updatePlatformAccessories([lamp]), warnedWith(api, SAVE_FAILED, SAVE_NOT_PERSISTED));
-    assert.throws(() => api.updatePlatformAccessories([successor]), warnedWith(api, SAVE_FAILED, SAVE_NOT_PERSISTED));
-    assert.throws(() => api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [successor]), /Cannot find the bridged Accessory to remove/);
-    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [fresh]), warnedWith(api, SAVE_FAILED, SAVE_NOT_PERSISTED));
-    assert.equal(fresh._associatedHAPAccessory.bridged, true, "the successor must have taken the first object's place in the cache rather than joining it");
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+
+    assert.throws(() => api.updatePlatformAccessories([ fan, lamp ]), warnedWith(api, "Ignoring an update for the accessory 'Fan'"));
+    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "update" ], "the update is recorded, as Homebridge handled it");
+
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [fanCopy]);
+
+    assert.equal(fanCopy._associatedHAPAccessory.bridged, true, "the ignored fan never joined the cache, so its UUID registers unskipped");
   });
 
   test("unregister removes a cached accessory by identity, so another accessory sharing its UUID leaves the cached one in place", () => {
 
-    // The lamp was never registered, so Homebridge's save cannot write it, and each call that saves while it is cached throws.
     const api = setup();
     const lamp = accessoryNamed(api, "Lamp");
     const stranger = new api.platformAccessory("Lamp", lamp.UUID);
     const late = new api.platformAccessory("Lamp", lamp.UUID);
 
-    assert.throws(() => api.updatePlatformAccessories([lamp]), warnedWith(api, SAVE_FAILED, SAVE_NOT_PERSISTED));
-    assert.throws(() => api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [stranger]), /Cannot find the bridged Accessory to remove/);
-    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [late]), warnedWith(api, SKIPPING_DUPLICATE, SAVE_FAILED, SAVE_NOT_PERSISTED));
-    assert.equal(late._associatedHAPAccessory.bridged, false, "the cached accessory must survive an unregister of a different object with its UUID");
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+    api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [stranger]);
+
+    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "unregister" ], "the stranger's unregister returns and is recorded");
+
+    // Homebridge names the cache in its skip of a cached UUID and the bridge in its skip of a bridged one, so the cache's sentence shows the lamp still cached.
+    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [late]), warnedWith(api, "same UUID as existing accessory 'Lamp'"));
+    assert.equal(lamp._associatedHAPAccessory.bridged, true, "the cached accessory must survive an unregister of a different object with its UUID");
   });
 
-  test("unregister takes each accessory off the bridge, and HAP's refusal of one the bridge does not hold reaches the caller with no call recorded", () => {
+  test("unregister takes each accessory off the bridge, and passes over one the bridge does not hold, silently, recording the call", () => {
 
     const api = setup();
     const lamp = accessoryNamed(api, "Lamp");
@@ -554,30 +594,57 @@ describe("TestHomebridgeApi - accessory calls", () => {
     api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
 
     assert.equal(lamp._associatedHAPAccessory.bridged, false, "an unregistered accessory must leave the bridge");
-    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "unregister" ], "an unregister the bridge accepted adds one entry");
+    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "unregister" ], "an unregister adds one entry");
 
     api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
 
     assert.equal(lamp._associatedHAPAccessory.bridged, true, "and must leave the cache, so registering it again bridges it again");
 
-    assert.throws(() => api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [stranger]), { message: "Cannot find the bridged Accessory to remove." });
-    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "unregister", "register" ],
-      "a call HAP refuses at the bridge adds no entry, so a suite counting the calls counts only those Homebridge accepted");
+    api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [stranger]);
+    api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [stranger]);
+
+    assert.deepEqual(api.serverLog, [], "an unregister of an accessory off the bridge logs nothing, however often it is made");
+    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "unregister", "register", "unregister", "unregister" ],
+      "and each is recorded, as Homebridge handled it");
   });
 
-  test("publish stamps the plugin, records the call, and leaves the accessory unbridged and uncached", async () => {
+  test("an unregister naming one bridged accessory twice passes HAP's throw from the second removal through unchanged, recording and logging nothing, with the " +
+    "accessory off the bridge and out of the cache", (t) => {
+
+    // Homebridge's service hands HAP every accessory its bridge held when the unregister began, as often as the call names it, so HAP's first removal takes the
+    // lamp off the bridge and its second throws, before the service asks for a save. A spy on HAP's removal runs HAP's own and keeps what each call threw, so the
+    // row holds the double's throw to the very error HAP threw rather than to HAP's sentence.
+    const removal = t.mock.method(hap.Accessory.prototype, "removeBridgedAccessory");
+    const api = setup();
+    const lamp = accessoryNamed(api, "Lamp");
+
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+
+    assert.throws(() => api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [ lamp, lamp ]), (error: unknown): boolean => {
+
+      assert.ok(error instanceof Error, "the call must throw HAP's error");
+      assert.equal(error, expectAt(removal.mock.calls, 1).error, "the very one HAP's second removal threw");
+
+      return true;
+    });
+
+    assert.deepEqual(removal.mock.calls.map((call) => call.arguments[0]), [ lamp._associatedHAPAccessory, lamp._associatedHAPAccessory ],
+      "Homebridge hands HAP the lamp once for each time the call names it");
+    assert.deepEqual(api.calls.map(({ kind }) => kind), ["register"], "the unregister HAP threw out of is not recorded");
+    assert.deepEqual(api.serverLog, [], "and Homebridge logs nothing for it");
+    assert.equal(lamp._associatedHAPAccessory.bridged, false, "HAP's first removal took the lamp off the bridge");
+
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+
+    assert.equal(lamp._associatedHAPAccessory.bridged, true, "and the service took it out of its cache first, so it registers again unskipped");
+  });
+
+  test("publish stamps the plugin, records the call, and leaves the accessory unbridged and uncached", () => {
 
     const api = setup();
     const doorbell = accessoryNamed(api, "Doorbell");
 
-    // Homebridge's bridge service publishes asynchronously, asking its external port service for a port first, so a publish that reached it would reject once
-    // this call returned.
-    await assertNoUnhandledRejections(async () => {
-
-      api.publishExternalAccessories(PLUGIN, [doorbell]);
-
-      await Promise.resolve();
-    });
+    api.publishExternalAccessories(PLUGIN, [doorbell]);
 
     assert.deepEqual(api.calls, [{ accessories: [doorbell], kind: "publish", pluginIdentifier: PLUGIN }]);
     assert.deepEqual(api.serverLog, [], "a publish under a qualified plugin identifier logs nothing");
@@ -648,8 +715,8 @@ describe("TestHomebridgeApi - accessory calls", () => {
   test("restore stamps and caches its whole batch before any configureAccessory, so a registration there of a later accessory's UUID is skipped as a " +
     "duplicate, that instance stays off the bridge, and the restore throws Homebridge's warning once its loop ends", () => {
 
-    // HAP bridges a second instance of a UUID its bridge already holds without complaint, so a registration the restore let through would leave the bridge holding
-    // the second accessory's UUID twice. Only the copy staying off the bridge shows the skip.
+    // A registration the restore let through would bridge the copy first, and Homebridge would then drop the second as an accessory whose UUID its bridge holds,
+    // so the bridge holding the second's own accessory under its UUID, with the copy off the bridge, shows the skip.
     const api = setup();
     const first = accessoryNamed(api, "First");
     const second = accessoryNamed(api, "Second");
@@ -680,8 +747,8 @@ describe("TestHomebridgeApi - accessory calls", () => {
     assert.equal(copy._associatedHAPAccessory.bridged, false, "the second is already cached, so the registered instance is a duplicate and stays off the bridge");
     assert.deepEqual(seen, [ "First", "Second" ], "the registered instance never reaches configureAccessory, and the second reaches it once");
     assert.equal(second._associatedHAPAccessory.bridged, true, "the second is bridged once its configureAccessory returns");
-    assert.equal(second._associatedHAPAccessory.bridge?.bridgedAccessories.filter(({ UUID }) => UUID === second.UUID).length, 1,
-      "and the bridge holds the second's UUID once");
+    assert.equal(first._associatedHAPAccessory.bridge?.bridgedAccessories.find(({ UUID }) => UUID === second.UUID), second._associatedHAPAccessory,
+      "and the bridge's accessory under the second's UUID is the second's own");
   });
 
   test("restore skips an accessory an earlier configureAccessory in its batch unregistered, never configuring or bridging it", () => {
@@ -691,8 +758,7 @@ describe("TestHomebridgeApi - accessory calls", () => {
     const second = accessoryNamed(api, "Second");
     const seen: string[] = [];
 
-    // The unregister takes the second out of the cache before HAP refuses to remove an accessory its bridge does not hold yet, the refusal a plugin unregistering
-    // there meets under Homebridge too.
+    // The unregister takes the second out of the cache and passes over the bridge, which does not hold the second yet.
     const platform = {
 
       configureAccessory: (accessory: PlatformAccessory): void => {
@@ -701,7 +767,7 @@ describe("TestHomebridgeApi - accessory calls", () => {
 
         if(accessory === first) {
 
-          assert.throws(() => api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [second]), { message: "Cannot find the bridged Accessory to remove." });
+          api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [second]);
         }
       }
     };
@@ -711,6 +777,32 @@ describe("TestHomebridgeApi - accessory calls", () => {
     assert.deepEqual(seen, ["First"], "the unregistered second never reaches configureAccessory");
     assert.equal(second._associatedHAPAccessory.bridged, false, "and is never bridged");
     assert.equal(first._associatedHAPAccessory.bridged, true, "while the first is restored as usual");
+    assert.deepEqual(api.calls.map(({ kind }) => kind), ["unregister"], "the nested unregister returns and is recorded");
+  });
+
+  test("restore leaves an accessory its own configureAccessory unregistered off the bridge and out of the cache", () => {
+
+    const api = setup();
+    const lamp = accessoryNamed(api, "Lamp");
+    const copy = new api.platformAccessory("Lamp Copy", lamp.UUID);
+
+    // The platform unregisters the very accessory Homebridge hands it, as a plugin removing a device its controller has dropped does.
+    const platform = {
+
+      configureAccessory: (accessory: PlatformAccessory): void => {
+
+        api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [accessory]);
+      }
+    };
+
+    api.restorePlatformAccessories({ accessories: [lamp], platform, platformName: PLATFORM, pluginIdentifier: PLUGIN });
+
+    assert.equal(lamp._associatedHAPAccessory.bridged, false, "Homebridge bridges no accessory its own configureAccessory unregistered");
+
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [copy]);
+
+    assert.equal(copy._associatedHAPAccessory.bridged, true, "and the accessory left the cache too, so a copy of it registers unskipped");
+    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "unregister", "register" ]);
   });
 
   test("restore skips an accessory an earlier configureAccessory in its batch swapped for a new instance through an update, reading the cache as it stands, " +
@@ -718,7 +810,7 @@ describe("TestHomebridgeApi - accessory calls", () => {
 
     // A plugin swaps in a new instance of a cached accessory by saving it through an update, which puts it in the cache in place of the instance sharing its UUID.
     // Homebridge's loop then finds the instance it was about to restore missing from its cache and skips it, though the cache still holds its UUID. The new
-    // instance was never registered, so Homebridge's save cannot write it, and the restore throws that error once its loop ends.
+    // instance was never registered, so Homebridge's save leaves it out with an error, which the restore throws once its loop ends.
     const api = setup();
     const first = accessoryNamed(api, "First");
     const second = accessoryNamed(api, "Second");
@@ -739,7 +831,7 @@ describe("TestHomebridgeApi - accessory calls", () => {
     };
 
     assert.throws(() => api.restorePlatformAccessories({ accessories: [ first, second ], platform, platformName: PLATFORM, pluginIdentifier: PLUGIN }),
-      warnedWith(api, SAVE_FAILED + "Cannot serialize accessory 'Second Swap'", SAVE_NOT_PERSISTED));
+      warnedWith(api, CANNOT_BE_SAVED + "Cannot serialize accessory 'Second Swap'"));
     assert.deepEqual(seen, ["First"], "the swapped-out second never reaches configureAccessory, though an instance carrying its UUID is cached");
     assert.equal(second._associatedHAPAccessory.bridged, false, "and is never bridged");
   });
@@ -791,21 +883,24 @@ describe("TestHomebridgeApi - accessory calls", () => {
     assert.equal(again._associatedHAPAccessory.bridged, true, "the orphan's UUID has left the cache");
   });
 
-  test("restore of an accessory already registered on the same API configures it, then Homebridge orphans it out of the cache when HAP refuses to bridge it " +
-    "again, so a copy's registration meets the bridge's skip rather than the cache's", () => {
+  test("restore of an accessory already registered on the same API drops it with Homebridge's warning before its placeholder or configureAccessory, out of the " +
+    "cache, so a copy's registration meets the bridge's skip rather than the cache's", () => {
 
     // The accessory is cached before the restore and is the restore's batch too, so the cache the restore returns to holds what it held before less the batch,
-    // and the orphan does not come back with it.
+    // and the dropped accessory does not come back with it.
     const api = setup();
     const lamp = accessoryNamed(api, "Lamp");
     const copy = new api.platformAccessory("Lamp Copy", lamp.UUID);
+    const firmware = lamp.getService(hap.Service.AccessoryInformation)?.getCharacteristic(hap.Characteristic.FirmwareRevision) ??
+      assert.fail("the accessory must carry an information service");
     const seen: string[] = [];
 
     api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
 
     assert.throws(() => api.restorePlatformAccessories({ accessories: [lamp], platform: recordingPlatform(seen), platformName: PLATFORM, pluginIdentifier: PLUGIN }),
-      warnedWith(api, "Could not restore cached accessory 'Lamp': Tried to bridge Lamp while it was already bridged by Homebridge"));
-    assert.deepEqual(seen, ["Lamp"], "Homebridge configures the accessory before HAP refuses to bridge it");
+      warnedWith(api, "Removing the cached accessory 'Lamp': an accessory with the same UUID"));
+    assert.deepEqual(seen, [], "Homebridge drops the accessory before it hands it to configureAccessory");
+    assert.equal(firmware.value, "0.0.0", "and before it writes its FirmwareRevision placeholder");
     assert.equal(lamp._associatedHAPAccessory.bridged, true, "the accessory stays on the bridge its registration put it on");
 
     // Homebridge names the cache in its skip of a cached UUID and the bridge in its skip of a bridged one, so the bridge's sentence shows the orphan left the cache.
@@ -874,6 +969,11 @@ describe("TestHomebridgeApi - accessory calls", () => {
 
     assert.deepEqual(heard, [ "didFinishLaunching", "shutdown" ]);
   });
+
+  test("the API lifts Node's limit on listeners per event, as Homebridge's API does", () => {
+
+    assert.equal(setup().getMaxListeners(), Number.POSITIVE_INFINITY);
+  });
 });
 
 describe("TestHomebridgeApi - Homebridge's server log and the strict throw", () => {
@@ -898,24 +998,37 @@ describe("TestHomebridgeApi - Homebridge's server log and the strict throw", () 
     assert.equal(writes(), 0, "and Homebridge's logger prints nothing");
   });
 
-  test("a registration that warns and then meets HAP's refusal throws the refusal unchanged and records nothing, the warning kept in serverLog", () => {
+  test("a restore whose configureAccessory throws after a registration there drew a warning and an error passes that throw through unchanged, the lines kept " +
+    "in serverLog and held", () => {
 
-    // Another API's bridge holds the lamp, so HAP refuses to bridge it here once Homebridge has skipped the copy of the fan this API's bridge holds.
+    // Another API's bridge holds the lamp, so HAP refuses to bridge it here, which Homebridge logs at error, once Homebridge has skipped the copy of the fan this
+    // API's bridge holds. The platform then throws, as plugin code that fails partway does.
     const elsewhere = setup();
     const api = setup();
     const lamp = accessoryNamed(elsewhere, "Lamp");
     const fan = accessoryNamed(api, "Fan");
     const copy = new api.platformAccessory("Fan Copy", fan.UUID);
+    const failure = new Error("The platform failed to configure the accessory.");
 
     elsewhere.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
     api.registerPlatformAccessories(PLUGIN, PLATFORM, [fan]);
 
-    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [ copy, lamp ]),
-      { message: "Tried to bridge Lamp while it was already bridged by Homebridge", name: "Error" });
-    assert.deepEqual(api.calls.map(({ accessories }) => accessories), [[fan]], "a call HAP refuses records nothing");
-    assert.deepEqual(api.serverLog.map(({ level }) => level), ["warn"], "the warning Homebridge logged before the refusal is kept");
-    assert.ok(expectAt(api.serverLog, 0).message.endsWith(SKIPPING_DUPLICATE), "as Homebridge wrote it");
-    assert.deepEqual(api.takeServerWarnings(), api.serverLog, "and held until the row takes it, as the refusal thrown in its place took nothing");
+    const platform = {
+
+      configureAccessory: (): void => {
+
+        api.registerPlatformAccessories(PLUGIN, PLATFORM, [ copy, lamp ]);
+
+        throw failure;
+      }
+    };
+
+    assert.throws(() => api.restorePlatformAccessories({ accessories: [accessoryNamed(api, "Restored")], platform, platformName: PLATFORM,
+      pluginIdentifier: PLUGIN }), (error: unknown) => error === failure);
+    assert.deepEqual(api.serverLog.map(({ level }) => level), [ "warn", "error" ], "the lines Homebridge logged before the throw are kept");
+    assert.deepEqual(api.takeServerWarnings(), api.serverLog, "and held until the row takes them, as the throw passed through in their place took nothing");
+    assert.deepEqual(api.calls.map(({ accessories }) => accessories.map(({ displayName }) => displayName)), [ ["Fan"], [ "Fan Copy", "Lamp" ] ],
+      "the registration inside the restore is recorded");
   });
 
   test("a duplicate registration a didFinishLaunching listener makes throws Homebridge's warning from the suite's emit", () => {
@@ -932,21 +1045,34 @@ describe("TestHomebridgeApi - Homebridge's server log and the strict throw", () 
     assert.throws(() => api.emit("didFinishLaunching"), warnedWith(api, SKIPPING_DUPLICATE));
   });
 
-  test("a registration on a second API from inside a restore's configureAccessory that warns and then meets HAP's refusal hands its warning to the restore's " +
-    "throw, the line staying in the second API's serverLog", () => {
+  test("a restore on a second API from inside a restore's configureAccessory, whose own configureAccessory draws a warning and an error and then throws, hands " +
+    "its lines to the outer restore's throw, the lines staying in the second API's serverLog", () => {
 
-    // The restoring API's bridge holds the lamp, so HAP refuses to bridge it on the second API once Homebridge there has skipped the copy of the fan its own bridge
-    // holds. The platform catches the refusal, as a plugin that catches its own errors does, and Homebridge's restore loop runs on.
+    // The restoring API's bridge holds the lamp, so HAP refuses to bridge it on the second API, which Homebridge there logs at error, once it has skipped the copy
+    // of the fan its own bridge holds. The inner platform then throws, and the outer platform catches the throw, as a plugin that catches its own errors does, so
+    // the outer restore runs on and its frame receives the lines the inner restore's frame handed up as it ended on the throw.
     const restorer = setup();
     const registrar = setup();
     const lamp = accessoryNamed(restorer, "Lamp");
     const restored = accessoryNamed(restorer, "Restored");
     const fan = accessoryNamed(registrar, "Fan");
+    const inner = accessoryNamed(registrar, "Inner");
     const copy = new registrar.platformAccessory("Fan Copy", fan.UUID);
-    const refusals: unknown[] = [];
+    const failure = new Error("The platform failed to configure the accessory.");
+    const caught: unknown[] = [];
 
     restorer.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
     registrar.registerPlatformAccessories(PLUGIN, PLATFORM, [fan]);
+
+    const innerPlatform = {
+
+      configureAccessory: (): void => {
+
+        registrar.registerPlatformAccessories(PLUGIN, PLATFORM, [ copy, lamp ]);
+
+        throw failure;
+      }
+    };
 
     const platform = {
 
@@ -954,20 +1080,19 @@ describe("TestHomebridgeApi - Homebridge's server log and the strict throw", () 
 
         try {
 
-          registrar.registerPlatformAccessories(PLUGIN, PLATFORM, [ copy, lamp ]);
+          registrar.restorePlatformAccessories({ accessories: [inner], platform: innerPlatform, platformName: PLATFORM, pluginIdentifier: PLUGIN });
         } catch(error) {
 
-          refusals.push(error);
+          caught.push(error);
         }
       }
     };
 
     assert.throws(() => restorer.restorePlatformAccessories({ accessories: [restored], platform, platformName: PLATFORM, pluginIdentifier: PLUGIN }),
-      warnedWith(registrar, SKIPPING_DUPLICATE));
-    assert.deepEqual(refusals.map((refusal) => (refusal as Error).message), ["Tried to bridge Lamp while it was already bridged by Homebridge"],
-      "the nested call threw HAP's refusal to the platform after Homebridge warned");
-    assert.equal(restored._associatedHAPAccessory.bridged, true, "the restore loop ran on past the refusal");
-    assert.deepEqual(registrar.serverLog.map(({ level }) => level), ["warn"], "the line sits in the serverLog of the API whose call logged it");
+      warnedWith(registrar, SKIPPING_DUPLICATE, "could not be added to the bridge 'Homebridge' and is not registered: Tried to bridge Lamp"));
+    assert.deepEqual(caught, [failure], "the inner restore passed its platform's throw through unchanged to the outer platform");
+    assert.equal(restored._associatedHAPAccessory.bridged, true, "the outer restore loop ran on past the throw it caught");
+    assert.deepEqual(registrar.serverLog.map(({ level }) => level), [ "warn", "error" ], "the lines sit in the serverLog of the API whose calls logged them");
     assert.deepEqual(restorer.serverLog, [], "and not in the restoring API's");
   });
 
@@ -980,24 +1105,118 @@ describe("TestHomebridgeApi - Homebridge's server log and the strict throw", () 
     context.self = context;
     lamp.context = context;
 
-    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]), warnedWith(api, SAVE_FAILED, SAVE_NOT_PERSISTED));
+    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]), warnedWith(api, CANNOT_BE_SAVED));
     assert.ok(expectAt(api.serverLog, 0).message.includes("circular structure"), "the save failed on the context Homebridge could not write");
     assert.equal(lamp._associatedHAPAccessory.bridged, true, "Homebridge accepted the registration before its save failed");
     assert.deepEqual(api.calls.map(({ kind }) => kind), ["register"]);
   });
 
-  test("an update of an accessory never registered or restored throws Homebridge's error that its save failed, and so does the next call that saves", () => {
+  test("an update of an accessory never registered or restored throws Homebridge's warning that it ignored the update, and a registration after it saves " +
+    "cleanly", () => {
 
-    // Homebridge's save writes the whole cache and refuses an accessory without its plugin and platform stamps, so the cache keeps failing every save after.
+    // Homebridge's update leaves out an accessory its cache does not hold, so the unstamped accessory never reaches the cache, and no save meets it.
     const api = setup();
     const unstamped = accessoryNamed(api, "Unstamped");
     const lamp = accessoryNamed(api, "Lamp");
-    const refusal = SAVE_FAILED + "Cannot serialize accessory 'Unstamped' - missing associated plugin";
 
-    assert.throws(() => api.updatePlatformAccessories([unstamped]), warnedWith(api, refusal, SAVE_NOT_PERSISTED));
-    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]), warnedWith(api, refusal, SAVE_NOT_PERSISTED));
-    assert.equal(lamp._associatedHAPAccessory.bridged, true, "Homebridge accepted the registration before its save failed");
+    assert.throws(() => api.updatePlatformAccessories([unstamped]), warnedWith(api, "Ignoring an update for the accessory 'Unstamped'"));
+
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+
+    assert.equal(lamp._associatedHAPAccessory.bridged, true, "Homebridge accepted the registration");
     assert.deepEqual(api.calls.map(({ kind }) => kind), [ "update", "register" ]);
+  });
+
+  test("a save Homebridge postpones while the timer its last immediate save armed still runs is written at the end of the call that asked for it, which throws " +
+    "the line of an accessory the save cannot write", () => {
+
+    // The lamp's registration writes Homebridge's cache at once and opens its second, so the fan's and the third accessory's saves are postponed, and only the
+    // double's write at the end of each call puts the third's line inside the call that registered it. Homebridge reports an accessory it cannot save once, so the
+    // update after it, whose save meets that accessory again, returns.
+    const api = setup();
+    const lamp = accessoryNamed(api, "Lamp");
+    const fan = accessoryNamed(api, "Fan");
+    const loop = accessoryNamed(api, "Loop");
+    const context: { self?: unknown } = {};
+
+    context.self = context;
+    loop.context = context;
+
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [fan]);
+
+    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [loop]), warnedWith(api, "The accessory 'Loop' " + CANNOT_BE_SAVED));
+
+    api.updatePlatformAccessories([lamp]);
+
+    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "register", "register", "update" ]);
+  });
+
+  test("a save Homebridge postpones during a call nested on a second API is written at the end of that call, its line held by the API whose call asked for it",
+    () => {
+
+      // The registrar's first registration opens its second, so the registration nested in the restore on the other API has its save postponed, and only a write
+      // at the end of the nested call puts the line in the registrar's frame, which hands it to the restore's throw.
+      const restorer = setup();
+      const registrar = setup();
+      const restored = accessoryNamed(restorer, "Restored");
+      const fan = accessoryNamed(registrar, "Fan");
+      const loop = accessoryNamed(registrar, "Loop");
+      const context: { self?: unknown } = {};
+
+      context.self = context;
+      loop.context = context;
+
+      registrar.registerPlatformAccessories(PLUGIN, PLATFORM, [fan]);
+
+      const platform = {
+
+        configureAccessory: (): void => {
+
+          registrar.registerPlatformAccessories(PLUGIN, PLATFORM, [loop]);
+        }
+      };
+
+      assert.throws(() => restorer.restorePlatformAccessories({ accessories: [restored], platform, platformName: PLATFORM, pluginIdentifier: PLUGIN }),
+        warnedWith(registrar, "The accessory 'Loop' " + CANNOT_BE_SAVED));
+      assert.deepEqual(restorer.serverLog, [], "the restoring API's serverLog holds nothing of the nested call's save");
+    });
+
+  test("a restore asks Homebridge for no save, so a restored accessory the save cannot write is reported by the next call that saves the cache", () => {
+
+    const api = setup();
+    const loop = accessoryNamed(api, "Loop");
+    const lamp = accessoryNamed(api, "Lamp");
+    const context: { self?: unknown } = {};
+
+    context.self = context;
+    loop.context = context;
+
+    api.restorePlatformAccessories({ accessories: [loop], platform: recordingPlatform([]), platformName: PLATFORM, pluginIdentifier: PLUGIN });
+
+    assert.deepEqual(api.serverLog, [], "the restore writes no save, so it logs nothing");
+    assert.throws(() => api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]), warnedWith(api, "The accessory 'Loop' " + CANNOT_BE_SAVED));
+  });
+
+  test("the double's calls arm no timer that holds the process open", () => {
+
+    // Node lists a timer among a process's active resources only while it is ref'd. The timers Homebridge and HAP arm during the burst, Homebridge's save timer
+    // and HAP's debounce of an accessory's configuration update, are each unref'd, so neither is counted, and the count holds still across the burst unless the
+    // double arms one of its own. The burst is synchronous, so no other timer in the process starts or ends between the readings.
+    const timers = (): number => process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
+    const api = setup();
+    const lamp = accessoryNamed(api, "Lamp");
+    const before = timers();
+
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [accessoryNamed(api, "Fan")]);
+    api.publishExternalAccessories(PLUGIN, [accessoryNamed(api, "Doorbell")]);
+    api.updatePlatformAccessories([lamp]);
+    api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+    api.restorePlatformAccessories({ accessories: [accessoryNamed(api, "Restored")], platform: recordingPlatform([]), platformName: PLATFORM,
+      pluginIdentifier: PLUGIN });
+
+    assert.equal(timers(), before, "the burst must leave no ref'd timer behind, since one would hold the process open until it ran");
   });
 
   test("a publish under a platform name rather than a plugin identifier records Homebridge's info line in serverLog and throws nothing", () => {
@@ -1034,8 +1253,8 @@ describe("TestHomebridgeApi - Homebridge's server log and the strict throw", () 
     const lamp = restoreClamped(api);
 
     assert.deepEqual(api.serverLog.map(({ level: logged }) => logged), ["info"], "the warning inside the restore logs one line, at info, and its stack is dropped");
-    assert.ok(expectAt(api.serverLog, 0).message.startsWith("[homebridge-test] This plugin generated a warning from the characteristic 'Brightness':"),
-      "the line carries Homebridge's prefix without its escape codes");
+    assert.ok(expectAt(api.serverLog, 0).message.startsWith("[homebridge-test] This plugin generated a warning from the characteristic 'Brightness' of the " +
+      "accessory 'Lamp':"), "the line carries Homebridge's prefix without its escape codes");
     assert.deepEqual(lamp.takeWarnings().map((warning) => warning.type), RESTORE_CLAMPED_KINDS,
       "the warning raised after the restore returned is recorded on the accessory and nowhere in serverLog");
 
@@ -1048,6 +1267,32 @@ describe("TestHomebridgeApi - Homebridge's server log and the strict throw", () 
     assert.deepEqual(debuggingLamp.takeWarnings().map((warning) => warning.type), RESTORE_CLAMPED_KINDS,
       "and the accessory records each clamp, as it does with Homebridge's debug off");
     assert.equal(writes(), 0);
+  });
+
+  test("Homebridge's printer stays on an accessory after its unregister, so an error-message warning it raises inside a call throws Homebridge's line", () => {
+
+    const api = setup();
+    const lamp = accessoryNamed(api, "Lamp");
+    const model = lamp.getService(hap.Service.AccessoryInformation)?.getCharacteristic(hap.Characteristic.Model) ??
+      assert.fail("the accessory must carry an information service");
+
+    api.registerPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+    api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [lamp]);
+
+    // A restore of another accessory runs the platform's configureAccessory inside its call, and HAP refuses a null Model on the unregistered lamp with an
+    // "error-message" warning, which only the printer its registration attached can log.
+    const platform = {
+
+      configureAccessory: (): void => {
+
+        model.updateValue(null);
+      }
+    };
+
+    assert.throws(() => api.restorePlatformAccessories({ accessories: [accessoryNamed(api, "Porch")], platform, platformName: PLATFORM, pluginIdentifier: PLUGIN }),
+      warnedWith(api, "This plugin threw an error from the characteristic 'Model' of the accessory 'Lamp':"));
+    assert.deepEqual(lamp.takeWarnings().map((warning) => warning.type), [CharacteristicWarningType.ERROR_MESSAGE],
+      "and the lamp's record holds the warning too");
   });
 
   test("construction throws Homebridge's warning when the bridge service warns while it is built, printing nothing", (t) => {
@@ -1086,6 +1331,34 @@ describe("TestHomebridgeApi - Homebridge's server log and the strict throw", () 
     assert.throws(() => new TestHomebridgeApi({ ...runtime, HomebridgeAPI: WarningApi }),
       warnedWith(null, "Homebridge's API could not read its configuration: the file is missing."));
     assert.equal(writes(), 0);
+  });
+
+  test("construction stops with a sentence naming the member when Homebridge's bridge service lacks the mark of a postponed save or the save the double writes " +
+    "it through", () => {
+
+    // A bridge service whose save method is gone, and one whose mark is no boolean, as each would be whose Homebridge release renamed that member.
+    class UnsavingBridgeService extends runtime.BridgeService {
+
+      public constructor(...args: ConstructorParameters<typeof runtime.BridgeService>) {
+
+        super(...args);
+        Object.defineProperty(this, "saveCachedPlatformAccessoriesOnDisk", { value: undefined });
+      }
+    }
+
+    class UnmarkedBridgeService extends runtime.BridgeService {
+
+      public constructor(...args: ConstructorParameters<typeof runtime.BridgeService>) {
+
+        super(...args);
+        Object.defineProperty(this, "cacheSavePending", { value: undefined });
+      }
+    }
+
+    assert.throws(() => new TestHomebridgeApi({ ...runtime, BridgeService: UnsavingBridgeService }),
+      { message: "Homebridge's bridge service does not carry the saveCachedPlatformAccessoriesOnDisk member." });
+    assert.throws(() => new TestHomebridgeApi({ ...runtime, BridgeService: UnmarkedBridgeService }),
+      { message: "Homebridge's bridge service does not carry the cacheSavePending member." });
   });
 });
 
@@ -1492,7 +1765,7 @@ describe("TestPlatformAccessory - changes", () => {
     assert.deepEqual(accessory.changes.map(({ newValue, service }) => ({ newValue, service })), [{ newValue: "1.2.3", service: information }]);
   });
 
-  test("keeps recording after an unregister strips the accessory of its listeners", () => {
+  test("keeps recording after an unregister takes the accessory off the bridge", () => {
 
     const api = setup();
     const accessory = accessoryNamed(api, "Lamp");
@@ -1679,7 +1952,7 @@ describe("TestPlatformAccessory - warnings", () => {
     assert.equal(writes(), 0, "the bridge must not print the warning it re-raises");
   });
 
-  test("captures a warning after an unregister strips the accessory of its listeners, with the console silent", (t) => {
+  test("captures a warning after an unregister takes the accessory off the bridge, with the console silent", (t) => {
 
     const writes = consoleWrites(t);
     const api = setup();
@@ -1695,7 +1968,7 @@ describe("TestPlatformAccessory - warnings", () => {
     assert.equal(writes(), 0);
   });
 
-  test("an unregister HAP refuses partway still leaves every accessory it stripped capturing its warnings", (t) => {
+  test("an unregister of an accessory the bridge holds beside one it does not returns, and each captures every warning it raises once", (t) => {
 
     const writes = consoleWrites(t);
     const api = setup();
@@ -1705,34 +1978,17 @@ describe("TestPlatformAccessory - warnings", () => {
     const strangerToggle = stranger.addService(hap.Service.Switch, "Stranger Switch");
 
     api.registerPlatformAccessories(PLUGIN, PLATFORM, [accessory]);
+    api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [ accessory, stranger ]);
 
-    // The bridge removes the lamp and strips it before it refuses the stranger, which it never held.
-    assert.throws(() => api.unregisterPlatformAccessories(PLUGIN, PLATFORM, [ accessory, stranger ]), /Cannot find the bridged Accessory to remove/);
-    assert.equal(accessory._associatedHAPAccessory.bridged, false, "precondition: the bridge removed the lamp before refusing");
+    assert.deepEqual(api.calls.map(({ kind }) => kind), [ "register", "unregister" ], "precondition: the unregister returned and is recorded");
+    assert.equal(accessory._associatedHAPAccessory.bridged, false, "precondition: the bridge removed the lamp");
 
     toggle.getCharacteristic(hap.Characteristic.Brightness);
     strangerToggle.getCharacteristic(hap.Characteristic.Brightness);
 
-    assert.deepEqual(accessory.takeWarnings().map((warning) => warning.type), [CharacteristicWarningType.WARN_MESSAGE]);
-    assert.deepEqual(stranger.takeWarnings().map((warning) => warning.type), [CharacteristicWarningType.WARN_MESSAGE],
-      "the stranger kept its listener through the refusal, so hearing it again must not record its warning twice");
-    assert.equal(writes(), 0);
-  });
-
-  test("an accessory one API made and another unregistered keeps capturing its warnings", (t) => {
-
-    const writes = consoleWrites(t);
-    const maker = setup();
-    const remover = setup();
-    const accessory = accessoryNamed(maker, "Lamp");
-    const toggle = accessory.addService(hap.Service.Switch, "Lamp Switch");
-
-    remover.registerPlatformAccessories(PLUGIN, PLATFORM, [accessory]);
-    remover.unregisterPlatformAccessories(PLUGIN, PLATFORM, [accessory]);
-    toggle.getCharacteristic(hap.Characteristic.Brightness);
-
     assert.deepEqual(accessory.takeWarnings().map((warning) => warning.type), [CharacteristicWarningType.WARN_MESSAGE],
-      "the capture belongs to the accessory, so whichever API stripped it listens again");
+      "the lamp keeps the one capture its construction added through the removal");
+    assert.deepEqual(stranger.takeWarnings().map((warning) => warning.type), [CharacteristicWarningType.WARN_MESSAGE], "and so does the stranger");
     assert.equal(writes(), 0);
   });
 

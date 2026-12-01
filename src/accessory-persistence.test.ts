@@ -216,26 +216,26 @@ describe("AccessoryPersistence", () => {
 
     clock.advanceToNext();
 
-    assert.deepEqual(saves(api), [[second]], "an unregistered accessory must never reach a save, or Homebridge would cache it again");
+    assert.deepEqual(saves(api), [[second]], "an unregistered accessory must never reach a save, because some Homebridge releases would cache it again");
   });
 
-  test("a pending save is dropped before Homebridge is called, so a removal Homebridge refuses still never saves the accessory", (t) => {
+  test("a pending save is dropped before Homebridge is called, so a removal that throws still never saves the accessory", (t) => {
 
     const { api, clock, persistence } = setup();
     const accessory = createAccessory(api, { name: "only" });
-    const refusal = new Error("Cannot find the bridged Accessory to remove.");
+    const failure = new Error("The removal failed.");
 
     persistence.persist(accessory);
     t.mock.method(api, "unregisterPlatformAccessories", (): never => {
 
-      throw refusal;
+      throw failure;
     });
 
-    assert.throws(() => persistence.unregister([accessory]), refusal, "Homebridge's refusal must reach the plugin");
+    assert.throws(() => persistence.unregister([accessory]), failure, "the removal's throw must reach the plugin");
 
     clock.advanceToNext();
 
-    assert.deepEqual(saves(api), [], "the pending save must already be gone when Homebridge refuses the removal");
+    assert.deepEqual(saves(api), [], "the pending save must already be gone when the removal throws");
   });
 
   test("unregistering hands Homebridge only the accessories on its bridge, and makes no call when none are", () => {
@@ -263,7 +263,7 @@ describe("AccessoryPersistence", () => {
     persistence.persist(accessory);
     clock.advanceToNext();
 
-    assert.deepEqual(saves(api), [], "a removed accessory must never return to the cache through a late mark");
+    assert.deepEqual(saves(api), [], "a removed accessory must never reach a save through a late mark, because some Homebridge releases would cache it again");
   });
 
   test("a window whose every accessory was unregistered closes without a save", () => {

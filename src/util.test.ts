@@ -1,15 +1,15 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * util.test.ts: Unit tests for the primitives exported by util.ts - HbpuAbortError, isHbpuAbortError, isHbpuAbortReason, isTimeoutReason, hasErrorCode, causeChain,
- * onAbort, waitWithSignal, sameEntries, membershipDelta, the signal-aware retry(), the takeLast() ring buffer, composeSignals, superviseLoop, superviseStream,
- * loopFaultReporter, guardedDispatch, Watchdog, prefixedLog, debugGatedLog, repeatDemotedLog, consoleLog, and the string/number helpers (formatBps, formatBytes,
- * formatMs, formatSeconds, formatPercent, formatErrorMessage, formatUrlHost, defaultRetryBackoff, exponentialBackoff, runWithAbort, toStartCase), and the numeric
- * option guards assertPositiveInteger and assertPositiveFinite.
+ * onAbort, waitWithSignal, sameEntries, membershipDelta, versionAtLeast, the signal-aware retry(), the takeLast() ring buffer, composeSignals, superviseLoop,
+ * superviseStream, loopFaultReporter, guardedDispatch, Watchdog, prefixedLog, debugGatedLog, repeatDemotedLog, consoleLog, and the string/number helpers (formatBps,
+ * formatBytes, formatMs, formatSeconds, formatPercent, formatErrorMessage, formatUrlHost, defaultRetryBackoff, exponentialBackoff, runWithAbort, toStartCase), and
+ * the numeric option guards assertPositiveInteger and assertPositiveFinite.
  */
 import { HbpuAbortError, Watchdog, assertPositiveFinite, assertPositiveInteger, causeChain, composeSignals, consoleLog, debugGatedLog, defaultRetryBackoff,
   exponentialBackoff, formatBps, formatBytes, formatErrorMessage, formatMs, formatPercent, formatSeconds, formatUrlHost, guardedDispatch, hasErrorCode,
   isHbpuAbortError, isHbpuAbortReason, isTimeoutReason, loopFaultReporter, membershipDelta, onAbort, parseJson, prefixedLog, repeatDemotedLog, retry,
-  runWithAbort, sameEntries, superviseLoop, superviseStream, takeLast, toStartCase, waitWithSignal } from "./util.ts";
+  runWithAbort, sameEntries, superviseLoop, superviseStream, takeLast, toStartCase, versionAtLeast, waitWithSignal } from "./util.ts";
 import { advanceThroughSchedule, assertNoUnhandledRejections, capturingLog, errnoError, expectAt, formatLogEntry, settle } from "./testing/index.ts";
 import { describe, test } from "node:test";
 import type { RetryBackoff } from "./util.ts";
@@ -757,6 +757,36 @@ describe("membershipDelta", () => {
 
     assert.deepEqual(currentIds, currentBefore, "the reported ids come back untouched");
     assert.deepEqual(configuredIds, configuredBefore, "the configured ids come back untouched");
+  });
+});
+
+describe("versionAtLeast", () => {
+
+  test("answers true at the requested version and above it, and false below it, at the patch, the minor and the major", () => {
+
+    const at = (major: number, minor: number, patch: number): boolean => versionAtLeast({ major, minor, patch }, 2, 5, 1);
+
+    assert.equal(at(2, 5, 1), true, "the requested version itself is at least itself");
+    assert.equal(at(2, 5, 0), false, "a lower patch under an equal major and minor is below it");
+    assert.equal(at(2, 5, 2), true, "and a higher patch is above it");
+    assert.equal(at(2, 4, 9), false, "a lower minor is below it, whatever its patch");
+    assert.equal(at(2, 6, 0), true, "and a higher minor is above it, whatever its patch");
+    assert.equal(at(1, 11, 0), false, "a lower major is below it, whatever its minor");
+    assert.equal(at(3, 0, 0), true, "and a higher major is above it, whatever its minor and patch");
+  });
+
+  test("compares each part as a number rather than as text, at the minor, the patch and the major", () => {
+
+    assert.equal(versionAtLeast({ major: 2, minor: 10, patch: 0 }, 2, 5, 1), true, "a minor of ten must order above a minor of five");
+    assert.equal(versionAtLeast({ major: 2, minor: 5, patch: 10 }, 2, 5, 9), true, "a patch of ten must order above a patch of nine");
+    assert.equal(versionAtLeast({ major: 10, minor: 0, patch: 0 }, 9), true, "a major of ten must order above a major of nine");
+  });
+
+  test("defaults the requested minor and patch to zero", () => {
+
+    assert.equal(versionAtLeast({ major: 2, minor: 0, patch: 0 }, 2), true, "a version at the requested major alone must reach it");
+    assert.equal(versionAtLeast({ major: 1, minor: 99, patch: 99 }, 2), false, "a lower major must not reach it, whatever its minor and patch");
+    assert.equal(versionAtLeast({ major: 2, minor: 5, patch: 0 }, 2, 5), true, "a version at the requested major and minor, its patch zero, must reach them");
   });
 });
 

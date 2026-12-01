@@ -434,6 +434,60 @@ export function membershipDelta<T>(currentIds: readonly T[], configuredIds: read
 }
 
 /**
+ * A version's numeric triple, `major.minor.patch`, the shape {@link versionAtLeast} compares. Each consumer parses its own version strings into it, by whatever rule
+ * its source's versions follow.
+ *
+ * @property major - The leading number.
+ * @property minor - The second number.
+ * @property patch - The third number.
+ *
+ * @category Utilities
+ */
+export interface VersionParts {
+
+  major: number;
+  minor: number;
+  patch: number;
+}
+
+/**
+ * Answer whether a version's numeric triple is at least the requested major, minor and patch: major first, then minor, then patch, the ordering semver gives
+ * release versions. This is the library's one comparison of a version triple, which each gate on a triple delegates to, so the boundary logic lives in one
+ * implementation. A prerelease or a build suffix is outside the triple, and a caller whose versions carry one decides how it orders.
+ *
+ * @param parts - The version's numeric triple.
+ * @param major - The minimum major version to accept.
+ * @param minor - The minimum minor version, when the majors are equal. Defaults to `0`.
+ * @param patch - The minimum patch version, when the majors and minors are equal. Defaults to `0`.
+ *
+ * @returns True when `parts` is at least the requested version, false otherwise.
+ *
+ * @example
+ *
+ * ```ts
+ * versionAtLeast({ major: 2, minor: 5, patch: 1 }, 2, 5, 1);  // true - 2.5.1 >= 2.5.1
+ * versionAtLeast({ major: 2, minor: 10, patch: 0 }, 2, 5, 1); // true - 2.10.0 >= 2.5.1, compared as numbers
+ * versionAtLeast({ major: 2, minor: 5, patch: 0 }, 2, 5, 1);  // false - 2.5.0 < 2.5.1
+ * ```
+ *
+ * @category Utilities
+ */
+export function versionAtLeast(parts: VersionParts, major: number, minor = 0, patch = 0): boolean {
+
+  if(parts.major !== major) {
+
+    return parts.major > major;
+  }
+
+  if(parts.minor !== minor) {
+
+    return parts.minor > minor;
+  }
+
+  return parts.patch >= patch;
+}
+
+/**
  * A utility type that recursively makes all properties of an object, including nested objects, optional.
  *
  * This should only be used on JSON objects. If used on classes, class methods will also be marked as optional.

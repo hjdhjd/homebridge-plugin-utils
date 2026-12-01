@@ -14,8 +14,8 @@
  * call names.
  *
  * {@link AccessoryPersistence} is where a plugin reports those changes. The plugin marks an accessory at the point it changes it, and every accessory marked within a
- * short window is saved in one update, so a change reaches disk within a second, and a startup pass that configures every device, or a burst of toggles, costs one
- * cache write rather than one per change.
+ * short window is saved in one update, so a change reaches Homebridge within a second, and a startup pass that configures every device, or a burst of toggles,
+ * costs one cache write rather than one per change.
  *
  * @module
  */
@@ -97,15 +97,14 @@ function isBridged(accessory: PlatformAccessory): boolean {
  *     it, once however often it was marked, and the window stays where the first mark opened it, so a steady stream of marks cannot hold a save off. `changes` are
  *     merged into the accessory's context first. The call itself is the report of a change, so every call marks, and the helper never second-guesses it by comparing
  *     values: an object the plugin edited in place and handed back holds the same reference it always did, yet its contents still need saving.
- *   - `unregister(accessories)` drops any pending save for the accessories and then unregisters them from Homebridge. Homebridge puts every accessory an update names
- *     back into its cache, registered or not, so a save that reached it after the removal would bring the accessory back at the next start.
+ *   - `unregister(accessories)` drops any pending save for the accessories and then unregisters them from Homebridge. A save naming a removed accessory is never
+ *     sent, because some Homebridge releases would cache it again and bring it back at the next start.
  *   - `flush()` saves whatever is waiting immediately and closes the window. With nothing waiting on the bridge, it makes no call.
  *
  * Homebridge is handed only accessories its bridge holds, so a plugin marks and removes every accessory it owns without asking where each one lives. An accessory the
- * plugin published outside the bridge has no entry in the cache: Homebridge adds anything an update names to its cache, and an external accessory there cannot be
- * serialized, which fails every later cache write for the rest of the run, the one at shutdown included. Homebridge also refuses to unregister one, throwing for an
- * accessory its bridge never held. The other accessories off the bridge are kept out for their own reasons: a new accessory is written by its registration, and a
- * removed one must stay out of the cache, so a mark that arrives after its removal is left out of the save as well.
+ * plugin published outside the bridge has no entry in the cache, so an update or an unregister naming one is never made, because some Homebridge releases would
+ * cache such an accessory where no save can write it, or refuse its removal. The other accessories off the bridge are kept out for their own reasons: a new
+ * accessory is written by its registration, and a removed one must stay out of the cache, so a mark that arrives after its removal is left out of the save as well.
  *
  * The helper listens only for Homebridge's shutdown, which saves whatever is waiting. A mark that arrives after shutdown is saved at once rather than opening a window,
  * because Homebridge keeps accepting saves while its plugins wind down but a process on its way out gives a timer no time to come due. The helper's place among the

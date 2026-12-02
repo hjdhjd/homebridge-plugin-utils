@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.10.0 (2026-12-01)
+  * Breaking change: the Homebridge test double needs Homebridge 2.5.1 or later, and `loadHomebridge` tells you so when it finds an older one. Move your development dependency to Homebridge 2.5.1 when you rebuild against this release.
+  * Breaking change: the test clock keeps its wall clock apart from its monotonic clock, as the platform does. Its timers run on `monotonic()`, which starts decades from `now()`, so a test that mixes the two fails rather than passing by chance, and `stepWall` jumps the wall clock forward or back without moving a timer, where `advance` only moves forward. Read `nextDeadline` against `clock.monotonic()` and turn a backward `advance` into `stepWall` when you rebuild against this release.
+  * New feature: option tables on the feature-options page. List choice options that share the same choices under a category's `tables`, and the page lays them out as one table...a column for each option, a row for each choice. Your users' saved options and your feature options reference stay as they were.
+  * New feature: linked choices. `defaultFrom` makes another option's selection this option's default until the user picks their own, and `includes` shows another option's selection ticked and locked in this one. Your plugin still enforces `includes` itself. Re-run `prepare-docs` when you add either to your catalog.
+  * Improvement: `versionAtLeast` joins the package root, comparing version numbers the way the FFmpeg version checks do.
+  * Improvement: `waitUntil` measures its wait on the monotonic clock, so a test that mocks `Date` can't cut it short.
+  * Fix: `AccessoryPersistence.unregister` no longer fails when a list names an accessory twice.
+  * Fix: the mDNS browser runs its schedule and record lifetimes on the monotonic clock, so a wall clock that jumps - the time sync after a Raspberry Pi boots, say - no longer expires every device it has found or stalls discovery. `hblog` times its log windows the same way.
+  * Housekeeping.
+
 ## 2.9.2 (2026-11-30)
   * Housekeeping.
 

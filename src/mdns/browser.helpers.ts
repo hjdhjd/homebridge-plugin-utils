@@ -38,14 +38,21 @@ export interface TestMdnsSend {
 }
 
 /**
- * Everything a row needs to drive one browser: the browser, the timeline it lives on, the events its sink collected, and the sockets underneath it - every one
- * in creation order, with `socket` the first of them, which is the only one a single-family row has.
+ * Everything a row needs to drive one browser: the browser, the timeline it lives on and where that timeline started, the events its sink collected, and the
+ * sockets underneath it - every one in creation order, with `socket` the first of them, which is the only one a single-family row has.
  */
 export interface TestBrowserRig {
 
   readonly browser: MdnsBrowser;
   readonly clock: TestClock;
   readonly events: MdnsBrowserEvent[];
+
+  /**
+   * The clock's monotonic reading when the rig was built. A row names its moments as milliseconds since then, so a walk measures them on the monotonic clock
+   * and a wall step a row takes never moves one.
+   */
+  readonly origin: number;
+
   readonly socket: TestMdnsSocket;
   readonly sockets: readonly TestMdnsSocket[];
 }
@@ -405,11 +412,12 @@ export function fixedInterfaces({ ipv4 = [], ipv6 = [] }: { readonly ipv4?: read
  * @param overrides.failBind   - See {@link TestBrowserRigOptions.failBind}.
  * @param overrides.listening  - See {@link TestBrowserRigOptions.listening}.
  *
- * @returns The browser, its clock, the events its sink has collected, and its sockets.
+ * @returns The browser, its clock, the monotonic reading the rig was built at, the events its sink has collected, and its sockets.
  */
 export async function makeBrowser({ failBind, listening, ...overrides }: Partial<MdnsBrowserOptions> & TestBrowserRigOptions = {}): Promise<TestBrowserRig> {
 
   const clock = new TestClock();
+  const origin = clock.monotonic();
   const events: MdnsBrowserEvent[] = [];
   const factory = new TestMdnsSocketFactory({ failBind });
   const browser = new MdnsBrowser({
@@ -444,5 +452,5 @@ export async function makeBrowser({ failBind, listening, ...overrides }: Partial
 
   const sockets = factory.createCalls.map((call) => call.socket);
 
-  return { browser, clock, events, socket: expectAt(sockets, 0, "the first socket the browser created"), sockets };
+  return { browser, clock, events, origin, socket: expectAt(sockets, 0, "the first socket the browser created"), sockets };
 }

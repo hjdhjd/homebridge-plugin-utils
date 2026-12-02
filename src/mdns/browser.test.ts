@@ -133,28 +133,29 @@ function expectMessage(datagram: Buffer, description: string): DnsMessage {
   return message;
 }
 
-// Step the clock to a moment, stopping at every deadline on the way so each timer fires at its own time, and answering every datagram sent between here
-// and there.
-function sentUntil(clock: TestClock, socket: TestMdnsSocket, at: number): readonly TestMdnsSend[] {
+// Step the rig's clock to a moment, stopping at every deadline on the way so each timer fires at its own time, and answering every datagram sent between here
+// and there. The moment is milliseconds since the rig was built, measured on the monotonic clock every deadline sits on, so a wall step never moves it.
+function sentUntil(rig: TestBrowserRig, socket: TestMdnsSocket, at: number): readonly TestMdnsSend[] {
 
   const start = socket.sent.length;
+  const until = rig.origin + at;
 
-  for(let next = clock.nextDeadline; (next !== null) && (next <= at); next = clock.nextDeadline) {
+  for(let next = rig.clock.nextDeadline; (next !== null) && (next <= until); next = rig.clock.nextDeadline) {
 
-    clock.advanceToNext();
+    rig.clock.advanceToNext();
   }
 
-  clock.advance(at - clock.now());
+  rig.clock.advance(until - rig.clock.monotonic());
 
   return socket.sent.slice(start);
 }
 
 // What one deadline sent, having proved the run-up to it was quiet - which is how a row says a query lands exactly there rather than somewhere nearby.
-function sentAt(clock: TestClock, socket: TestMdnsSocket, at: number, description: string): readonly TestMdnsSend[] {
+function sentAt(rig: TestBrowserRig, socket: TestMdnsSocket, at: number, description: string): readonly TestMdnsSend[] {
 
-  assert.equal(sentUntil(clock, socket, at - 1).length, 0, "nothing is sent before " + description);
+  assert.equal(sentUntil(rig, socket, at - 1).length, 0, "nothing is sent before " + description);
 
-  return sentUntil(clock, socket, at);
+  return sentUntil(rig, socket, at);
 }
 
 // Whether a datagram asks for a record of the named type.
@@ -166,14 +167,15 @@ function asksFor(datagram: Buffer, type: number): boolean {
 }
 
 /* Walk the clock deadline by deadline up to a moment, answering the time of each datagram that matched. A row reads this where the deadlines it cares about are
- * interleaved with others - a browse cadence running underneath a resolution ladder, a maintenance checkpoint landing between two queries.
+ * interleaved with others - a browse cadence running underneath a resolution ladder, a maintenance checkpoint landing between two queries. The moment and every
+ * time answered are milliseconds since the rig was built, measured on the monotonic clock, so a wall step a row takes moves none of them.
  */
 function sendTimesUntil(rig: TestBrowserRig, until: number, matches: (datagram: Buffer) => boolean): number[] {
 
   const times: number[] = [];
   let index = rig.socket.sent.length;
 
-  for(let next = rig.clock.nextDeadline; (next !== null) && (next <= until); next = rig.clock.nextDeadline) {
+  for(let next = rig.clock.nextDeadline; (next !== null) && (next <= (rig.origin + until)); next = rig.clock.nextDeadline) {
 
     rig.clock.advanceToNext();
 
@@ -181,7 +183,7 @@ function sendTimesUntil(rig: TestBrowserRig, until: number, matches: (datagram: 
 
       if(matches(expectAt(rig.socket.sent, index, "a datagram").datagram)) {
 
-        times.push(rig.clock.now());
+        times.push(rig.clock.monotonic() - rig.origin);
       }
     }
   }
@@ -267,8 +269,9 @@ describe("MdnsBrowser - cadence", () => {
 
   test("B4: the browsing query is one PTR question, asked of the group, with the header a multicast query carries", async () => {
 
-    const { clock, socket } = await makeBrowser();
-    const first = expectAt(sentAt(clock, socket, 20, "the first query"), 0, "the first query");
+    const rig = await makeBrowser();
+    const { socket } = rig;
+    const first = expectAt(sentAt(rig, socket, 20, "the first query"), 0, "the first query");
 
     assert.equal(first.address, GROUP);
     assert.equal(first.port, 5353);
@@ -290,25 +293,26 @@ describe("MdnsBrowser - cadence", () => {
 
     const earliest = await makeBrowser({ random: (): number => 0 });
 
-    assert.equal(sentAt(earliest.clock, earliest.socket, 20, "the earliest first query").length, 1);
+    assert.equal(sentAt(earliest, earliest.socket, 20, "the earliest first query").length, 1);
 
     const latest = await makeBrowser({ random: (): number => 1 });
 
-    assert.equal(sentAt(latest.clock, latest.socket, 120, "the latest first query").length, 1);
+    assert.equal(sentAt(latest, latest.socket, 120, "the latest first query").length, 1);
 
     // A deadline of 53.333 ms is armed at 54 rather than 53, so a wait is never served early.
     const fractional = await makeBrowser({ random: (): number => 1 / 3 });
 
-    assert.equal(sentAt(fractional.clock, fractional.socket, 54, "the fractional first query").length, 1);
+    assert.equal(sentAt(fractional, fractional.socket, 54, "the fractional first query").length, 1);
   });
 
   test("B6: the interval doubles from one second and stops at the ceiling", async () => {
 
-    const { clock, socket } = await makeBrowser();
+    const rig = await makeBrowser();
+    const { socket } = rig;
 
     for(const at of [ 20, 1020, 3020, 7020, 15020 ]) {
 
-      assert.equal(sentAt(clock, socket, at, "the query at " + at.toString()).length, 1);
+      assert.equal(sentAt(rig, socket, at, "the query at " + at.toString()).length, 1);
     }
 
     // The ceiling is what the doubling stops at, and every query after it keeps that interval.
@@ -316,18 +320,19 @@ describe("MdnsBrowser - cadence", () => {
 
     for(const at of [ 20, 1020, 3020, 7020, 12020, 17020 ]) {
 
-      assert.equal(sentAt(capped.clock, capped.socket, at, "the capped query at " + at.toString()).length, 1);
+      assert.equal(sentAt(capped, capped.socket, at, "the capped query at " + at.toString()).length, 1);
     }
   });
 
   test("B30: the warmup promise resolves the stated window after the first query, whether or not anything could be asked", async () => {
 
     const settledAt: number[] = [];
-    const { browser, clock, socket } = await makeBrowser({ warmupMs: 10000 });
+    const rig = await makeBrowser({ warmupMs: 10000 });
+    const { browser, clock, socket } = rig;
 
     void browser.settled.then(() => settledAt.push(clock.now()));
 
-    assert.equal(sentAt(clock, socket, 20, "the first query").length, 1);
+    assert.equal(sentAt(rig, socket, 20, "the first query").length, 1);
 
     clock.advance(9999);
     await settle();
@@ -344,7 +349,7 @@ describe("MdnsBrowser - cadence", () => {
     const quietSettledAt: number[] = [];
 
     void quiet.browser.settled.then(() => quietSettledAt.push(quiet.clock.now()));
-    sentUntil(quiet.clock, quiet.socket, 10020);
+    sentUntil(quiet, quiet.socket, 10020);
     await settle();
     assert.deepEqual(quietSettledAt, [10020]);
     assert.equal(logCount(log.entries, "warn", "No network interface joined"), 1);
@@ -355,14 +360,15 @@ describe("MdnsBrowser - known answers", () => {
 
   test("B7: a browsing query offers every cached PTR of the browsed name and nothing else", async () => {
 
-    const { clock, socket } = await makeBrowser();
+    const rig = await makeBrowser();
+    const { socket } = rig;
 
-    assert.equal(sentAt(clock, socket, 20, "the first query").length, 1);
+    assert.equal(sentAt(rig, socket, 20, "the first query").length, 1);
 
     deliver(socket, advertisement({ instance: "Garage Door" }));
     deliver(socket, advertisement({ address: "192.0.2.51", host: "shed", instance: "Shed Door", port: 6054, strings: ["mac=001122334455"] }));
 
-    const query = expectMessage(expectAt(sentAt(clock, socket, 1020, "the second query"), 0, "the second query").datagram, "the second query");
+    const query = expectMessage(expectAt(sentAt(rig, socket, 1020, "the second query"), 0, "the second query").datagram, "the second query");
 
     assert.equal(query.answers.length, 2, "both PTR records are offered as known answers, and no SRV, TXT, or address is");
     assert.deepEqual(query.answers.map((record) => (record.kind === "ptr") ? formatDnsName(record.target) : record.kind).sort(),
@@ -374,26 +380,27 @@ describe("MdnsBrowser - known answers", () => {
 
   test("B8: a known answer is offered while at least half its lifetime remains, and left out once it is not", async () => {
 
-    const { clock, socket } = await makeBrowser();
+    const rig = await makeBrowser();
+    const { socket } = rig;
 
-    assert.equal(sentAt(clock, socket, 20, "the first query").length, 1);
+    assert.equal(sentAt(rig, socket, 20, "the first query").length, 1);
 
     // Two instances whose PTR records have different lifetimes, so one reaches exactly half at the query below and the other is well past it at the one after.
     deliver(socket, advertisementAged({ instance: "Halfway", ptrTtl: 6 }));
     deliver(socket, advertisementAged({ address: "192.0.2.51", host: "shed", instance: "Later", port: 6054, ptrTtl: 8 }));
 
-    assert.equal(sentAt(clock, socket, 1020, "the query before the one at half").length, 1);
+    assert.equal(sentAt(rig, socket, 1020, "the query before the one at half").length, 1);
 
-    const halfway = expectMessage(expectAt(sentAt(clock, socket, 3020, "the query at half"), 0, "the query at half").datagram, "the query at half");
+    const halfway = expectMessage(expectAt(sentAt(rig, socket, 3020, "the query at half"), 0, "the query at half").datagram, "the query at half");
 
     // RFC 6762 section 7.1 leaves out an answer with less than half its lifetime left. Exactly half is still offered: three seconds of six have passed.
     assert.equal(halfway.answers.length, 2);
 
     deliver(socket, advertisementAged({ address: "192.0.2.52", host: "barn", instance: "Fresh", port: 6055, ptrTtl: 100 }));
 
-    sentUntil(clock, socket, 7019);
+    sentUntil(rig, socket, 7019);
 
-    const past = expectMessage(expectAt(sentUntil(clock, socket, 7020), 0, "the query past half").datagram, "the query past half");
+    const past = expectMessage(expectAt(sentUntil(rig, socket, 7020), 0, "the query past half").datagram, "the query past half");
 
     // Seven seconds of the eight-second record have passed, so it is left out although it is still cached; the record received two seconds ago is offered.
     assert.deepEqual(past.answers.map((record) => (record.kind === "ptr") ? formatDnsName(record.target) : record.kind),
@@ -430,7 +437,7 @@ describe("MdnsBrowser - receive", () => {
       instance: "Second", port: 6054 }).slice(1) ]);
     assert.equal(loopback.browser.services.size, 2);
 
-    const query = expectAt(sentAt(loopback.clock, loopback.socket, 1020, "the query carrying both known answers"), 0, "the query");
+    const query = expectAt(sentAt(loopback, loopback.socket, 1020, "the query carrying both known answers"), 0, "the query");
 
     assert.equal(expectMessage(query.datagram, "the query").answers.length, 2);
     loopback.socket.emitMessage(query.datagram);
@@ -580,7 +587,7 @@ describe("MdnsBrowser - receive", () => {
     deliver(missing.socket, advertisementAaaa({ address: "fe80::50" }));
     assert.equal(missing.events.length, 0, "an AAAA alone leaves an IPv4 browser with no address for the host");
 
-    const attempt = sentAt(missing.clock, missing.socket, 120, "the resolution attempt");
+    const attempt = sentAt(missing, missing.socket, 120, "the resolution attempt");
 
     assert.equal(attempt.length, 1);
     assert.deepEqual(questionsOf(expectAt(attempt, 0, "the attempt").datagram, "the attempt"), [{ name: "gdo.local", type: DNS_TYPE_A }]);
@@ -598,7 +605,7 @@ describe("MdnsBrowser - resolution", () => {
     deliver(rig.socket, [makePtrRecord({ name: SERVICE_NAME, target: instanceName("Lonely"), ttl: 4500 })]);
     assert.equal(rig.events.length, 0, "a PTR alone is not a service");
 
-    const sent = sentAt(rig.clock, rig.socket, 120, "the first resolution attempt");
+    const sent = sentAt(rig, rig.socket, 120, "the first resolution attempt");
 
     assert.equal(sent.length, 1, "the questions travel in one message rather than one each");
 
@@ -611,7 +618,7 @@ describe("MdnsBrowser - resolution", () => {
 
     fractional.clock.advance(100 - fractional.clock.now());
     deliver(fractional.socket, [makePtrRecord({ name: SERVICE_NAME, target: instanceName("Lonely"), ttl: 4500 })]);
-    assert.equal(sentAt(fractional.clock, fractional.socket, 154, "the fractional resolution attempt").length, 1);
+    assert.equal(sentAt(fractional, fractional.socket, 154, "the fractional resolution attempt").length, 1);
   });
 
   test("B14: the resolution ladder doubles, narrows to what is missing, ends when the service resolves, and starts afresh for a PTR that returns", async () => {
@@ -634,9 +641,9 @@ describe("MdnsBrowser - resolution", () => {
     assert.equal(narrowing.events.length, 0, "an instance with no address does not resolve");
 
     // RFC 6763 section 12.2: the host an SRV names is the address record a responder should have attached, and the only thing left to ask for.
-    sentUntil(narrowing.clock, narrowing.socket, 1119);
+    sentUntil(narrowing, narrowing.socket, 1119);
 
-    const second = sentUntil(narrowing.clock, narrowing.socket, 1120);
+    const second = sentUntil(narrowing, narrowing.socket, 1120);
 
     assert.deepEqual(questionsOf(expectAt(second, 0, "the second attempt").datagram, "the second attempt"), [{ name: "lonely.local", type: DNS_TYPE_A }]);
 
@@ -676,7 +683,7 @@ describe("MdnsBrowser - resolution", () => {
     deliver(rig.socket, advertisementAaaa());
     assert.equal(rig.events.length, 0, "an instance with no address for its host is not a service");
 
-    const attempt = sentAt(rig.clock, rig.socket, 120, "the resolution attempt");
+    const attempt = sentAt(rig, rig.socket, 120, "the resolution attempt");
 
     assert.equal(attempt.length, 1);
 
@@ -700,7 +707,7 @@ describe("MdnsBrowser - resolution", () => {
       makeSrvRecord({ name: instanceName("Garage Door"), port: 6053, priority: 10, target: [ "gdo", "local" ], ttl: 4500, weight: 5 }),
       makeAaaaRecord({ address: "fe80::50", name: [ "gdo", "local" ], ttl: 120 }) ], "fe80::abcd%en0");
 
-    const forTxt = sentAt(attached.clock, attached.socket, 120, "the attempt for the missing TXT");
+    const forTxt = sentAt(attached, attached.socket, 120, "the attempt for the missing TXT");
 
     // The AAAA the responder attached is an address of this browser's family, so the address question is not among what is asked for.
     assert.deepEqual(questionsOf(expectAt(forTxt, 0, "the attempt").datagram, "the attempt"),
@@ -1058,32 +1065,34 @@ describe("MdnsBrowser - interfaces", () => {
 
       const log = capturingLog();
       let addresses: readonly string[] = ["192.0.2.1"];
-      const { clock, socket } = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })(), log });
+      const rig = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })(), log });
+      const { socket } = rig;
 
       assert.deepEqual(socket.memberships, ["192.0.2.1"]);
 
       // The first query is long before the first poll tick, so what joins the second link is the query's own refresh.
       addresses = [ "192.0.2.1", "192.0.2.2" ];
-      assert.deepEqual(sentAt(clock, socket, 20, "the first query").map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.2" ]);
+      assert.deepEqual(sentAt(rig, socket, 20, "the first query").map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.2" ]);
       assert.deepEqual(socket.memberships, [ "192.0.2.1", "192.0.2.2" ]);
 
       // A link that vanishes is asked on no longer, and its membership stays with the kernel rather than being dropped under a designation that may name nothing.
       addresses = ["192.0.2.1"];
-      assert.deepEqual(sentAt(clock, socket, 1020, "the query after the link vanished").map((send) => send.interfaceAddress), ["192.0.2.1"]);
+      assert.deepEqual(sentAt(rig, socket, 1020, "the query after the link vanished").map((send) => send.interfaceAddress), ["192.0.2.1"]);
       assert.deepEqual(socket.memberships, [ "192.0.2.1", "192.0.2.2" ]);
 
       // On its return the kernel answers that the socket already holds the group there, which is the state the join asks for, so the link is asked on again and
       // nothing is warned.
       addresses = [ "192.0.2.1", "192.0.2.2" ];
-      assert.deepEqual(sentAt(clock, socket, 3020, "the query after the link returned").map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.2" ]);
+      assert.deepEqual(sentAt(rig, socket, 3020, "the query after the link returned").map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.2" ]);
       assert.deepEqual(socket.joinAttempts, [ "192.0.2.1", "192.0.2.2", "192.0.2.2" ]);
       assert.equal(logCount(log.entries, "warn", "Could not join"), 0);
     });
 
   test("B26: every packet goes out once per link with that link set, a refused join is warned once an episode, and so is having no link at all", async () => {
 
-    const { clock, socket } = await makeBrowser({ interfaces: fixedInterfaces({ ipv4: [ "192.0.2.1", "192.0.2.2" ] }) });
-    const first = sentAt(clock, socket, 20, "the first query");
+    const rig = await makeBrowser({ interfaces: fixedInterfaces({ ipv4: [ "192.0.2.1", "192.0.2.2" ] }) });
+    const { socket } = rig;
+    const first = sentAt(rig, socket, 20, "the first query");
 
     // The interface is set immediately before each link's datagram rather than once for the query, so the second link's copy cannot leave under the first.
     assert.deepEqual(first.map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.2" ]);
@@ -1137,7 +1146,7 @@ describe("MdnsBrowser - interfaces", () => {
 
     for(const at of [ 20, 1020, 3020, 7020, 15020 ]) {
 
-      assert.equal(sentAt(rig.clock, rig.socket, at, "the query at " + at.toString()).length, 1);
+      assert.equal(sentAt(rig, rig.socket, at, "the query at " + at.toString()).length, 1);
     }
 
     rig.clock.advance(20000 - rig.clock.now());
@@ -1146,13 +1155,13 @@ describe("MdnsBrowser - interfaces", () => {
     /* The browse cadence has climbed to sixteen seconds by now, so the poll is what notices the link - and the fire that joins it asks the browsing question on
      * it there and then, rather than leaving it silent until the cadence comes around.
      */
-    const joined = sentAt(rig.clock, rig.socket, 30000, "the poll tick that joins the new link");
+    const joined = sentAt(rig, rig.socket, 30000, "the poll tick that joins the new link");
 
     assert.deepEqual(joined.map((send) => send.interfaceAddress), ["192.0.2.3"]);
     assert.equal(isBrowseQuery(expectAt(joined, 0, "the question the new link hears").datagram), true);
     assert.deepEqual(rig.socket.memberships, [ "192.0.2.1", "192.0.2.3" ]);
 
-    const both = sentAt(rig.clock, rig.socket, 31020, "the browse after the join");
+    const both = sentAt(rig, rig.socket, 31020, "the browse after the join");
 
     assert.deepEqual(both.map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.3" ]);
   });
@@ -1164,20 +1173,20 @@ describe("MdnsBrowser - interfaces", () => {
 
     for(const at of [ 20, 1020, 3020, 7020 ]) {
 
-      assert.equal(sentAt(rig.clock, rig.socket, at, "the query at " + at.toString()).length, 1);
+      assert.equal(sentAt(rig, rig.socket, at, "the query at " + at.toString()).length, 1);
     }
 
-    assert.equal(sentAt(rig.clock, rig.socket, 15000, "the first poll tick").length, 0, "a poll that changes nothing sends nothing");
+    assert.equal(sentAt(rig, rig.socket, 15000, "the first poll tick").length, 0, "a poll that changes nothing sends nothing");
     assert.equal(rig.clock.pending, 1);
-    assert.equal(sentAt(rig.clock, rig.socket, 15020, "the query after the tick").length, 1);
-    assert.equal(sentAt(rig.clock, rig.socket, 30000, "the second poll tick").length, 0);
+    assert.equal(sentAt(rig, rig.socket, 15020, "the query after the tick").length, 1);
+    assert.equal(sentAt(rig, rig.socket, 30000, "the second poll tick").length, 0);
     assert.equal(rig.clock.pending, 1);
 
     // The poll is still arming itself a minute in, which is what keeps a link that appears late from waiting for the cadence.
     rig.clock.advance(40000 - rig.clock.now());
     addresses = [ "192.0.2.1", "192.0.2.4" ];
 
-    const joined = sentAt(rig.clock, rig.socket, 45000, "the third poll tick");
+    const joined = sentAt(rig, rig.socket, 45000, "the third poll tick");
 
     assert.deepEqual(joined.map((send) => send.interfaceAddress), ["192.0.2.4"]);
   });
@@ -1187,25 +1196,25 @@ describe("MdnsBrowser - interfaces", () => {
     let addresses: readonly string[] = ["192.0.2.1"];
     const rig = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })() });
 
-    sentUntil(rig.clock, rig.socket, 16000);
+    sentUntil(rig, rig.socket, 16000);
     deliver(rig.socket, [makePtrRecord({ name: SERVICE_NAME, target: instanceName("Lonely"), ttl: 4500 })]);
-    assert.equal(sentAt(rig.clock, rig.socket, 16020, "the first resolution attempt").length, 1);
-    assert.equal(sentAt(rig.clock, rig.socket, 17020, "the second attempt").length, 1);
+    assert.equal(sentAt(rig, rig.socket, 16020, "the first resolution attempt").length, 1);
+    assert.equal(sentAt(rig, rig.socket, 17020, "the second attempt").length, 1);
 
     rig.clock.advance(18000 - rig.clock.now());
     addresses = [ "192.0.2.1", "192.0.2.5" ];
 
     // A resolution's own fire re-reads the links like any other, so the new one hears the browsing question a whole browse cycle before the cadence reaches it.
-    const joining = sentAt(rig.clock, rig.socket, 19020, "the attempt that joins the new link");
+    const joining = sentAt(rig, rig.socket, 19020, "the attempt that joins the new link");
 
     assert.deepEqual(joining.map((send) => send.interfaceAddress), [ "192.0.2.5", "192.0.2.1", "192.0.2.5" ]);
     assert.equal(isBrowseQuery(expectAt(joining, 0, "the question the new link hears").datagram), true);
     assert.equal(asksFor(expectAt(joining, 1, "the attempt on the first link").datagram, DNS_TYPE_SRV), true);
     assert.equal(asksFor(expectAt(joining, 2, "the attempt on the new link").datagram, DNS_TYPE_SRV), true);
-    sentUntil(rig.clock, rig.socket, 29999);
-    assert.equal(sentUntil(rig.clock, rig.socket, 30000).length, 0, "a poll with nothing to join sends nothing");
+    sentUntil(rig, rig.socket, 29999);
+    assert.equal(sentUntil(rig, rig.socket, 30000).length, 0, "a poll with nothing to join sends nothing");
 
-    const browse = sentUntil(rig.clock, rig.socket, 31020).filter((send) => isBrowseQuery(send.datagram));
+    const browse = sentUntil(rig, rig.socket, 31020).filter((send) => isBrowseQuery(send.datagram));
 
     assert.deepEqual(browse.map((send) => send.interfaceAddress), [ "192.0.2.1", "192.0.2.5" ]);
   });
@@ -1213,10 +1222,11 @@ describe("MdnsBrowser - interfaces", () => {
   test("B41: an interface holding two addresses is one link, joined once and asked on once, with nothing warned", async () => {
 
     const log = capturingLog();
-    const { clock, socket } = await makeBrowser({ interfaces: fixedInterfaces({ ipv4: [[ "192.0.2.1", "169.254.1.1" ]] }), log });
+    const rig = await makeBrowser({ interfaces: fixedInterfaces({ ipv4: [[ "192.0.2.1", "169.254.1.1" ]] }), log });
+    const { socket } = rig;
 
     assert.deepEqual(socket.joinAttempts, ["192.0.2.1"]);
-    assert.deepEqual(sentAt(clock, socket, 20, "the first query").map((send) => send.interfaceAddress), ["192.0.2.1"]);
+    assert.deepEqual(sentAt(rig, socket, 20, "the first query").map((send) => send.interfaceAddress), ["192.0.2.1"]);
     assert.equal(logCount(log.entries, "warn", "Could not join"), 0);
   });
 
@@ -1224,11 +1234,12 @@ describe("MdnsBrowser - interfaces", () => {
 
     const log = capturingLog();
     let addresses: readonly string[] = ["192.0.2.1"];
-    const { clock, socket } = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })(), log });
+    const rig = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })(), log });
+    const { socket } = rig;
 
     // The kernel keeps the membership on the interface whatever address it answers to, so only the address each send names follows the change.
     addresses = ["192.0.2.7"];
-    assert.deepEqual(sentAt(clock, socket, 20, "the query after the address changed").map((send) => send.interfaceAddress), ["192.0.2.7"]);
+    assert.deepEqual(sentAt(rig, socket, 20, "the query after the address changed").map((send) => send.interfaceAddress), ["192.0.2.7"]);
     assert.deepEqual(socket.joinAttempts, ["192.0.2.1"]);
     assert.equal(logCount(log.entries, "warn", "Could not join"), 0);
   });
@@ -1237,14 +1248,15 @@ describe("MdnsBrowser - interfaces", () => {
 
     let addresses: readonly string[] = [ "fe80::1", "fe80::2" ];
     const links = (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: ["192.0.2.9"], ipv6: addresses })();
-    const { clock, socket } = await makeIpv6Browser({ interfaces: links });
+    const rig = await makeIpv6Browser({ interfaces: links });
+    const { socket } = rig;
 
     // A link of this family is named to the socket by its interface. The loopback, the tunnel carrying only a unique-local address, the global address beside
     // the first link's own, and the IPv4 address beside it are none of them links of the family, and none is even tried.
     assert.deepEqual(socket.memberships, [ "::%en0", "::%en1" ]);
     assert.deepEqual(socket.joinAttempts, [ "::%en0", "::%en1" ]);
 
-    const first = sentAt(clock, socket, 20, "the first query");
+    const first = sentAt(rig, socket, 20, "the first query");
 
     assert.deepEqual(first.map((send) => send.address), [ "ff02::fb", "ff02::fb" ], "RFC 6762 section 3's group for this family");
     assert.deepEqual(first.map((send) => send.port), [ 5353, 5353 ]);
@@ -1253,7 +1265,7 @@ describe("MdnsBrowser - interfaces", () => {
 
     // A link that goes away is asked on no longer and its membership stays with the kernel, and the survivor keeps the interface it was already named by.
     addresses = ["fe80::1"];
-    assert.deepEqual(sentAt(clock, socket, 1020, "the query after the link went away").map((send) => send.interfaceAddress), ["::%en0"]);
+    assert.deepEqual(sentAt(rig, socket, 1020, "the query after the link went away").map((send) => send.interfaceAddress), ["::%en0"]);
     assert.deepEqual(socket.memberships, [ "::%en0", "::%en1" ]);
   });
 });
@@ -1269,9 +1281,9 @@ describe("MdnsBrowser - both families", () => {
 
       // Both sockets came up before the first browse fired, so nothing leaves either of them until it does, and then it leaves exactly once on each, under
       // that socket's own link and to that socket's own group.
-      assert.equal(sentUntil(rig.clock, ipv6, 19).length, 0, "nothing is sent on the IPv6 socket before the first query");
+      assert.equal(sentUntil(rig, ipv6, 19).length, 0, "nothing is sent on the IPv6 socket before the first query");
 
-      const firstOnIpv4 = sentAt(rig.clock, ipv4, 20, "the first query");
+      const firstOnIpv4 = sentAt(rig, ipv4, 20, "the first query");
 
       assert.deepEqual(firstOnIpv4.map((send) => ({ address: send.address, link: send.interfaceAddress })),
         [{ address: "224.0.0.251", link: "192.0.2.1" }]);
@@ -1331,7 +1343,7 @@ describe("MdnsBrowser - both families", () => {
       await settle();
       assert.equal(ready, true, "the browser comes up on whichever socket listens, whatever family it serves");
 
-      const first = sentAt(rig.clock, ipv6, 20, "the first query");
+      const first = sentAt(rig, ipv6, 20, "the first query");
 
       assert.deepEqual(first.map((send) => send.interfaceAddress), ["::%en0"]);
       assert.deepEqual(ipv4.sent, [], "the socket that was dropped carries nothing");
@@ -1369,7 +1381,7 @@ describe("MdnsBrowser - both families", () => {
       const sentOnTheDropped = ipv6.sent.length;
 
       // The first browse fired where this row's own step landed, at 100, so the second is one seed interval past it.
-      assert.equal(sentAt(rig.clock, ipv4, 1100, "the browse after the drop").length, 1, "the surviving socket carries the next query");
+      assert.equal(sentAt(rig, ipv4, 1100, "the browse after the drop").length, 1, "the surviving socket carries the next query");
       assert.equal(ipv6.sent.length, sentOnTheDropped, "and the dropped one carries nothing more");
 
       /* The dropped family's records are left to expire rather than flushed: the maintenance question for the AAAA goes out on the socket that remains, whose
@@ -1407,7 +1419,7 @@ describe("MdnsBrowser - both families", () => {
       deliver(ipv4, advertisementAaaa());
       assert.equal(rig.events.length, 0, "an instance with no address for its host is not a service");
 
-      const attempt = sentAt(rig.clock, ipv4, 120, "the resolution attempt");
+      const attempt = sentAt(rig, ipv4, 120, "the resolution attempt");
       const onIpv6 = ipv6.sent.filter((send) => asksFor(send.datagram, DNS_TYPE_AAAA));
       const bothTypes = [ { name: "gdo.local", type: DNS_TYPE_A }, { name: "gdo.local", type: DNS_TYPE_AAAA } ];
 
@@ -1485,7 +1497,7 @@ describe("MdnsBrowser - both families", () => {
       assert.deepEqual(ipv4.joinAttempts, [], "a socket that has not come up is never asked to join");
       assert.deepEqual(ipv6.memberships, ["::%en0"]);
 
-      const first = sentAt(rig.clock, ipv6, 20, "the first query");
+      const first = sentAt(rig, ipv6, 20, "the first query");
 
       assert.deepEqual(first.map((send) => send.interfaceAddress), ["::%en0"]);
       assert.equal(ipv4.sent.length, 0, "the socket that has not come up carries nothing");
@@ -1498,7 +1510,7 @@ describe("MdnsBrowser - both families", () => {
       assert.equal(rig.clock.pending, 1, "no second timer is armed for it");
 
       const sentOnIpv6 = ipv6.sent.length;
-      const next = sentAt(rig.clock, ipv4, 1020, "the browse after the second socket came up");
+      const next = sentAt(rig, ipv4, 1020, "the browse after the second socket came up");
 
       // The next scheduled browse leaves on both sockets, each copy under its own interface.
       assert.deepEqual(next.map((send) => send.interfaceAddress), ["192.0.2.1"]);

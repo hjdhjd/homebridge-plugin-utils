@@ -744,6 +744,7 @@ describe("advanceUntil", () => {
      * clock, so the row leaves it at its next wait.
      */
     const clock = new TestClock();
+    const origin = clock.monotonic();
 
     let polls = 0;
 
@@ -764,7 +765,7 @@ describe("advanceUntil", () => {
     assert.equal(polls, 3, "the walk must stop on the poll the predicate names");
     assert.equal(clock.now(), 70, "virtual time must land where the third poll's wait comes due");
     assert.equal(clock.pending, 1, "the poll loop's next wait must still be pending");
-    assert.equal(clock.nextDeadline, 150, "the pending wait must be the fourth, doubled from the third");
+    assert.equal(clock.nextDeadline, origin + 150, "the pending wait must be the fourth, doubled from the third");
   });
 
   test("settles before each read, so the continuation a step released has run when the predicate is asked", async () => {

@@ -1,27 +1,32 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
- * clock-double.ts: A reusable, controllable Clock test double - one virtual timeline a test advances explicitly, carrying awaited delays and callback timers alike,
- * the deadlines armed on those timers included.
+ * clock-double.ts: A reusable, controllable Clock test double - one monotonic timeline a test advances explicitly, carrying awaited delays and callback timers
+ * alike, the deadlines armed on those timers included, and a wall reading beside it that a test can also step on its own.
  */
 
 /**
  * A reusable, controllable {@link Clock} test double.
  *
  * The {@link Clock} contract in `clock.ts` exists so a consuming plugin's time-dependent code can be driven without real wall-clock waits. This module ships the fake
- * that cashes that in: a {@link TestClock} over one virtual timeline a test advances explicitly. `now()` returns the virtual time; `monotonic()` returns a reading
- * that moves with it forward and never back; `delay()` registers a pending wait that resolves only when {@link TestClock.advance} crosses its deadline, or rejects
- * when its signal aborts - matching `node:timers/promises` `setTimeout`'s `AbortError` shape; `schedule()` registers a callback timer that runs inside `advance`
- * when its deadline is crossed, once or on repeat. A deadline from `armDeadline` is one of those callback timers: a one-shot entry that aborts its signal when
- * `advance` crosses it, with the same `TimeoutError` the platform's `AbortSignal.timeout` aborts with, and that leaves the timeline when its holder disposes it.
- * No real timers and no wall-clock are used, so a consumer's pacing, timeout, and heartbeat paths all run deterministically and instantly under test.
+ * that cashes that in: a {@link TestClock} modeled on the platform's wall and monotonic clocks. On the platform, timers run on the monotonic clock, and
+ * `Date.now()` is that clock plus an offset a clock step moves. The double holds a reading of each: the monotonic timeline, which {@link TestClock.advance} moves
+ * forward and on which every pending entry's deadline sits, and the wall reading, which `advance` moves by the same step and {@link TestClock.stepWall} moves
+ * alone. `monotonic()` returns the timeline's reading and `now()` the wall reading; `delay()` registers a pending wait that resolves only when `advance` crosses
+ * its deadline, or rejects when its signal aborts - matching `node:timers/promises` `setTimeout`'s `AbortError` shape; `schedule()` registers a callback timer that
+ * runs inside `advance` when its deadline is crossed, once or on repeat. A deadline from `armDeadline` is one of those callback timers: a one-shot entry that
+ * aborts its signal when `advance` crosses it, with the same `TimeoutError` the platform's `AbortSignal.timeout` aborts with, and that leaves the timeline when its
+ * holder disposes it. No real timers and no wall-clock are used, so a consumer's pacing, timeout, and heartbeat paths all run deterministically and instantly
+ * under test.
  *
  * Every shape shares ONE timeline, which is the point: a scenario spanning a backoff wait, a liveness deadline, and a bounded call's deadline is driven by a single
  * `advance` rather than by a clock for the waits and a mock-timer harness for the deadlines, and they interleave exactly as the platform would order them.
  *
- * The monotonic reading is kept beside that timeline rather than on it, as the `requested` ledger below is. It starts at the seed and moves with every forward
- * step, and a step that is not forward, a backward one or `NaN`, leaves it still, so it never runs backward as the platform's monotonic clock never does, while
- * the virtual time takes every step as asked. The pending entries keep following the virtual time, so a backward step still moves them: each comes due that much
- * further out, where the platform's timers would not move when a wall clock is set back.
+ * The wall reading moves apart from the timeline the way `Date.now()` does when the platform's clock is set: `stepWall` moves it forward or back and moves no entry,
+ * so every pending wait and timer comes due exactly when it would have without the step, as on the platform. `advance` takes only a step of zero or more, because
+ * monotonic time never runs backward. The readings start apart: the wall reading at the seed, and the monotonic reading at an origin far from a zero seed and
+ * from present-day epoch seeds alike, so a consumer that compares a wall reading with a monotonic one misses by decades rather than by an amount a row could take for
+ * a real interval. Elapsed time is a difference of monotonic readings. A step that is a whole number of 1/8192 milliseconds reads back from the origin exactly,
+ * and any other step is rounded by well under a microsecond, an error that adds up across many such steps.
  *
  * An infinite span never comes due, on the production clock and its double alike: the double registers no entry for one, so an infinite delay settles only when its
  * signal aborts, an infinite callback timer never fires, and `pending`, `nextDeadline` and `advanceToNext` never meet it. A `NaN` span comes due one millisecond out,
@@ -40,9 +45,17 @@ import type { Clock } from "./clock.ts";
 import type { Nullable } from "./util.ts";
 import { onAbort } from "./util.ts";
 
+/* Where every clock's monotonic timeline starts, whatever wall seed it was given. The origin sits decades from a zero seed and decades from any present-day epoch
+ * seed, so a consumer that compares a wall reading with a monotonic one, or reads a monotonic value as absolute, misses by decades rather than by an amount a row
+ * could take for a real interval. At this magnitude a JavaScript number is spaced 1/8192 of a millisecond apart, so a step that is a whole number of those reads
+ * back exactly and any other step is rounded by well under a microsecond.
+ */
+const MONOTONIC_ORIGIN = 1000000000000;
+
 /**
  * A single registered, not-yet-settled timeline entry, tagged by `kind` so {@link TestClock.advance} branches on the tag rather than on whichever optional fields
- * happen to be present. Every arm carries `deadline`, the virtual time at or after which the entry comes due, because one ordered list holds them all.
+ * happen to be present. Every arm carries `deadline`, the monotonic reading at which the entry comes due, because one ordered list holds them all. A deadline sits
+ * on the monotonic timeline alone, so a wall step leaves it where it is, as the platform leaves a timer when its clock is set.
  *
  * A `"delay"` entry settles an awaited wait: `resolve` settles the caller's promise, and `dispose` detaches the abort listener (present only when a signal was
  * supplied, absent otherwise). The matching `reject` is held by the abort handler's closure rather than stored here, since only the abort path needs it. A `"once"`
@@ -75,9 +88,8 @@ function abortError(): Error {
 }
 
 /* Whether `ms` is an infinite span, which never comes due on the double, as it never elapses on the production clock. The double registers no entry for one, so the
- * timeline never holds an infinite deadline: an infinite repeat crossed by `advance(Infinity)` would re-arm at a deadline that is always due and loop without end, and
- * an infinite entry stepped to by `advanceToNext` would carry the clock's time to Infinity. The test is an equality rather than a finiteness check, because negative
- * infinity is a negative span the next `advance` flushes and `NaN` comes due one millisecond out.
+ * timeline never holds an infinite deadline: `nextDeadline` would answer one, and `advanceToNext` would ask `advance` for an infinite step, which it refuses. The test
+ * is an equality rather than a finiteness check, because negative infinity is a negative span the next `advance` flushes and `NaN` comes due one millisecond out.
  */
 function neverElapses(ms: number): boolean {
 
@@ -85,8 +97,8 @@ function neverElapses(ms: number): boolean {
 }
 
 /* The span an entry comes due after. A `NaN` span comes due one millisecond out, as the platform's timers fire one, because a `NaN` deadline compares false against
- * every time: registered first it would hold `nextDeadline` at `NaN`, and `advanceToNext` would carry the clock's time there, stranding every later wait. Every other
- * span is taken as asked.
+ * every reading: registered first it would hold `nextDeadline` at `NaN`, and `advanceToNext` would ask `advance` for a `NaN` step, which it refuses, stranding every
+ * later wait. Every other span is taken as asked.
  */
 function dueIn(ms: number): number {
 
@@ -94,20 +106,22 @@ function dueIn(ms: number): number {
 }
 
 /**
- * A controllable {@link Clock} double over virtual time, carrying awaited delays and callback timers on one timeline. `now()` returns the current virtual time;
- * `delay()` registers a pending wait that resolves only when {@link TestClock.advance} crosses its deadline (in ascending-deadline order), or rejects with an
- * `AbortError` (matching `node:timers/promises` `setTimeout` - `name` `"AbortError"`, `code` `"ABORT_ERR"`, NOT the signal's reason) when its signal aborts;
- * `schedule()` registers a callback timer that `advance` runs when it crosses that deadline, once or on repeat. No real timers or wall-clock are used. An infinite
- * span registers nothing and never comes due, as on the production clock, so an infinite delay settles only when its signal aborts and an infinite callback timer
- * never fires.
+ * A controllable {@link Clock} double modeled on the platform's wall and monotonic clocks: a monotonic timeline carrying awaited delays and callback timers, and a
+ * wall reading beside it. `monotonic()` returns the timeline's reading and `now()` the wall reading; `delay()` registers a pending wait that resolves only when
+ * {@link TestClock.advance} crosses its deadline (in ascending-deadline order), or rejects with an `AbortError` (matching `node:timers/promises` `setTimeout` -
+ * `name` `"AbortError"`, `code` `"ABORT_ERR"`, NOT the signal's reason) when its signal aborts; `schedule()` registers a callback timer that `advance` runs when it
+ * crosses that deadline, once or on repeat; {@link TestClock.stepWall} moves the wall reading alone, as setting the clock moves `Date.now()` on the platform, and
+ * moves no entry. No real timers or wall-clock are used. An infinite span registers nothing and never comes due, as on the production clock, so an infinite delay
+ * settles only when its signal aborts and an infinite callback timer never fires.
  *
  * A callback and an awaited delay settle at different moments, which a test that observes both has to account for: a callback runs SYNCHRONOUSLY inside `advance`,
  * while an awaited delay's continuation runs on a later microtask, so a callback firing at the same deadline as a delay observes the state `advance` has reached
  * rather than the state the awaiting code will later see.
  *
- * The virtual time is a RELATIVE timeline seeded at `start` (default `0`), NOT real epoch milliseconds. A consumer that compares `now()` against an absolute real-epoch
- * constant would diverge; consumers must only compare `now()` values to each other (deriving elapsed intervals from differences), which is the only use a
- * `Date.now()`-style read serves in the consuming pacing path - all its time reads come from the one injected clock.
+ * Neither reading is the platform's. The wall reading starts at `start` (default `0`), so a suite that seeds a present-day epoch reads a plausible `Date.now()`, and
+ * the monotonic reading starts at an origin of its own, decades from a zero seed and from present-day epoch seeds alike, so a consumer that mixes a wall reading
+ * with a monotonic one, or reads a monotonic value as absolute, fails visibly rather than by a margin a row could take for a real interval. A consumer measures
+ * elapsed time as a difference of monotonic readings, and reads the wall clock for what it is: a time of day that a step can move forward or back.
  *
  * @example
  *
@@ -119,7 +133,10 @@ function dueIn(ms: number): number {
  * const waited = clock.delay(100);
  * using heartbeat = clock.schedule(() => beat(), 25, { repeat: true });
  *
- * // Nothing resolves and nothing fires until virtual time crosses each deadline.
+ * // Setting the wall clock back an hour moves no deadline, as setting the clock moves no timer on the platform.
+ * clock.stepWall(-3600000);
+ *
+ * // Nothing resolves and nothing fires until the timeline crosses each deadline.
  * clock.advance(100);
  *
  * await waited;
@@ -141,34 +158,45 @@ export class TestClock implements Clock {
    */
   public readonly requested: number[] = [];
 
-  // The virtual monotonic reading. Seeded by the constructor and moved only by a forward `advance`.
+  // The monotonic timeline, which every entry's deadline sits on. It starts at the origin, far from any wall seed, and `advance` alone moves it, never backward, so a
+  // later reading less an earlier one is always the time that passed between them.
   #monotonic: number;
-
-  // The current virtual time. Seeded by the constructor and moved only by `advance`.
-  #now: number;
 
   // The registered, not-yet-settled entries: delays and callback timers on one list. A delay or a one-shot leaves this list exactly once - when `advance` crosses its
   // deadline, when its signal aborts, or when its handle is disposed - via `#remove`, which splices by identity so a mixed settle-and-cancel sequence never strands or
   // mis-removes an entry. A repeat stays until its handle is disposed.
   readonly #pending: ClockEntry[] = [];
 
+  // The wall reading `now()` returns. It starts at the seed, `advance` moves it by the same step as the timeline, and `stepWall` moves it alone, forward or back, which
+  // moves no deadline because none sits on this reading.
+  #wall: number;
+
   /**
-   * Construct a clock seeded at `start` (default `0`). The seed is where the virtual time and the monotonic reading start; `advance` moves the virtual time forward
-   * (or back, for a negative delta) and the monotonic reading forward alone.
+   * Construct a clock whose wall reading starts at `start` (default `0`) and whose monotonic timeline starts at an origin of its own, decades from a zero seed and from
+   * present-day epoch seeds alike, so a consumer that compares one reading with the other misses by decades. `advance` then moves the monotonic and wall readings
+   * alike by its step, and `stepWall` moves the wall reading alone.
    *
-   * @param start - The initial virtual time, in the consumer's relative timeline. Defaults to `0`.
+   * @param start - The initial wall reading, in milliseconds: `0`, or a present-day epoch for a consumer that reads `now()` as a date. Defaults to `0`.
+   *
+   * @throws `RangeError` when `start` is `NaN` or infinite, because every reading the clock gives is finite.
    */
   public constructor(start = 0) {
 
-    this.#monotonic = start;
-    this.#now = start;
+    if(!Number.isFinite(start)) {
+
+      throw new RangeError("TestClock.constructor: the start is a finite number of milliseconds.");
+    }
+
+    this.#monotonic = MONOTONIC_ORIGIN;
+    this.#wall = start;
   }
 
   /**
-   * Advance virtual time by `ms`, resolving every delay and running every callback timer whose deadline the new time has reached. The delta is applied regardless of
-   * sign, so a negative `ms` moves time backward; `advance(0)` moves time nowhere but STILL flushes any already-due entry (a `delay(0)`, a zero-delay callback timer, or
-   * an entry with a non-positive `ms`), so a zero or negative window is never a lost wakeup. The monotonic reading moves by a forward `ms` alone, and holds still on
-   * any other, a negative or `NaN` one included.
+   * Let `ms` milliseconds pass: move the monotonic timeline and the wall reading by the same step, as the platform's clocks move together while time passes, then
+   * resolve every delay and run every callback timer whose deadline the timeline has reached. `advance(0)` moves neither reading but STILL flushes any already-due
+   * entry (a `delay(0)`, a zero-delay callback timer, or an entry with a non-positive `ms`), so a zero or negative window is never a lost wakeup. The step is zero or
+   * more, because monotonic time never runs backward; a wall clock set back, or set forward without time passing, is {@link TestClock.stepWall}'s step, which moves
+   * no entry. A step that is not a whole number of 1/8192 milliseconds reads back from the timeline's origin rounded by well under a microsecond.
    *
    * Due entries settle in ASCENDING deadline order; entries that share a deadline keep their FIFO registration order, because each pass snapshots before any removal and
    * the numeric sort is stable - matching how the platform fires equal-deadline timers in scheduling order. A delay is removed by identity and has its abort listener
@@ -179,17 +207,25 @@ export class TestClock implements Clock {
    * neither ever terminates. The mechanism differs, though: the platform defers each re-armed timer to a later event-loop turn, yielding control between fires,
    * while this loop re-snapshots and fires already-due entries synchronously within the same call, with no yield point until the chain is exhausted.
    *
-   * @param ms - The amount of virtual time to advance, in milliseconds. May be zero or negative.
+   * @param ms - The time that passes, in milliseconds: zero or more, and small enough that both readings stay finite.
+   *
+   * @throws `RangeError` when `ms` is negative or `NaN`, or would carry either reading past the largest finite number, before the monotonic or the wall reading
+   * moves or anything settles.
    */
   public advance(ms: number): void {
 
-    this.#now += ms;
+    // Refuse the step before anything moves, so a refused call leaves the monotonic and wall readings and every entry as they were. A backward step is a wall-clock
+    // step, which `stepWall` takes without moving any entry. The rule is on the readings rather than the step, because a reading that reaches Infinity, from one
+    // infinite step or from finite steps that overflow, leaves every later arm at Infinity, where `advanceToNext` reads its step as `NaN`, and a `NaN` step leaves
+    // a timeline no deadline ever compares as reached.
+    if((ms < 0) || !Number.isFinite(this.#monotonic + ms) || !Number.isFinite(this.#wall + ms)) {
 
-    // A step that is not forward leaves the monotonic reading where it was, and the comparison reads `NaN` as not forward, so the reading stays numeric.
-    if(ms > 0) {
-
-      this.#monotonic += ms;
+      throw new RangeError("TestClock.advance: a step is zero or more milliseconds and keeps both readings finite, and stepWall moves the wall clock forward or back.");
     }
+
+    // The monotonic and wall readings move by the step, and the entries are settled against the monotonic timeline alone, as the platform's timers are.
+    this.#monotonic += ms;
+    this.#wall += ms;
 
     // Settle in passes rather than in one sweep, because a callback can arm an already-due entry from inside its own fire (a watchdog re-arm at an elapsed window, a
     // zero-delay one-shot). Each pass re-snapshots, so those entries settle in this same advance; the loop ends the first time a pass finds nothing due.
@@ -197,7 +233,7 @@ export class TestClock implements Clock {
 
       // Snapshot the due entries BEFORE mutating `#pending`, then sort them into deadline order. Filtering off a live array while removing from it would shift indices
       // and strand entries; the snapshot first decouples the iteration from the removal. The sort is a stable numeric comparator, so equal deadlines preserve FIFO order.
-      const due = this.#pending.filter((entry) => entry.deadline <= this.#now).sort((a, b) => a.deadline - b.deadline);
+      const due = this.#pending.filter((entry) => entry.deadline <= this.#monotonic).sort((a, b) => a.deadline - b.deadline);
 
       if(due.length === 0) {
 
@@ -208,10 +244,10 @@ export class TestClock implements Clock {
 
         /* Re-check each entry at fire time rather than trusting the snapshot, because the snapshot is a plan a callback earlier in the same pass can invalidate. Two
          * things can have changed. A sibling callback may have disposed this entry, so the membership test keeps a cancelled timer from firing anyway. And a callback
-         * that ran a nested `advance` may already have settled this entry and pushed a repeat's deadline past the outer pass's time, so the due test keeps that repeat
+         * that ran a nested `advance` may already have settled this entry and pushed a repeat's deadline past the timeline's reading, so the due test keeps that repeat
          * from firing a second time for one window.
          */
-        if(!this.#pending.includes(entry) || (entry.deadline > this.#now)) {
+        if(!this.#pending.includes(entry) || (entry.deadline > this.#monotonic)) {
 
           continue;
         }
@@ -254,13 +290,14 @@ export class TestClock implements Clock {
   }
 
   /**
-   * Advance virtual time to the earliest pending deadline and settle everything due there - the step a consumer's next real timer firing would produce. Delays and
-   * callback timers are equal candidates for that deadline. A clock with nothing pending answers `false` and moves no time, and an infinite span registers no entry,
-   * so a clock holding only infinite waits and timers answers `false` as well and the step never carries the clock's time to Infinity.
+   * Advance the clock to the earliest pending deadline and settle everything due there - the step a consumer's next real timer firing would produce. Delays and
+   * callback timers are equal candidates for that deadline. A clock with nothing pending answers `false` and moves neither reading, and an infinite span registers no
+   * entry, so a clock holding only infinite waits and timers answers `false` as well and the step is never an infinite one.
    *
-   * The step is `Math.max(0, deadline - now())`, so an entry that is already due - a `delay(0)`, or an entry with a negative `ms` - is flushed through
-   * {@link TestClock.advance}'s zero path rather than reached backward for. Entries sharing the earliest deadline settle together within the one step, in
-   * {@link TestClock.advance}'s own order, since `advance` stays the single place an entry settles. A whole schedule drains with
+   * The step is `Math.max(0, deadline - monotonic())`, measured on the monotonic timeline every deadline sits on, so a wall step taken since an entry was armed
+   * changes nothing about when the step lands, and the wall reading moves by the same step. An entry that is already due - a `delay(0)`, or an entry with a negative
+   * `ms` - is flushed through {@link TestClock.advance}'s zero path rather than reached backward for. Entries sharing the earliest deadline settle together within
+   * the one step, in {@link TestClock.advance}'s own order, since `advance` stays the single place an entry settles. A whole schedule drains with
    * `while(clock.advanceToNext()) { ... }`: each pass settles one deadline's worth of entries, and the loop ends when nothing is left - though a repeating timer never
    * empties the list, so a drain loop over one of those needs its own bound.
    *
@@ -275,18 +312,20 @@ export class TestClock implements Clock {
       return false;
     }
 
-    // Clamp the step at zero. An already-due entry needs `advance(0)`, which flushes it without moving time at all; stepping by the raw difference would drag the
-    // virtual time backward to a deadline the clock has already passed, corrupting the timeline every other pending entry and every `now()` read is measured on.
-    this.advance(Math.max(0, deadline - this.#now));
+    // Clamp the step at zero. An already-due entry needs `advance(0)`, which flushes it without moving the clock; the raw difference would be a backward step
+    // to a deadline the timeline has already passed, which `advance` refuses.
+    this.advance(Math.max(0, deadline - this.#monotonic));
 
     return true;
   }
 
   /**
-   * Register a delay that resolves when virtual time reaches `this.now() + ms`, or rejects with an `AbortError` (matching `node:timers/promises`) if `init.signal` aborts
-   * first. A non-positive `ms` yields a deadline at or before the current time, which the very next {@link TestClock.advance} (including `advance(0)`) flushes. A
-   * `NaN` `ms` comes due one millisecond out, as the platform fires one. An infinite `ms` registers no entry, as the production clock arms no timer for one, so the
-   * wait never comes due: it rejects when `init.signal` aborts and never settles without a signal.
+   * Register a delay that resolves when the monotonic timeline reaches `this.monotonic() + ms`, or rejects with an `AbortError` (matching `node:timers/promises`) if
+   * `init.signal` aborts first. The deadline sits on the timeline alone, so a {@link TestClock.stepWall} step forward or back leaves the wait due exactly `ms` after it
+   * was asked for, as the platform leaves a timer when its clock is set. A non-positive `ms` yields a deadline at or before the timeline's reading, which the very
+   * next {@link TestClock.advance} (including `advance(0)`) flushes. A `NaN` `ms` comes due one millisecond out, as the platform fires one. An infinite `ms`
+   * registers no entry, as the production clock arms no timer for one, so the wait never comes due: it rejects when `init.signal` aborts and never settles without
+   * a signal.
    *
    * A pre-aborted signal rejects on the executor's microtask exactly as `systemClock` does (NOT a synchronous throw): {@link onAbort} fires the handler inline, which
    * removes any entry the call registered and rejects, so the entry never lingers in `pending`. In every case the call's `ms` is recorded in {@link TestClock.requested}.
@@ -299,7 +338,7 @@ export class TestClock implements Clock {
   public delay(ms: number, init?: { signal?: AbortSignal }): Promise<void> {
 
     const { promise, reject, resolve }: PromiseWithResolvers<void> = Promise.withResolvers();
-    const entry: ClockEntry = { deadline: this.#now + dueIn(ms), kind: "delay", resolve };
+    const entry: ClockEntry = { deadline: this.#monotonic + dueIn(ms), kind: "delay", resolve };
 
     // Record the request before the entry is registered, so the history covers every call rather than only the calls that survive registration: a pre-aborted
     // signal removes its entry within this very call, and a wait a consumer asked for belongs to its cadence whether or not the wait ever came due.
@@ -328,11 +367,13 @@ export class TestClock implements Clock {
   }
 
   /**
-   * Return the virtual monotonic reading: the seed, plus every forward step {@link TestClock.advance} has taken. A backward or `NaN` step leaves it where it was, so
-   * it never decreases, and it equals the virtual time until the first such step. Like the virtual time, it is a relative timeline seeded at `start`, not the
-   * platform's.
+   * Return the monotonic reading: the timeline every deadline sits on, starting at the origin and moved by {@link TestClock.advance} alone, never backward. A
+   * {@link TestClock.stepWall} step never moves it, so a later reading less an earlier one is the time that passed between them, as on the platform, and that
+   * difference is how a consumer measures elapsed time. The origin sits decades from a zero seed and from present-day epoch seeds alike, so a reading compared
+   * with `now()`, or read as an absolute value, misses by decades. A step that is not a whole number of 1/8192 milliseconds reads back from the origin rounded by
+   * well under a microsecond.
    *
-   * @returns The virtual monotonic reading.
+   * @returns The monotonic reading, in milliseconds.
    */
   public monotonic(): number {
 
@@ -340,22 +381,25 @@ export class TestClock implements Clock {
   }
 
   /**
-   * Return the current virtual time. Compare these values to each other to derive elapsed intervals - they are a relative timeline, not real epoch milliseconds.
+   * Return the wall reading: the seed, moved by every {@link TestClock.advance} step and by every {@link TestClock.stepWall} step, forward or back. It is a time of day a
+   * step can move, so a consumer reads it for a timestamp and measures elapsed time as a difference of {@link TestClock.monotonic} readings instead.
    *
-   * @returns The current virtual time.
+   * @returns The wall reading, in milliseconds.
    */
   public now(): number {
 
-    return this.#now;
+    return this.#wall;
   }
 
   /**
-   * Register a callback timer that {@link TestClock.advance} runs when virtual time reaches its deadline: once at `this.now() + ms`, or every `ms` from that point when
-   * `init.repeat` is set. The callback runs synchronously inside `advance`, not on a microtask, so a test reads its effects immediately after the advance returns.
+   * Register a callback timer that {@link TestClock.advance} runs when the monotonic timeline reaches its deadline: once at `this.monotonic() + ms`, or every `ms` from
+   * that point when `init.repeat` is set. The deadline sits on the timeline alone, so a {@link TestClock.stepWall} step forward or back moves no fire, as the platform
+   * moves no timer when its clock is set. The callback runs synchronously inside `advance`, not on a microtask, so a test reads its effects immediately after the
+   * advance returns.
    *
    * A repeat floors BOTH its first deadline and its period at one millisecond, because the platform's `setInterval` floors a zero or negative period the same way - a
    * repeat seeded from a raw zero would otherwise fire once per pass rather than once per elapsed millisecond. A one-shot's non-positive `ms` is uncoerced, matching
-   * `delay`, so it comes due at or before the current time and the very next `advance` (including `advance(0)`) flushes it. A `NaN` `ms` comes due one millisecond
+   * `delay`, so it comes due at or before the timeline's reading and the very next `advance` (including `advance(0)`) flushes it. A `NaN` `ms` comes due one millisecond
    * out, a one-shot and a repeat's period alike, matching `delay` and the platform, which fires a `NaN` timer after one millisecond. The call's `ms` is recorded in
    * {@link TestClock.requested} as asked, before any coercion.
    *
@@ -383,8 +427,8 @@ export class TestClock implements Clock {
     // platform would enforce.
     this.requested.push(ms);
 
-    const entry: ClockEntry = (init?.repeat ?? false) ? { callback, deadline: this.#now + interval, interval, kind: "repeat" } :
-      { callback, deadline: this.#now + span, kind: "once" };
+    const entry: ClockEntry = (init?.repeat ?? false) ? { callback, deadline: this.#monotonic + interval, interval, kind: "repeat" } :
+      { callback, deadline: this.#monotonic + span, kind: "once" };
 
     // An infinite window registers nothing, because it never comes due, so the handle below finds nothing to remove and its disposal does nothing.
     if(!neverElapses(ms)) {
@@ -396,10 +440,34 @@ export class TestClock implements Clock {
   }
 
   /**
-   * The earliest deadline among the registered entries that have not yet settled - delays and callback timers alike - and `null` when nothing is pending. A test reads
-   * it to assert WHEN a consumer's next wait or next timer comes due, where {@link TestClock.pending} answers how many of them are outstanding.
+   * Step the wall reading by `ms`, forward or back, as setting the platform's clock steps `Date.now()` - the network time sync after a host boots, or an operator
+   * setting the time by hand. The step moves no entry: every pending delay and callback timer sits on the monotonic timeline, which a wall step never touches, so
+   * each comes due exactly when it would have without the step, as on the platform. Nothing settles here, not even an entry that is already due, and `monotonic()`,
+   * `pending`, `nextDeadline` and `requested` read the same afterwards; the next {@link TestClock.advance} settles whatever is due.
    *
-   * @returns The earliest pending deadline, in virtual time, or `null` when nothing is pending.
+   * @param ms - The step, in milliseconds: negative to set the wall clock back, and small enough that the wall reading stays finite.
+   *
+   * @throws `RangeError` when `ms` is `NaN`, or would carry the wall reading past the largest finite number, before the wall reading moves.
+   */
+  public stepWall(ms: number): void {
+
+    // A wall reading that is not finite is one no later step could bring back to a time of day, whether one infinite step or finite steps that overflow carried it
+    // there, so the step is refused before the reading moves.
+    if(!Number.isFinite(this.#wall + ms)) {
+
+      throw new RangeError("TestClock.stepWall: a step is a number of milliseconds that keeps the wall reading finite.");
+    }
+
+    this.#wall += ms;
+  }
+
+  /**
+   * The earliest deadline among the registered entries that have not yet settled - delays and callback timers alike - on the monotonic timeline, and `null` when
+   * nothing is pending. A test reads it against {@link TestClock.monotonic}, never against `now()`, to assert WHEN a consumer's next wait or next timer comes due:
+   * `clock.nextDeadline - clock.monotonic()` is how far off it is, and a wall step leaves that difference as it was. {@link TestClock.pending} answers how many of
+   * them are outstanding.
+   *
+   * @returns The earliest pending deadline, on the monotonic timeline, or `null` when nothing is pending.
    */
   public get nextDeadline(): Nullable<number> {
 

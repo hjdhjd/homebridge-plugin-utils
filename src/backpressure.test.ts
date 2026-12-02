@@ -619,10 +619,11 @@ describe("BackpressureWriter - paced write timing", () => {
 
     await settle();
 
-    // The test clock carries a pending wait along with a backward step, where a platform timer stays put when the wall clock is set back. The step therefore lands in
-    // the same synchronous step as the advance that ends the first hold's wait, while the hold has yet to write its piece and no wait is on the clock.
+    // The wall clock is set back in the same synchronous step as the advance that ends the first hold's wait, while the hold has yet to write its piece, so the
+    // hold's next reading of the clock comes after the step. A wall step moves no entry, as on the platform, so only a hold that measured its due time on the wall
+    // clock could see it.
     clock.advance(100);
-    clock.advance(-1000);
+    clock.stepWall(-1000);
     await settle();
     assert.equal(wire().toString(), "ab");
 
@@ -650,6 +651,7 @@ describe("BackpressureWriter - paced write catch-up", () => {
       test("a newer " + newer + " arriving " + moment + " flushes the rest in order ahead of the newer bytes", async () => {
 
         const clock = new TestClock();
+        const origin = clock.monotonic();
         const stream = new GatedPassThrough();
         const wire = wireOf(stream);
 
@@ -671,7 +673,7 @@ describe("BackpressureWriter - paced write catch-up", () => {
         const expected = ((moment === "before the entry reaches the head") ? "x" : "") + "abcn";
 
         assert.equal(wire().toString(), expected, "the paced write's remaining pieces go out at once, in order, ahead of the newer bytes");
-        assert.equal(clock.monotonic(), 0);
+        assert.equal(clock.monotonic() - origin, 0);
 
         await Promise.all([ ahead, written ]);
 
@@ -775,6 +777,7 @@ describe("BackpressureWriter - paced write teardown", () => {
     await assertNoUnhandledRejections(async () => {
 
       const clock = new TestClock();
+      const origin = clock.monotonic();
       const stream = new PassThrough();
       const wire = wireOf(stream);
       let outcome: Promise<unknown> = Promise.resolve();
@@ -789,7 +792,7 @@ describe("BackpressureWriter - paced write teardown", () => {
       }
 
       // The scope's exit awaited the drain, so the hold had already ended by the time it returned, though the clock never moved.
-      assert.equal(clock.monotonic(), 0);
+      assert.equal(clock.monotonic() - origin, 0);
       assert.equal(clock.pending, 0);
       assert.equal(wire().toString(), "a");
 
@@ -1280,6 +1283,7 @@ describe("BackpressureWriter - paced write start delay", () => {
     async () => {
 
       const clock = new TestClock();
+      const origin = clock.monotonic();
       const stream = new PassThrough();
       const wire = wireOf(stream);
 
@@ -1298,7 +1302,7 @@ describe("BackpressureWriter - paced write start delay", () => {
 
         // eslint-disable-next-line no-await-in-loop
         await settle();
-        clock.advance(at - 1 - clock.monotonic());
+        clock.advance(at - 1 - (clock.monotonic() - origin));
         // eslint-disable-next-line no-await-in-loop
         await settle();
         assert.equal(wire().toString(), sent.slice(0, -1), "nothing more is due a millisecond before " + at.toString() + " ms");
@@ -1593,6 +1597,7 @@ describe("BackpressureWriter - paced write start and teardown", () => {
     await assertNoUnhandledRejections(async () => {
 
       const clock = new TestClock();
+      const origin = clock.monotonic();
       const stream = new PassThrough();
       const wire = wireOf(stream);
       let outcome: Promise<unknown> = Promise.resolve();
@@ -1606,7 +1611,7 @@ describe("BackpressureWriter - paced write start and teardown", () => {
         await settle();
       }
 
-      assert.equal(clock.monotonic(), 0);
+      assert.equal(clock.monotonic() - origin, 0);
       assert.equal(clock.pending, 0);
       assert.equal(wire().toString(), "");
 

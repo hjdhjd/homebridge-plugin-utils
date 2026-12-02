@@ -324,7 +324,7 @@ describe("FfmpegRecordingProcess - abort propagation between assembler and proce
 
     // This row is the only check on the one line that hands the options clock to the assembler, so it has to be impossible to pass against an unwired recording
     // process: a pending entry on THIS clock can only appear if the assembler's watchdog was armed on it. The script emits its whole burst up front and then idles,
-    // so every arm lands at virtual time zero and the window's deadline is exactly HKSV_TIMEOUT however many times the drain re-armed.
+    // so every arm lands before the clock has moved and the window comes due exactly HKSV_TIMEOUT out however many times the drain re-armed.
     await proc.getInitSegment();
     await waitUntil(() => clock.pending > 0, { description: "the assembler arms its inter-segment window on the options clock" });
 

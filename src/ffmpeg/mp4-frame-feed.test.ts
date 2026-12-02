@@ -96,10 +96,11 @@ function askingWriter(refused?: number): { asks: number[]; writer: Mp4FrameFeedW
 }
 
 // Hand a feed over an asking writer a header at the clock's start and then, at each arrival, a fragment of one frame of the given length, and answer the start
-// delays the feed asked for. Each arrival is a reading of the row's own invented timeline, in milliseconds on the feed's clock.
+// delays the feed asked for. Each arrival is a moment on the row's own invented timeline, in milliseconds of the feed's monotonic clock since the header.
 async function asksOver(arrivals: readonly (readonly [ number, number ])[]): Promise<number[]> {
 
   const clock = new TestClock();
+  const origin = clock.monotonic();
   const { asks, writer } = askingWriter();
   const feed = new Mp4FrameFeed(writer, { clock });
 
@@ -107,7 +108,7 @@ async function asksOver(arrivals: readonly (readonly [ number, number ])[]): Pro
 
   for(const [ at, length ] of arrivals) {
 
-    clock.advance(at - clock.monotonic());
+    clock.advance(at - (clock.monotonic() - origin));
 
     // The asking writer settles each write at once, so each fragment is awaited before the clock moves to the next arrival.
     // eslint-disable-next-line no-await-in-loop
@@ -468,6 +469,7 @@ describe("Mp4FrameFeed - the video's own time", () => {
   test("a fragment the writer refuses still enters the target and the floor, because the rule reads its arrival before the write is issued", async () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const { asks, writer } = askingWriter(2);
     const feed = new Mp4FrameFeed(writer, { clock });
 
@@ -480,7 +482,7 @@ describe("Mp4FrameFeed - the video's own time", () => {
 
     for(const [ at, length ] of [ [ 0, 1000 ], [ 1100, 1000 ], [ 1600, 900 ], [ 2600, 200 ], [ 3100, 550 ], [ 3350, 500 ] ] as const) {
 
-      clock.advance(at - clock.monotonic());
+      clock.advance(at - (clock.monotonic() - origin));
 
       const written = feed.writeFragment(videoFragment(length).fragment);
 
@@ -495,6 +497,7 @@ describe("Mp4FrameFeed - the video's own time", () => {
     async () => {
 
       const clock = new TestClock();
+      const origin = clock.monotonic();
       const stream = new TimedPassThrough(clock);
 
       await using writer = new BackpressureWriter(() => stream, { clock });
@@ -503,12 +506,13 @@ describe("Mp4FrameFeed - the video's own time", () => {
       const written = [feed.writeHeader(makeInitSegment([ VIDEO, AUDIO ]))];
 
       // Fragments of four 25 ms frames, ten a second, each issued as it arrives without awaiting the one before it. The third of every five arrives 150 ms late,
-      // more than a fragment's length, and the fourth arrives right behind it, 60 ms late.
+      // more than a fragment's length, and the fourth arrives right behind it, 60 ms late. Each arrival is a monotonic reading, so it compares with the clock's
+      // deadlines directly.
       const lateBy = new Map([ [ 2, 150 ], [ 3, 60 ] ]);
 
       for(let index = 0; index < 20; index++) {
 
-        const arrival = (100 * index) + (lateBy.get(index % 5) ?? 0);
+        const arrival = origin + (100 * index) + (lateBy.get(index % 5) ?? 0);
 
         // Every wait that falls due before the arrival ends first, each at its own deadline, so each piece leaves at the reading it was due at.
         for(let due = clock.nextDeadline; (due !== null) && (due <= arrival); due = clock.nextDeadline) {
@@ -682,8 +686,8 @@ describe("Mp4FrameFeed - the video's own time", () => {
     clock.advance(100);
     await settle();
 
-    // The wall clock is set back a second between the arrivals, while the monotonic reading moves on, so the next fragment still arrives on the video's own time.
-    clock.advance(-1000);
+    // The wall clock is set back a second between the arrivals, which moves no monotonic reading, so the next fragment still arrives on the video's own time.
+    clock.stepWall(-1000);
     written.push(feed.writeFragment(second.fragment));
     assert.deepEqual(wire(), Buffer.concat([ header, first.fragment, ...second.pieces.slice(0, 1) ]), "the next fragment starts at once");
 

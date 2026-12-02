@@ -84,9 +84,9 @@ describe("AccessoryPersistence", () => {
     const deadline = clock.nextDeadline ?? assert.fail("the first mark must open a save window");
 
     assert.equal(ACCESSORY_SAVE_WINDOW_MS, 1000, "the exported save window must be one second");
-    assert.equal(deadline, ACCESSORY_SAVE_WINDOW_MS, "the window must close one second after the first mark");
+    assert.equal(deadline - clock.monotonic(), ACCESSORY_SAVE_WINDOW_MS, "the window must close one second after the first mark");
 
-    clock.advance(deadline - 1);
+    clock.advance(deadline - clock.monotonic() - 1);
 
     assert.deepEqual(saves(api), [], "nothing may be saved before the window closes");
 
@@ -105,7 +105,7 @@ describe("AccessoryPersistence", () => {
 
     const deadline = clock.nextDeadline ?? assert.fail("the first mark must open a save window");
 
-    clock.advance(deadline - 1);
+    clock.advance(deadline - clock.monotonic() - 1);
     persistence.persist(second);
 
     assert.equal(clock.nextDeadline, deadline, "a later mark must not move the window");

@@ -6,14 +6,16 @@
  * forwards an unref to the platform handle's own unref(), past the platform timer's ceiling every member that arms time carries the delay as a chain of arms
  * that fires at the requested moment without the platform's overflow warning, an infinite span arms nothing and never elapses - its delay settling only when its
  * signal aborts, with the primitive's own AbortError, and a process holding only infinite waits and timers exiting on its own - while NaN and negative infinity keep
- * the platform's one-millisecond handling), plus the shipped controllable TestClock double (advanceable virtual time, the monotonic reading that moves with each
- * forward step and holds still on a backward or NaN one, deadline-ordered resolution, the
- * advance(0)/negative flush, the matched node:timers/promises AbortError on abort, the no-listener-leak teardown on every resolution path, the requested history
- * across every settlement path, the earliest-pending-deadline read, the step that lands on that deadline, the callback timers that share that one timeline with the
- * delays, the unref it accepts and ignores because a virtual timeline has no process to hold open, the window past the ceiling that is an ordinary entry on a
- * timeline with none, the infinite span that registers no entry, and the NaN span that comes due a millisecond out so the timeline stays numeric), plus the
- * cancellable deadline armDeadline builds on a clock's own timer (its reason a consumer cannot tell apart from the platform's, its release on disposal on each
- * clock, its span carried past the ceiling, its infinite span that never aborts, and its unreferenced timer that lets a process exit with a deadline still armed),
+ * the platform's one-millisecond handling), plus the shipped controllable TestClock double (the monotonic timeline every entry sits on and the wall reading beside
+ * it, which start decades apart, move together on an advance that refuses any step but a finite one of zero or more, and part on a wall step that moves no entry
+ * and settles nothing, deadline-ordered resolution, the advance(0)/negative flush, the matched node:timers/promises AbortError on abort, the no-listener-leak
+ * teardown on every resolution path, the requested history across every settlement path, the earliest-pending-deadline read on the monotonic timeline, the step
+ * that lands on that deadline, the callback timers that share that one timeline with the delays, the repeat that re-arms before its callback runs, the unref it
+ * accepts and ignores because a virtual timeline has no process to hold open, the window past the ceiling that is an ordinary entry on a timeline with none, the
+ * infinite span that registers no entry, and the NaN span that comes due a millisecond out so the timeline stays numeric), plus the cancellable deadline
+ * armDeadline builds on a clock's own timer (its reason a consumer cannot tell apart from the platform's, its release on disposal on each clock, its abort at
+ * exactly its span whichever way the wall clock is set, its span carried past the ceiling, its infinite span that never aborts, and its unreferenced timer that
+ * lets a process exit with a deadline still armed),
  * plus the macrotask yield beside the contract (it resolves only once the nextTick and microtask queues have drained, and mock timers replacing setImmediate and
  * setTimeout cannot park it).
  */
@@ -21,6 +23,7 @@ import { TIMER_DELAY_MAX_MS, armDeadline, systemClock, yieldMacrotask } from "./
 import { describe, test } from "node:test";
 import { makeScratchRoot, settle, waitUntil } from "./testing/index.ts";
 import type { Clock } from "./clock.ts";
+import type { Nullable } from "./util.ts";
 import { TestClock } from "./clock-double.ts";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -42,6 +45,24 @@ const MONOTONIC_READS = 10000;
 
 // The wall-clock time a row seeds mocked `Date` with before stepping it back to half of it.
 const MOCKED_WALL_CLOCK_MS = 1000000;
+
+// A present-day epoch a suite reading `now()` as a date would seed its clock with: midnight UTC on the first of January 2026.
+const PRESENT_DAY_EPOCH_MS = 1767225600000;
+
+// A decade in milliseconds, the least a mixed comparison of the double's readings has to miss by for no row to take it for a real interval.
+const TEN_YEARS_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+
+// An hour in milliseconds, the size of every wall step the double's rows take, forward and back.
+const HOUR_MS = 60 * 60 * 1000;
+
+// The refusals the double's steps throw, each matched in full so a row reads the sentence a suite author meets.
+const ADVANCE_REFUSAL = {
+
+  message: "TestClock.advance: a step is zero or more milliseconds and keeps both readings finite, and stepWall moves the wall clock forward or back.",
+  name: "RangeError"
+};
+const START_REFUSAL = { message: "TestClock.constructor: the start is a finite number of milliseconds.", name: "RangeError" };
+const STEP_WALL_REFUSAL = { message: "TestClock.stepWall: a step is a number of milliseconds that keeps the wall reading finite.", name: "RangeError" };
 
 // How long a child process may take to reach its own exit before its spawn's deadline kills it. Generous enough for a cold type-stripping start on a slow CI host,
 // and short enough that the kill lands well inside the runner's own per-test timeout.
@@ -612,67 +633,187 @@ describe("systemClock - conformance and behavior-neutrality", () => {
 
 describe("TestClock - construction and now()", () => {
 
-  test("a bare new TestClock() seeds the virtual time at 0", () => {
+  test("a NaN or infinite start is refused, because every reading the clock gives is finite", () => {
+
+    for(const start of [ Number.NaN, Infinity, -Infinity ]) {
+
+      assert.throws(() => new TestClock(start), START_REFUSAL, "a start of " + start.toString() + " is refused");
+    }
+  });
+
+  test("a bare new TestClock() seeds the wall reading at 0", () => {
 
     const clock = new TestClock();
 
-    assert.equal(clock.now(), 0, "the default-constructed clock must report a virtual time of 0");
+    assert.equal(clock.now(), 0, "the default-constructed clock must report a wall reading of 0");
   });
 
-  test("a seeded TestClock reflects the seed and each advance", () => {
+  test("the readings start apart: the monotonic reading at one origin whatever the seed, and the wall reading at the seed, decades from it", () => {
 
-    const clock = new TestClock(1000);
+    // A zero seed and a present-day epoch seed each read the same monotonic origin, far enough from each seed that a consumer comparing one reading with the other
+    // misses by more than any interval a row could mean.
+    const unseeded = new TestClock();
+    const seeded = new TestClock(PRESENT_DAY_EPOCH_MS);
 
-    assert.equal(clock.now(), 1000, "the seeded clock must report the seed");
+    assert.equal(unseeded.monotonic(), seeded.monotonic(), "the monotonic reading starts at the same origin whatever the wall seed");
 
-    clock.advance(250);
-    assert.equal(clock.now(), 1250, "advance must move the virtual time forward by the delta");
+    for(const [ clock, seed ] of [ [ unseeded, 0 ], [ seeded, PRESENT_DAY_EPOCH_MS ] ] as const) {
 
-    clock.advance(-100);
-    assert.equal(clock.now(), 1150, "a negative advance must move the virtual time backward by the delta");
+      assert.equal(clock.now(), seed, "the wall reading starts at the seed");
+      assert.ok(Math.abs(clock.monotonic() - clock.now()) > TEN_YEARS_MS, "the readings start more than a decade apart at a seed of " + seed.toString());
+    }
   });
 
-  test("monotonic() starts at the seed and equals the virtual time through forward steps", () => {
+  test("advance moves the monotonic and wall readings by the same step", () => {
 
-    const clock = new TestClock(1000);
-
-    assert.equal(clock.monotonic(), 1000, "the reading must start at the seed");
+    const clock = new TestClock(PRESENT_DAY_EPOCH_MS);
+    const origin = clock.monotonic();
 
     clock.advance(250);
     clock.advance(0);
-    clock.advance(50);
+    clock.advance(0.5);
 
-    assert.equal(clock.monotonic(), 1300, "each forward step must move the reading by its delta");
-    assert.equal(clock.monotonic(), clock.now(), "and the reading must equal the virtual time through forward steps");
+    assert.equal(clock.monotonic() - origin, 250.5, "each step moves the monotonic reading by its size, a binary fraction exactly");
+    assert.equal(clock.now() - PRESENT_DAY_EPOCH_MS, 250.5, "and the wall reading by the same size");
   });
 
-  test("monotonic() stays still on a backward step and moves by the next forward one", () => {
+  test("advance refuses a negative, a NaN and an infinite step before the monotonic or the wall reading moves or anything settles", async () => {
 
-    const clock = new TestClock(1000);
+    for(const step of [ -1, Number.NaN, Infinity, -Infinity ]) {
 
-    clock.advance(500);
-    clock.advance(-200);
+      const clock = new TestClock(PRESENT_DAY_EPOCH_MS);
+      const settled: string[] = [];
 
-    assert.equal(clock.now(), 1300, "the backward step moves the virtual time");
-    assert.equal(clock.monotonic(), 1500, "a backward step must leave the reading where it was");
+      // An entry already due and one still ahead, so a refusal that settled before it threw, or moved the timeline first, shows in what settled.
+      void clock.delay(0).then((): number => settled.push("already due"));
+      void clock.delay(100).then((): number => settled.push("ahead"));
 
-    clock.advance(100);
+      const before = { monotonic: clock.monotonic(), nextDeadline: clock.nextDeadline, now: clock.now(), pending: clock.pending };
 
-    assert.equal(clock.monotonic(), 1600, "the next forward step must move the reading by that step alone");
+      assert.throws(() => clock.advance(step), ADVANCE_REFUSAL, "a step of " + step.toString() + " is refused");
+
+      // eslint-disable-next-line no-await-in-loop
+      await flushMicrotasks();
+
+      assert.deepEqual({ monotonic: clock.monotonic(), nextDeadline: clock.nextDeadline, now: clock.now(), pending: clock.pending }, before,
+        "a refused step of " + step.toString() + " leaves the monotonic and wall readings and every entry as they were");
+      assert.deepEqual(settled, [], "and settles nothing");
+    }
   });
 
-  test("monotonic() stays still on a NaN step and moves by the next forward one", () => {
+  test("advance refuses a finite step that would carry either reading past the largest finite number, before anything moves", () => {
 
-    const clock = new TestClock(1000);
+    // The monotonic reading overflows: one step of the largest finite number is taken, and a second would carry the timeline to Infinity.
+    const timeline = new TestClock();
 
-    clock.advance(Number.NaN);
+    timeline.advance(Number.MAX_VALUE);
 
-    assert.ok(Number.isNaN(clock.now()), "the NaN step carries the virtual time to NaN");
-    assert.equal(clock.monotonic(), 1000, "a NaN step must leave the reading where it was, so it stays numeric");
+    const before = { monotonic: timeline.monotonic(), now: timeline.now() };
 
-    clock.advance(100);
+    assert.throws(() => timeline.advance(Number.MAX_VALUE), ADVANCE_REFUSAL, "a step that overflows the monotonic reading is refused");
+    assert.deepEqual({ monotonic: timeline.monotonic(), now: timeline.now() }, before, "and leaves both readings as they were");
 
-    assert.equal(clock.monotonic(), 1100, "the next forward step must move the reading by that step alone");
+    // The wall reading overflows alone: a wall seed near the largest finite number leaves the monotonic reading room the wall reading lacks.
+    const wall = new TestClock(Number.MAX_VALUE);
+
+    assert.throws(() => wall.advance(Number.MAX_VALUE), ADVANCE_REFUSAL, "a step that overflows the wall reading alone is refused");
+    assert.equal(wall.now(), Number.MAX_VALUE, "and leaves the wall reading as it was");
+    assert.equal(wall.monotonic(), new TestClock().monotonic(), "and the monotonic reading at its origin");
+  });
+});
+
+describe("TestClock - wall steps", () => {
+
+  test("stepWall moves the wall reading alone, forward or back, leaving the timeline, the entries and the ledger as they were and settling nothing", async () => {
+
+    const clock = new TestClock(PRESENT_DAY_EPOCH_MS);
+    const settled: string[] = [];
+
+    // An unflushed delay(0) the next advance would settle, and a delay a second out, which the forward step below passes on the wall reading.
+    void clock.delay(0).then((): number => settled.push("already due"));
+    void clock.delay(1000).then((): number => settled.push("a second out"));
+
+    // Everything a wall step must leave as it was, read afresh at each look.
+    const timeline = (): { monotonic: number; nextDeadline: Nullable<number>; pending: number; requested: number[] } => ({ monotonic: clock.monotonic(),
+      nextDeadline: clock.nextDeadline, pending: clock.pending, requested: [...clock.requested] });
+    const before = timeline();
+
+    clock.stepWall(-HOUR_MS);
+    await flushMicrotasks();
+
+    assert.equal(clock.now(), PRESENT_DAY_EPOCH_MS - HOUR_MS, "a backward step sets the wall reading back by its size");
+    assert.deepEqual(timeline(), before, "and leaves the monotonic reading, the entries and the ledger as they were");
+    assert.deepEqual(settled, [], "settling nothing, not even the entry already due");
+
+    clock.stepWall(2 * HOUR_MS);
+    await flushMicrotasks();
+
+    assert.equal(clock.now(), PRESENT_DAY_EPOCH_MS + HOUR_MS, "a forward step sets the wall reading forward by its size");
+    assert.deepEqual(timeline(), before, "and leaves the monotonic reading, the entries and the ledger as they were");
+    assert.deepEqual(settled, [], "settling nothing, not the entry already due nor the one whose span the wall reading stepped past");
+
+    clock.advance(0);
+    await flushMicrotasks();
+
+    assert.deepEqual(settled, ["already due"], "the next advance settles the entry that was due, and only that one");
+  });
+
+  for(const step of [ -HOUR_MS, HOUR_MS ]) {
+
+    test("an entry armed before the wall clock is set " + ((step < 0) ? "back" : "forward") + " comes due at exactly its span, through advance and advanceToNext alike",
+      async () => {
+
+        // Reached through advance: a millisecond short of the span fires nothing, and the span fires it.
+        const stepped = new TestClock(PRESENT_DAY_EPOCH_MS);
+        const fired: string[] = [];
+
+        stepped.schedule((): number => fired.push("one-shot"), 500);
+        stepped.stepWall(step);
+        stepped.advance(499);
+
+        assert.deepEqual(fired, [], "a millisecond short of its span, the entry has not fired");
+
+        stepped.advance(1);
+
+        assert.deepEqual(fired, ["one-shot"], "and at its span it fires, however the wall clock was set meanwhile");
+
+        // Reached through advanceToNext: the step lands on the span on the monotonic timeline, and the wall reading moves by that same step from where it stood.
+        const walked = new TestClock(PRESENT_DAY_EPOCH_MS);
+        const armedAt = walked.monotonic();
+        let resolved = false;
+
+        void walked.delay(500).then((): void => {
+
+          resolved = true;
+        });
+
+        walked.stepWall(step);
+
+        assert.equal(walked.advanceToNext(), true);
+
+        await flushMicrotasks();
+
+        assert.equal(resolved, true, "the step settles the delay");
+        assert.equal(walked.monotonic() - armedAt, 500, "at exactly its span on the monotonic timeline");
+        assert.equal(walked.now(), PRESENT_DAY_EPOCH_MS + step + 500, "while the wall reading moves by that same span from where the wall step left it");
+      });
+  }
+
+  test("stepWall refuses a NaN, an infinite and an overflowing step before the wall reading moves", () => {
+
+    const clock = new TestClock(PRESENT_DAY_EPOCH_MS);
+
+    for(const step of [ Number.NaN, Infinity, -Infinity ]) {
+
+      assert.throws(() => clock.stepWall(step), STEP_WALL_REFUSAL, "a step of " + step.toString() + " is refused");
+      assert.equal(clock.now(), PRESENT_DAY_EPOCH_MS, "and a refused step of " + step.toString() + " leaves the wall reading as it was");
+    }
+
+    // A finite step that would carry the wall reading past the largest finite number is refused the same way.
+    clock.stepWall(Number.MAX_VALUE);
+
+    assert.throws(() => clock.stepWall(Number.MAX_VALUE), STEP_WALL_REFUSAL, "a step that overflows the wall reading is refused");
+    assert.equal(clock.now(), PRESENT_DAY_EPOCH_MS + Number.MAX_VALUE, "and leaves the wall reading as it was");
   });
 });
 
@@ -758,20 +899,6 @@ describe("TestClock - delay resolution and ordering", () => {
     await waited;
 
     assert.equal(clock.pending, 0, "advance(0) must flush an already-due delay(-100)");
-  });
-
-  test("a negative advance does not resolve a not-yet-due delay", async () => {
-
-    const clock = new TestClock(1000);
-
-    clock.delay(100);
-
-    // Move time backward; the delay's deadline (1100) is not reached, so it must stay pending.
-    clock.advance(-500);
-    await flushMicrotasks();
-
-    assert.equal(clock.now(), 500, "the negative advance must move the virtual time backward");
-    assert.equal(clock.pending, 1, "a not-yet-due delay must remain pending after a negative advance");
   });
 });
 
@@ -906,6 +1033,7 @@ describe("TestClock - requested history and stepping", () => {
   test("nextDeadline reads null on a fresh clock, the earliest of out-of-order deadlines, and null again once the last wait leaves", async () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const controller = new AbortController();
 
     assert.equal(clock.nextDeadline, null, "a clock with nothing pending has no next deadline");
@@ -915,12 +1043,12 @@ describe("TestClock - requested history and stepping", () => {
     const early = clock.delay(100);
     const aborting = clock.delay(200, { signal: controller.signal });
 
-    assert.equal(clock.nextDeadline, 100, "the earliest deadline answers, whatever order the waits were registered in");
+    assert.equal(clock.nextDeadline, origin + 100, "the earliest deadline answers, whatever order the waits were registered in");
 
     clock.advance(100);
     await early;
 
-    assert.equal(clock.nextDeadline, 200, "the answer moves up to the next wait as each one settles");
+    assert.equal(clock.nextDeadline, origin + 200, "the answer moves up to the next wait as each one settles");
 
     controller.abort();
 
@@ -931,12 +1059,43 @@ describe("TestClock - requested history and stepping", () => {
       return true;
     });
 
-    assert.equal(clock.nextDeadline, 300, "an aborted wait leaves the pending list, so it stops answering");
+    assert.equal(clock.nextDeadline, origin + 300, "an aborted wait leaves the pending list, so it stops answering");
 
     clock.advance(200);
     await late;
 
     assert.equal(clock.nextDeadline, null, "the last wait settling returns the answer to null");
+  });
+
+  test("nextDeadline reads the monotonic reading plus the span for a delay, a one-shot, a repeat and a deadline, wherever the wall reading stands", () => {
+
+    // Each shape is armed after the timeline has moved and the wall clock has been set back, so an answer read from the origin or from the wall reading misses.
+    const shapes: readonly (readonly [ string, (clock: TestClock) => Nullable<Disposable> ])[] = [
+
+      [ "a delay", (clock): null => {
+
+        void clock.delay(700);
+
+        return null;
+      } ],
+      [ "a one-shot", (clock): Disposable => clock.schedule((): void => undefined, 700) ],
+      [ "a repeat", (clock): Disposable => clock.schedule((): void => undefined, 700, { repeat: true }) ],
+      [ "a deadline", (clock): Disposable => armDeadline(700, { clock }) ]
+    ];
+
+    for(const [ shape, arm ] of shapes) {
+
+      const clock = new TestClock(PRESENT_DAY_EPOCH_MS);
+
+      clock.advance(250);
+      clock.stepWall(-HOUR_MS);
+
+      const handle = arm(clock);
+
+      assert.equal(clock.nextDeadline, clock.monotonic() + 700, shape + " comes due its span past the monotonic reading it was armed at");
+
+      handle?.[Symbol.dispose]();
+    }
   });
 
   test("advanceToNext answers false and moves no time when nothing is pending", () => {
@@ -950,6 +1109,7 @@ describe("TestClock - requested history and stepping", () => {
   test("advanceToNext lands exactly on the earliest deadline, settling everything due there and nothing later", async () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const settled: string[] = [];
 
     // Two waits share the earliest deadline and a third comes later, so one step is proven to settle a whole deadline's worth at once without reaching past it.
@@ -965,16 +1125,17 @@ describe("TestClock - requested history and stepping", () => {
     assert.equal(clock.now(), 100, "the step lands on the deadline itself, never past it");
     assert.deepEqual(settled, [ "first at 100", "second at 100" ], "waits sharing a deadline settle together, in registration order");
     assert.equal(clock.pending, 1, "the later wait is left alone");
-    assert.equal(clock.nextDeadline, 400, "and it is what the next step would land on");
+    assert.equal(clock.nextDeadline, origin + 400, "and it is what the next step would land on");
   });
 
   test("advanceToNext flushes an already-due negative delay without moving time backward", async () => {
 
     const clock = new TestClock(1000);
+    const origin = clock.monotonic();
 
     const waited = clock.delay(-100);
 
-    assert.equal(clock.nextDeadline, 900, "a negative delay's deadline is already behind the clock");
+    assert.equal(clock.nextDeadline, origin - 100, "a negative delay's deadline is already behind the clock");
     assert.equal(clock.advanceToNext(), true);
 
     await waited;
@@ -1077,6 +1238,23 @@ describe("TestClock - callback timers", () => {
     assert.equal(fired.length, 3, "and nothing fires afterwards");
   });
 
+  test("a repeat re-arms from its own deadline before its callback runs, so a fire reads its next one an interval past the monotonic reading", () => {
+
+    const clock = new TestClock();
+    const ahead: Nullable<number>[] = [];
+
+    // Each step lands exactly on a deadline, so the monotonic reading inside the fire is that deadline, and a re-arm still to come would read as nothing ahead.
+    const handle = clock.schedule((): number => ahead.push((clock.nextDeadline === null) ? null : (clock.nextDeadline - clock.monotonic())), 40, { repeat: true });
+
+    clock.advance(40);
+    clock.advance(40);
+
+    assert.deepEqual(ahead, [ 40, 40 ], "each fire reads the next one already armed, one interval past the monotonic reading");
+    assert.equal(clock.pending, 1, "and the repeat stays on the timeline");
+
+    handle[Symbol.dispose]();
+  });
+
   test("a repeat floors its first deadline and its period at one millisecond", () => {
 
     const clock = new TestClock();
@@ -1096,6 +1274,7 @@ describe("TestClock - callback timers", () => {
   test("delays and callbacks settle on one timeline in deadline order, FIFO on a tie", async () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const observed: number[] = [];
 
     // A delay registered FIRST at the same deadline as a callback, so the tie is decided by registration order rather than by kind. The delay's continuation runs on
@@ -1105,7 +1284,7 @@ describe("TestClock - callback timers", () => {
     clock.schedule(() => observed.push(clock.pending), 10);
     clock.schedule(() => observed.push(clock.pending), 20);
 
-    assert.equal(clock.nextDeadline, 10, "the shared earliest deadline answers before anything settles");
+    assert.equal(clock.nextDeadline, origin + 10, "the shared earliest deadline answers before anything settles");
 
     clock.advance(20);
 
@@ -1118,6 +1297,7 @@ describe("TestClock - callback timers", () => {
   test("a callback that arms an already-due timer from inside its fire settles it in the same advance", () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const fired: string[] = [];
 
     clock.schedule(() => {
@@ -1131,7 +1311,7 @@ describe("TestClock - callback timers", () => {
 
     assert.deepEqual(fired, [ "outer", "inner, already due" ], "an already-due timer armed mid-pass settles in that pass, as the platform settles it in one tick");
     assert.equal(clock.pending, 1, "the future timer is left armed");
-    assert.equal(clock.nextDeadline, 60, "measured from the virtual time at which it was armed");
+    assert.equal(clock.nextDeadline, origin + 60, "measured from the monotonic reading at which it was armed");
   });
 
   test("a callback that disposes a sibling due at the same deadline cancels it mid-pass", () => {
@@ -1178,6 +1358,7 @@ describe("TestClock - callback timers", () => {
   test("requested and advanceToNext cover callback timers beside delays", () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const fired: string[] = [];
 
     clock.delay(100);
@@ -1185,7 +1366,7 @@ describe("TestClock - callback timers", () => {
     clock.delay(250);
 
     assert.deepEqual(clock.requested, [ 100, 40, 250 ], "a scheduled window lands in the ledger in call order, beside the delays");
-    assert.equal(clock.nextDeadline, 40, "a callback timer is an equal candidate for the earliest deadline");
+    assert.equal(clock.nextDeadline, origin + 40, "a callback timer is an equal candidate for the earliest deadline");
     assert.equal(clock.advanceToNext(), true);
     assert.equal(clock.now(), 40, "the step lands on the callback timer's deadline");
     assert.deepEqual(fired, ["timer at 40"], "and the step fires it rather than only settling delays");
@@ -1214,6 +1395,7 @@ describe("TestClock - callback timers", () => {
   test("a window past the platform ceiling is an ordinary entry on the virtual timeline, coming due at exactly the moment asked for", async () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const fired: string[] = [];
 
     // Each shape at one past the platform's ceiling, so the double is proven to need no chain of its own: a virtual timeline has no ceiling, and each entry comes
@@ -1222,7 +1404,7 @@ describe("TestClock - callback timers", () => {
 
     const waited = clock.delay(TIMER_DELAY_MAX_MS + 1);
 
-    assert.equal(clock.nextDeadline, TIMER_DELAY_MAX_MS + 1, "the entries come due at the window asked for");
+    assert.equal(clock.nextDeadline, origin + TIMER_DELAY_MAX_MS + 1, "the entries come due at the window asked for");
 
     clock.advance(TIMER_DELAY_MAX_MS);
 
@@ -1238,47 +1420,49 @@ describe("TestClock - callback timers", () => {
 
 describe("TestClock - infinite, NaN and negative-infinity spans", () => {
 
-  test("an infinite delay, one-shot and repeat leave pending, nextDeadline and advanceToNext empty, advance(Infinity) fires none, and requested holds each", async () => {
+  test("an infinite delay, one-shot and repeat leave pending, nextDeadline and advanceToNext empty, the longest finite advance fires none, and requested holds each",
+    async () => {
 
-    const clock = new TestClock();
-    const fired: string[] = [];
-    let settled = false;
+      const clock = new TestClock();
+      const fired: string[] = [];
+      let settled = false;
 
-    void clock.delay(Infinity).then((): void => {
+      void clock.delay(Infinity).then((): void => {
 
-      settled = true;
+        settled = true;
+      });
+
+      const oneShot = clock.schedule((): number => fired.push("one-shot"), Infinity);
+      const repeat = clock.schedule((): number => fired.push("repeat"), Infinity, { repeat: true });
+
+      // The counts are read before any step, so they show what the spans registered rather than what a step left behind.
+      assert.equal(clock.pending, 0, "no infinite span registers an entry");
+      assert.equal(clock.nextDeadline, null, "so the timeline has no deadline to answer");
+      assert.deepEqual(clock.requested, [ Infinity, Infinity, Infinity ], "while the ledger records each span as asked");
+      assert.equal(clock.advanceToNext(), false, "the step finds nothing to step to");
+      assert.equal(clock.now(), 0, "and moves no time");
+
+      // The longest step `advance` takes is the largest finite one, which carries the timeline past every finite deadline.
+      clock.advance(Number.MAX_VALUE);
+      await flushMicrotasks();
+
+      assert.deepEqual(fired, [], "even the longest finite advance fires neither timer");
+      assert.equal(settled, false, "or settles the delay");
+
+      oneShot[Symbol.dispose]();
+      oneShot[Symbol.dispose]();
+      repeat[Symbol.dispose]();
+      repeat[Symbol.dispose]();
+
+      assert.equal(clock.pending, 0, "disposing each handle twice finds nothing to remove");
     });
-
-    const oneShot = clock.schedule((): number => fired.push("one-shot"), Infinity);
-    const repeat = clock.schedule((): number => fired.push("repeat"), Infinity, { repeat: true });
-
-    // The counts are read before any step, because an infinite repeat on the timeline would come due again at every deadline it re-armed to and loop without end
-    // inside the advance below.
-    assert.equal(clock.pending, 0, "no infinite span registers an entry");
-    assert.equal(clock.nextDeadline, null, "so the timeline has no deadline to answer");
-    assert.deepEqual(clock.requested, [ Infinity, Infinity, Infinity ], "while the ledger records each span as asked");
-    assert.equal(clock.advanceToNext(), false, "the step finds nothing to step to");
-    assert.equal(clock.now(), 0, "and moves no time");
-
-    clock.advance(Infinity);
-    await flushMicrotasks();
-
-    assert.deepEqual(fired, [], "even an infinite advance fires neither timer");
-    assert.equal(settled, false, "or settles the delay");
-
-    oneShot[Symbol.dispose]();
-    oneShot[Symbol.dispose]();
-    repeat[Symbol.dispose]();
-    repeat[Symbol.dispose]();
-
-    assert.equal(clock.pending, 0, "disposing each handle twice finds nothing to remove");
-  });
 
   test("an infinite delay with a signal registers no entry in pending and rejects with the AbortError on abort, leaving a finite sibling in place", async () => {
 
     // A finite sibling sits on the timeline first, because the abort handler and the infinite handle's disposer each remove an entry that was never registered,
     // and a removal that did not find it must leave the sibling where it is.
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const controller = new AbortController();
 
     void clock.delay(100);
@@ -1287,7 +1471,7 @@ describe("TestClock - infinite, NaN and negative-infinity spans", () => {
     const handle = clock.schedule((): void => undefined, Infinity);
 
     assert.equal(clock.pending, 1, "only the finite sibling registers an entry");
-    assert.equal(clock.nextDeadline, 100, "so the sibling's deadline is the only one");
+    assert.equal(clock.nextDeadline, origin + 100, "so the sibling's deadline is the only one");
 
     controller.abort();
 
@@ -1303,12 +1487,13 @@ describe("TestClock - infinite, NaN and negative-infinity spans", () => {
 
     assert.equal(getEventListeners(controller.signal, "abort").length, 0, "the abort listener leaves with the abort");
     assert.equal(clock.pending, 1, "and neither the abort nor disposing the infinite handle twice removes the sibling");
-    assert.equal(clock.nextDeadline, 100, "which still comes due when asked");
+    assert.equal(clock.nextDeadline, origin + 100, "which still comes due when asked");
   });
 
   test("a NaN delay, one-shot and repeat come due one millisecond out, so nextDeadline, advanceToNext and the virtual time stay numeric for a later delay", async () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
     const fired: string[] = [];
     let nanSettled = false;
     let laterSettled = false;
@@ -1325,7 +1510,7 @@ describe("TestClock - infinite, NaN and negative-infinity spans", () => {
     const repeat = clock.schedule((): number => fired.push("repeat"), NaN, { repeat: true });
 
     assert.equal(clock.pending, 3, "each NaN span registers an entry");
-    assert.equal(clock.nextDeadline, 1, "coming due one millisecond out, as the platform fires a NaN timer");
+    assert.equal(clock.nextDeadline, origin + 1, "coming due one millisecond out, as the platform fires a NaN timer");
     assert.deepEqual(clock.requested, [ NaN, NaN, NaN ], "and the ledger records each span as asked");
     assert.equal(clock.advanceToNext(), true);
 
@@ -1435,6 +1620,26 @@ describe("armDeadline - a cancellable deadline on a clock's own timer", () => {
     assert.deepEqual(clock.requested, [500], "while the ledger keeps the span that was asked for");
   });
 
+  test("on the double it aborts at exactly its span whichever way the wall clock is set meanwhile", () => {
+
+    for(const step of [ -HOUR_MS, HOUR_MS ]) {
+
+      const clock = new TestClock(PRESENT_DAY_EPOCH_MS);
+
+      using deadline = armDeadline(500, { clock });
+
+      clock.stepWall(step);
+      clock.advance(499);
+
+      assert.equal(deadline.signal.aborted, false, "a millisecond short of its span the deadline is live, the wall clock stepped by " + step.toString());
+
+      clock.advance(1);
+
+      assert.equal(deadline.signal.aborted, true, "and at its span it aborts, the wall clock stepped by " + step.toString());
+      assertTimeoutReason(deadline.signal.reason, "the deadline armed before a wall step");
+    }
+  });
+
   test("disposing it after it fires, and disposing it again, change nothing", async () => {
 
     const clock = new TestClock();
@@ -1468,6 +1673,7 @@ describe("armDeadline - a cancellable deadline on a clock's own timer", () => {
   test("a deadline and a delay share one timeline, so each step settles the entry that is next", async () => {
 
     const clock = new TestClock();
+    const origin = clock.monotonic();
 
     using deadline = armDeadline(500, { clock });
 
@@ -1478,7 +1684,7 @@ describe("armDeadline - a cancellable deadline on a clock's own timer", () => {
       resolved = true;
     });
 
-    assert.equal(clock.nextDeadline, 300, "the delay comes due first");
+    assert.equal(clock.nextDeadline, origin + 300, "the delay comes due first");
     assert.equal(clock.advanceToNext(), true, "the first step lands on it");
 
     await waited;
@@ -1534,12 +1740,13 @@ describe("armDeadline - a cancellable deadline on a clock's own timer", () => {
 
     // A virtual timeline has no ceiling, so the double needs no chain: the deadline is the one entry its schedule call registers, at the span asked for.
     const clock = new TestClock();
+    const origin = clock.monotonic();
 
     using deadline = armDeadline(TIMER_DELAY_MAX_MS + 1, { clock });
 
     assert.deepEqual(clock.requested, [TIMER_DELAY_MAX_MS + 1], "the ledger records the full span");
     assert.equal(clock.pending, 1, "as one entry");
-    assert.equal(clock.nextDeadline, TIMER_DELAY_MAX_MS + 1, "coming due at the span asked for");
+    assert.equal(clock.nextDeadline, origin + TIMER_DELAY_MAX_MS + 1, "coming due at the span asked for");
 
     clock.advance(TIMER_DELAY_MAX_MS);
 

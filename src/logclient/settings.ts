@@ -63,16 +63,16 @@ export const DOWNLOAD_STALL_MS = 30000;
 // one-shot exits promptly after its seed has drained.
 export const SEED_QUIESCENCE_MS = 250;
 
-// The settle floor, in milliseconds, before a seed-served one-shot window may terminate, measured from the snapshot horizon captured at channel entry. The ~500-line seed
-// arrives as a fast burst, but a momentary intra-burst stall shorter than this floor must not be mistaken for the end of the burst and truncate the window. Holding the
-// quiescence terminator off until the floor has passed guarantees the whole seed burst is given time to arrive before the one-shot can end, so a quiet log terminates at
-// roughly this floor rather than at the much later hard cap.
+// The settle floor, in milliseconds, before a seed-served one-shot window may terminate, measured on the monotonic clock from the seed window's start, which the
+// channel reads at entry, so a wall-clock step cannot move it. The ~500-line seed arrives as a fast burst, but a momentary intra-burst stall shorter than this floor
+// must not be mistaken for the end of the burst and truncate the window. Holding the quiescence terminator off until the floor has passed guarantees the whole seed
+// burst is given time to arrive before the one-shot can end, so a quiet log terminates at roughly this floor rather than at the much later hard cap.
 export const SEED_SETTLE_MS = 1000;
 
-// The hard cap, in milliseconds, on a seed-served one-shot window, measured from the snapshot horizon. A perpetually-chatty log keeps producing source lines, which keeps
-// re-arming the quiescence terminator indefinitely, so this cap guarantees the one-shot terminates regardless. Because the seed burst is fast (the recent tail, not the
-// multi-second whole-file download), the cap is comfortably longer than any legitimate seed burst and so never truncates one - it bounds only the busy-log case where
-// post-horizon live lines (filtered out of the window) would otherwise keep the channel open forever.
+// The hard cap, in milliseconds, on a seed-served one-shot window, measured on the monotonic clock from the seed window's start. A perpetually-chatty log keeps
+// producing source lines, which keeps re-arming the quiescence terminator indefinitely, so this cap guarantees the one-shot terminates regardless. Because the seed
+// burst is fast (the recent tail, not the multi-second whole-file download), the cap is comfortably longer than any legitimate seed burst and so never truncates one -
+// it bounds only the busy-log case where post-horizon live lines (filtered out of the window) would otherwise keep the channel open forever.
 export const SEED_WINDOW_MAX_MS = 5000;
 
 // The maximum number of leading, non-entry lines the seed gate will drop before it gives up and admits the stream unconditionally. The server seeds a live tail from a

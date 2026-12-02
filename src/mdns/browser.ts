@@ -25,6 +25,12 @@
  * {@link MdnsBrowser.settled} lives here although the promise serves the consumer of the discovery surface: a second clock timer up there would cost what this
  * design refuses. An entry whose subject has been rescheduled is skipped by its generation rather than removed, so the heap never needs a delete.
  *
+ * The timeline runs on the monotonic clock: every deadline, each cached record's arrival and expiry, and the holds are `clock.monotonic()` readings, and the one
+ * timer is armed for the difference between the nearest deadline and the reading taken as it is armed. The platform's timer counts on that same clock, so the
+ * timer and the deadline it was armed for never disagree, and a step of the wall clock - the network time sync after a host boots, or an operator setting the
+ * time - neither expires a cached record whose lifetime the step exceeds nor freezes the schedule for the size of a backward step. The cost is accepted by
+ * design: on a host whose monotonic clock stops while the host is suspended, a record cached before a suspend outlives it by whatever remained of its lifetime.
+ *
  * **One synchronous sink.** The browser's consumer is the discovery surface alone, and it is handed each transition as the browser derives it. That is what
  * makes {@link MdnsBrowser.services} a live reading of what the network has said rather than a view of what some consumer's loop has reached, and it leaves
  * asynchrony to exactly one place: the stream the plugin iterates.
@@ -899,7 +905,7 @@ export class MdnsBrowser implements MdnsBrowserLike {
       return;
     }
 
-    const now = this.#clock.now();
+    const now = this.#clock.monotonic();
 
     entry.listening = true;
     entry.socket.setMulticastTTL(MDNS_MULTICAST_TTL);
@@ -937,7 +943,7 @@ export class MdnsBrowser implements MdnsBrowserLike {
 
     this.#timer?.[Symbol.dispose]();
     this.#armedAt = next.at;
-    this.#timer = this.#clock.schedule(() => this.#fire(), Math.max(0, Math.ceil(next.at - this.#clock.now())));
+    this.#timer = this.#clock.schedule(() => this.#fire(), Math.max(0, Math.ceil(next.at - this.#clock.monotonic())));
   }
 
   /* Run everything that has come due, then reconcile once over every instance those entries touched and re-arm. Reconciling once per fire rather than once per
@@ -949,7 +955,7 @@ export class MdnsBrowser implements MdnsBrowserLike {
     this.#timer = undefined;
     this.#armedAt = null;
 
-    const now = this.#clock.now();
+    const now = this.#clock.monotonic();
     const touched = new Set<string>();
 
     for(let next = this.#timeline.peek(); (next !== undefined) && (next.at <= now); next = this.#timeline.peek()) {
@@ -1080,7 +1086,7 @@ export class MdnsBrowser implements MdnsBrowserLike {
       return;
     }
 
-    const packets = this.#browsePackets(this.#clock.now());
+    const packets = this.#browsePackets(this.#clock.monotonic());
 
     for(const { entry, links } of refreshed) {
 
@@ -1300,7 +1306,7 @@ export class MdnsBrowser implements MdnsBrowserLike {
       return;
     }
 
-    const now = this.#clock.now();
+    const now = this.#clock.monotonic();
     const touched = new Set<string>();
     const sections = [ message.answers, message.authorities, message.additionals ];
 
@@ -1580,7 +1586,7 @@ export class MdnsBrowser implements MdnsBrowserLike {
   #reconcile(touched: ReadonlySet<string>): void {
 
     const instances = this.#instanceKeys();
-    const now = this.#clock.now();
+    const now = this.#clock.monotonic();
 
     for(const key of touched) {
 

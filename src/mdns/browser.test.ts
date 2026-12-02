@@ -1,9 +1,9 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * mdns/browser.test.ts: Unit tests for the mDNS browser - the querying cadence and its spreads, known-answer suppression, what a response does to the cache,
- * the goodbye and cache-flush holds, per-record maintenance, active resolution, group membership across changing interfaces, and the lifecycle. Every row
- * drives one browser over a socket double on a virtual timeline, so what is asserted is what the browser put on the wire and what it derived from what came
- * back, never what a network happened to do.
+ * the goodbye and cache-flush holds, per-record maintenance, active resolution, group membership across changing interfaces, a wall-clock step that moves nothing
+ * on the timeline, and the lifecycle. Every row drives one browser over a socket double on a virtual timeline, so what is asserted is what the browser put on the
+ * wire and what it derived from what came back, never what a network happened to do.
  */
 import { DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT, dnsNameKey, encodeDnsMessage, formatDnsName, parseDnsMessage,
   txtEntries } from "./message.ts";
@@ -27,6 +27,9 @@ const SERVICE_NAME = [ "_esphomelib", "_tcp", "local" ];
 
 // Where a multicast query goes.
 const GROUP = "224.0.0.251";
+
+// An hour in milliseconds, the size of the wall step each wall-clock row takes.
+const HOUR_MS = 3600000;
 
 // Construction options that reach no network, for the rows that build a browser themselves rather than through the rig.
 function baseOptions(overrides: Partial<MdnsBrowserOptions> = {}): MdnsBrowserOptions {
@@ -167,7 +170,7 @@ function asksFor(datagram: Buffer, type: number): boolean {
 }
 
 /* Walk the clock deadline by deadline up to a moment, answering the time of each datagram that matched. A row reads this where the deadlines it cares about are
- * interleaved with others - a browse cadence running underneath a resolution ladder, a maintenance checkpoint landing between two queries. The moment and every
+ * interleaved with others - a browse cadence running underneath a resolution ladder, a maintenance checkpoint landing between queries. The moment and every
  * time answered are milliseconds since the rig was built, measured on the monotonic clock, so a wall step a row takes moves none of them.
  */
 function sendTimesUntil(rig: TestBrowserRig, until: number, matches: (datagram: Buffer) => boolean): number[] {
@@ -1268,6 +1271,57 @@ describe("MdnsBrowser - interfaces", () => {
     assert.deepEqual(sentAt(rig, socket, 1020, "the query after the link went away").map((send) => send.interfaceAddress), ["::%en0"]);
     assert.deepEqual(socket.memberships, [ "::%en0", "::%en1" ]);
   });
+});
+
+describe("MdnsBrowser - the wall clock", () => {
+
+  for(const [ label, step ] of [ [ "B43", HOUR_MS ], [ "B44", -HOUR_MS ] ] as const) {
+
+    test(label + ": a wall clock set " + ((step > 0) ? "forward" : "back") + " an hour, more than a cached record has left to live, moves none of its checkpoints " +
+      "or its expiry, the next browse, or the interface poll", async () => {
+
+      let addresses: readonly string[] = ["192.0.2.1"];
+      const rig = await makeBrowser({ interfaces: (): NodeJS.Dict<NetworkInterfaceInfo[]> => fixedInterfaces({ ipv4: addresses })() });
+
+      // The first browse goes out, and then an instance arrives whose SRV and PTR each have far less lifetime than the step is long.
+      assert.equal(sentAt(rig, rig.socket, 20, "the first browse").length, 1);
+      sentUntil(rig, rig.socket, 100);
+      deliver(rig.socket, advertisementAged({ addressTtl: 4500, ptrTtl: 29, srvTtl: 10 }));
+      assert.deepEqual(rig.events.map((event) => event.kind), ["found"]);
+
+      rig.clock.stepWall(step);
+
+      // The next browse goes out at its own moment, through the first timer fire after the step, and alone.
+      const browse = sentAt(rig, rig.socket, 1020, "the next browse");
+
+      assert.equal(browse.length, 1, "the fire after the step sends the next browse and nothing else");
+      assert.equal(isBrowseQuery(expectAt(browse, 0, "the next browse").datagram), true);
+
+      // The SRV is asked for at each checkpoint of its own lifetime and expires at the end of it, which loses the service and starts a resolution from there.
+      assert.deepEqual(sendTimesUntil(rig, 9600, (datagram) => asksFor(datagram, DNS_TYPE_SRV)), [ 8100, 8600, 9100, 9600 ]);
+      sentUntil(rig, rig.socket, 10099);
+      assert.deepEqual(rig.events.map((event) => event.kind), ["found"], "the service stands until its SRV's lifetime ends");
+      sentUntil(rig, rig.socket, 10100);
+      assert.deepEqual(rig.events.map((event) => event.kind), [ "found", "lost" ], "and is lost when it ends");
+
+      const attempt = sentAt(rig, rig.socket, 10120, "the first resolution attempt after the loss");
+
+      assert.equal(asksFor(expectAt(attempt, 0, "the first resolution attempt").datagram, DNS_TYPE_SRV), true);
+
+      /* A link that appears between the ladder's attempts is joined by the interface poll at the poll's own moment, which asks the browsing question there. By then
+       * the PTR has less than half its lifetime left, so it is left out of the question's known answers (RFC 6762 section 7.1).
+       */
+      sentUntil(rig, rig.socket, 14000);
+      addresses = [ "192.0.2.1", "192.0.2.3" ];
+
+      const joined = sentAt(rig, rig.socket, 15000, "the interface poll");
+      const question = expectAt(joined, 0, "the question the new link hears").datagram;
+
+      assert.deepEqual(joined.map((send) => send.interfaceAddress), ["192.0.2.3"], "the poll joins the new link at its own moment");
+      assert.equal(isBrowseQuery(question), true);
+      assert.equal(expectMessage(question, "the poll's browsing question").answers.length, 0, "a PTR past half its lifetime is no known answer");
+    });
+  }
 });
 
 describe("MdnsBrowser - both families", () => {

@@ -107,14 +107,14 @@ interface Hedge {
 }
 
 // What the hedged seed gate works over: the buffer it fills oldest-first, the verdict it asks of each line (`null` when coverage is ruled out from the start), the
-// channel's hedge, the snapshot horizon its seed-only phase is bounded from, and the channel's single live iterator.
+// channel's hedge, the channel's single live iterator, and the seed window's monotonic start, which its seed-only phase is bounded from.
 interface HedgedSeedGate {
 
   readonly buffered: LogRecord[];
   readonly decide: Nullable<(record: LogRecord) => SeedVerdict>;
   readonly hedge: Hedge;
-  readonly horizonNow: number;
   readonly liveIterator: AsyncIterator<string>;
+  readonly seedStart: number;
 }
 
 // Where the hedged seed gate leaves its channel: the source that serves, whether the socket ended during the gate, and the pull outstanding when the gate decided.
@@ -451,7 +451,9 @@ export class HomebridgeLogClient implements AsyncDisposable {
   // so no line is lost or double-counted.
   async *#recent(quantity: LogQuantity, follow: boolean, callSignal: AbortSignal): AsyncGenerator<LogRecord> {
 
-    const horizonNow = this.#clock.now();
+    // The seed window's start, which the settle floor, the hard cap and the gate's deadline are measured from. It is a monotonic reading, so a wall-clock step
+    // while the channel waits neither ends the window early nor holds it past its cap.
+    const seedStart = this.#clock.monotonic();
     const socket = this.#createSocket(callSignal);
 
     try {
@@ -469,7 +471,7 @@ export class HomebridgeLogClient implements AsyncDisposable {
         ((buffered.length === 1) ? " line is" : " lines are") + " available from the live stream, and the whole-file download that would serve more failed";
 
       const hedge = this.#startHedge(quantity, callSignal);
-      const gate = await this.#awaitDownload(this.#hedgedSeedGate({ buffered, decide, hedge, horizonNow, liveIterator }), callSignal, shortfall);
+      const gate = await this.#awaitDownload(this.#hedgedSeedGate({ buffered, decide, hedge, liveIterator, seedStart }), callSignal, shortfall);
       let { liveDone, pendingNext } = gate;
 
       if(gate.served === "seed") {
@@ -480,7 +482,7 @@ export class HomebridgeLogClient implements AsyncDisposable {
 
         {
 
-          using burst = this.#watchSeedBurst(horizonNow, callSignal, (): void => burstEnded.resolve("ended"));
+          using burst = this.#watchSeedBurst(seedStart, callSignal, (): void => burstEnded.resolve("ended"));
 
           for(;;) {
 
@@ -546,21 +548,23 @@ export class HomebridgeLogClient implements AsyncDisposable {
     }
   }
 
-  // Windowed channel implementation - the hedged-seed time-bounded query. Connects the socket, captures the one-shot snapshot horizon, and wraps the merged record stream
-  // in the engine-owned `timeWindow` transform so the whole output is filtered to `[since, until]` in one pass (the carry-forward survives the seed -> live and
-  // the stitch -> live boundaries). The raw merged stream - the hedge, the strict-coverage gate, the seed-served-vs-download decision, and the clock-driven one-shot
-  // termination - is produced by `#windowRecords`; this wrapper owns only the socket lifetime and the time-window upper bound. `effectiveUntil` fills a null `until` with
-  // the snapshot horizon for a one-shot (so a bare `--since` is bounded at "now") but leaves an explicit `until` and a `follow` window's `until` untouched, so a future
-  // `--until` is never narrowed into emptiness.
+  // Windowed channel implementation - the hedged-seed time-bounded query. Connects the socket, captures the one-shot snapshot horizon and the seed window's monotonic
+  // start beside it, and wraps the merged record stream in the engine-owned `timeWindow` transform so the whole output is filtered to `[since, until]` in one pass (the
+  // carry-forward survives the seed -> live and the stitch -> live boundaries). The raw merged stream - the hedge, the strict-coverage gate, the seed-served-vs-download
+  // decision, and the clock-driven one-shot termination - is produced by `#windowRecords`; this wrapper owns only the socket lifetime and the time-window upper bound.
+  // `effectiveUntil` fills a null `until` with the snapshot horizon for a one-shot (so a bare `--since` is bounded at "now") but leaves an explicit `until` and a
+  // `follow` window's `until` untouched, so a future `--until` is never narrowed into emptiness. The horizon is a wall reading, because log lines carry wall-clock
+  // timestamps it is compared against, while the seed window is elapsed time and so starts from a monotonic reading a wall-clock step cannot move.
   async *#window(request: WindowRequest, callSignal: AbortSignal): AsyncGenerator<LogRecord> {
 
     const horizonNow = this.#clock.now();
+    const seedStart = this.#clock.monotonic();
     const effectiveUntil = request.follow ? request.until : (request.until ?? horizonNow);
     const socket = this.#createSocket(callSignal);
 
     try {
 
-      yield* timeWindow(this.#windowRecords(request, horizonNow, socket, callSignal), { since: request.since, until: effectiveUntil });
+      yield* timeWindow(this.#windowRecords(request, seedStart, socket, callSignal), { since: request.since, until: effectiveUntil });
     } finally {
 
       // Dispose the per-call socket on every exit path. `#windowRecords` has already disposed its own timers in its own finally by the time this runs, so no timer
@@ -571,7 +575,7 @@ export class HomebridgeLogClient implements AsyncDisposable {
 
   // The raw (pre-time-window) record stream for the windowed channel: the window's coverage verdict handed to the hedged seed gate, then the seed-served or
   // download-served branch, with the burst watch as a one-shot's terminator. `socket` is owned by `#window`.
-  async *#windowRecords(request: WindowRequest, horizonNow: number, socket: LogSocketLike, callSignal: AbortSignal): AsyncGenerator<LogRecord> {
+  async *#windowRecords(request: WindowRequest, seedStart: number, socket: LogSocketLike, callSignal: AbortSignal): AsyncGenerator<LogRecord> {
 
     const { follow, since } = request;
 
@@ -608,14 +612,14 @@ export class HomebridgeLogClient implements AsyncDisposable {
     };
 
     const hedge = this.#startHedge("all", callSignal);
-    const gate = await this.#awaitDownload(this.#hedgedSeedGate({ buffered: bufferedSeed, decide, hedge, horizonNow, liveIterator }), callSignal, shortfall);
+    const gate = await this.#awaitDownload(this.#hedgedSeedGate({ buffered: bufferedSeed, decide, hedge, liveIterator, seedStart }), callSignal, shortfall);
 
     if(gate.served === "seed") {
 
       // Seed-covered: serve the window from the socket - the buffered seed, then continue live from the SAME iterator. CONCATENATE; never `stitchLive` (there is a
       // single source with no overlap, so a stitch would manufacture a spurious gap). A one-shot arms the burst watch as its terminator, ending the channel by
       // aborting the socket so the live pull resolves `done`; a `follow` window arms none and runs until the socket ends or the call is torn down.
-      using terminator = follow ? undefined : this.#watchSeedBurst(horizonNow, callSignal, (): void => socket.abort(new HbpuAbortError("timeout")));
+      using terminator = follow ? undefined : this.#watchSeedBurst(seedStart, callSignal, (): void => socket.abort(new HbpuAbortError("timeout")));
 
       for(const record of bufferedSeed) {
 
@@ -710,7 +714,7 @@ export class HomebridgeLogClient implements AsyncDisposable {
   // download that completes first is authoritative, so the download serves. One that fails while coverage is still open hands off to the bounded seed-only phase,
   // since the seed may yet cover; one that fails once coverage is ruled out surfaces its error, because then neither source can serve. The socket ending first leaves
   // the download to serve. One in-flight `next()` is carried across the gate, so the pull outstanding when it decides is never discarded.
-  async #hedgedSeedGate({ buffered, decide, hedge, horizonNow, liveIterator }: HedgedSeedGate): Promise<HedgedSeedGateResult> {
+  async #hedgedSeedGate({ buffered, decide, hedge, liveIterator, seedStart }: HedgedSeedGate): Promise<HedgedSeedGateResult> {
 
     // The verdict still to be reached: it drops to `null` once a line rules coverage out, and starts there for a request the seed can never cover.
     let verdictFor = decide;
@@ -736,7 +740,7 @@ export class HomebridgeLogClient implements AsyncDisposable {
         }
 
         // eslint-disable-next-line no-await-in-loop
-        const phase = await this.#seedOnlyPhase({ buffered, decide: verdictFor, horizonNow, latchedError: winner.error, liveIterator, pendingNext });
+        const phase = await this.#seedOnlyPhase({ buffered, decide: verdictFor, latchedError: winner.error, liveIterator, pendingNext, seedStart });
 
         return { liveDone: false, pendingNext: phase.pendingNext, served: "seed" };
       }
@@ -781,20 +785,20 @@ export class HomebridgeLogClient implements AsyncDisposable {
 
   // The seed-only phase of the hedged gate, reached ONLY after the download has failed while coverage was still open: the socket's stream is now the sole hope, so
   // await the SAME outstanding pull alone (the settled outcome leaves the race, since a single-consumer iterator forbids a second concurrent `next()`), bounded by a
-  // deadline at the hard cap past the snapshot horizon. A line `decide` finds covering serves from the seed, returning the carried pull; a line it rules out, the
-  // deadline firing, or the socket ending all THROW the latched error, so a seed that never covers cannot hang against a dead download. Every line short of a ruling-out
-  // verdict is buffered, the covering one among them.
-  async #seedOnlyPhase(state: { buffered: LogRecord[]; decide: (record: LogRecord) => SeedVerdict; horizonNow: number; latchedError: unknown;
-    liveIterator: AsyncIterator<string>; pendingNext: Promise<IteratorResult<string>>; }): Promise<{ pendingNext: Promise<IteratorResult<string>> }> {
+  // deadline at the hard cap past the seed window's monotonic start. A line `decide` finds covering serves from the seed, returning the carried pull; a line it rules
+  // out, the deadline firing, or the socket ending all THROW the latched error, so a seed that never covers cannot hang against a dead download. Every line short of a
+  // ruling-out verdict is buffered, the covering one among them.
+  async #seedOnlyPhase(state: { buffered: LogRecord[]; decide: (record: LogRecord) => SeedVerdict; latchedError: unknown; liveIterator: AsyncIterator<string>;
+    pendingNext: Promise<IteratorResult<string>>; seedStart: number; }): Promise<{ pendingNext: Promise<IteratorResult<string>> }> {
 
-    const { buffered, decide, horizonNow, latchedError, liveIterator } = state;
+    const { buffered, decide, latchedError, liveIterator, seedStart } = state;
 
     // Continue with the outstanding pull the gate left in flight; re-issue locally as the scan advances.
     let pendingNext = state.pendingNext;
 
-    // The deadline: bound the seed-only wait to the hard cap, measured from the snapshot horizon, so a never-arriving covering line cannot hang.
+    // The deadline: bound the seed-only wait to the hard cap, measured from the seed window's monotonic start, so a never-arriving covering line cannot hang.
     const deadline: PromiseWithResolvers<"deadline"> = Promise.withResolvers();
-    const deadlineTimer = this.#scheduleAtHardCap(horizonNow, (): void => deadline.resolve("deadline"));
+    const deadlineTimer = this.#scheduleAtHardCap(seedStart, (): void => deadline.resolve("deadline"));
 
     try {
 
@@ -845,10 +849,10 @@ export class HomebridgeLogClient implements AsyncDisposable {
   }
 
   // Watch for the end of the socket's opening burst - its seed, and any live lines arriving with it - on the client's clock: a full quiescence gap with no new line
-  // once the settle floor has passed, or the hard cap, whichever comes first. The floor keeps an intra-burst stall shorter than it from being mistaken for the end of
-  // the burst, and the cap keeps a perpetually-chatty log from holding the watch open forever. `onEnd` runs once, when the burst ends. The returned watch is re-armed
-  // on every source line and disposed with its channel, so no timer outlives the channel.
-  #watchSeedBurst(horizonNow: number, signal: AbortSignal, onEnd: () => void): { readonly arm: () => void } & Disposable {
+  // once the settle floor has passed, or the hard cap, whichever comes first, each measured on the monotonic clock from the seed window's start. The floor keeps an
+  // intra-burst stall shorter than it from being mistaken for the end of the burst, and the cap keeps a perpetually-chatty log from holding the watch open forever.
+  // `onEnd` runs once, when the burst ends. The returned watch is re-armed on every source line and disposed with its channel, so no timer outlives the channel.
+  #watchSeedBurst(seedStart: number, signal: AbortSignal, onEnd: () => void): { readonly arm: () => void } & Disposable {
 
     // Whichever ending comes first - the quiet gap past the floor, or the cap - releases the watch's timers before running `onEnd`, so the burst ends exactly once.
     const end = (): void => {
@@ -860,7 +864,7 @@ export class HomebridgeLogClient implements AsyncDisposable {
     const watchdog: Watchdog = new Watchdog({ clock: this.#clock, onFire: (): void => {
 
       // Short of the settle floor, a quiet gap is not yet the end of the burst, so keep watching.
-      if(this.#clock.now() < (horizonNow + SEED_SETTLE_MS)) {
+      if(this.#clock.monotonic() < (seedStart + SEED_SETTLE_MS)) {
 
         watchdog.arm();
 
@@ -870,7 +874,7 @@ export class HomebridgeLogClient implements AsyncDisposable {
       end();
     }, signal, timeoutMs: SEED_QUIESCENCE_MS });
 
-    const capTimer = this.#scheduleAtHardCap(horizonNow, end);
+    const capTimer = this.#scheduleAtHardCap(seedStart, end);
 
     const watch = {
 
@@ -887,12 +891,12 @@ export class HomebridgeLogClient implements AsyncDisposable {
     return watch;
   }
 
-  // Arm `callback` at the hard cap: SEED_WINDOW_MAX_MS past the snapshot horizon, clamped at zero so a horizon already that old fires immediately rather than
-  // reaching backward. Every caller that needs this deadline - the seed-served one-shot's cap and the Phase 2 gate among them - goes through here, so the arithmetic
-  // and the clock it reads have one home and no caller's deadline can drift from another's.
-  #scheduleAtHardCap(horizonNow: number, callback: () => void): Disposable {
+  // Arm `callback` at the hard cap: SEED_WINDOW_MAX_MS past the seed window's monotonic start, clamped at zero so a start already that old fires immediately rather
+  // than reaching backward. Every caller that needs this deadline - the seed-served one-shot's cap and the Phase 2 gate among them - goes through here, so the
+  // arithmetic and the clock it reads have one home and no caller's deadline can drift from another's.
+  #scheduleAtHardCap(seedStart: number, callback: () => void): Disposable {
 
-    return this.#clock.schedule(callback, Math.max(0, (horizonNow + SEED_WINDOW_MAX_MS) - this.#clock.now()));
+    return this.#clock.schedule(callback, Math.max(0, (seedStart + SEED_WINDOW_MAX_MS) - this.#clock.monotonic()));
   }
 
   // Buffer a resolved line's record into `buffer` (oldest-first) and issue the next pull, returning the in-flight `next()`. The single primitive every buffering loop

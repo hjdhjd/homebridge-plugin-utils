@@ -1249,3 +1249,124 @@ describe("HomebridgeLogClient - most recent lines from the seed", () => {
     await assert.rejects(collected, (error: unknown) => error === reason);
   });
 });
+
+// An hour in milliseconds, the size of the wall step each seed-window row below takes.
+const HOUR_MS = 3600000;
+
+describe("HomebridgeLogClient - seed windows across a wall-clock step", () => {
+
+  test("a busy seed-covers one-shot whose wall clock is set back before its burst watch arms still ends at the hard cap", async () => {
+
+    const clock = new TestClock(WINDOW_HORIZON);
+    const socket = new ScriptedSocket();
+    const download = windowFetch({ mode: "open" });
+
+    await using client = windowClient(download.fetch, socket, clock);
+
+    const collected = collect(client.tail({ follow: false, mode: "window", since: epochAt(11, 0), until: null }));
+
+    // The channel has read its seed window's start once the speculative download is under way. The wall clock is set back an hour, and only then does the seed
+    // arrive and cover the window, so the burst watch arms its hard cap after the step.
+    await settleUntil(() => download.downloadStarted(), { description: "the speculative download to start" });
+    clock.stepWall(-HOUR_MS);
+    socket.feed(line(10, 0, "pre"));
+    socket.feed(line(11, 30, "in-window"));
+    await settle(10);
+
+    // Post-horizon lines closer together than the quiescence interval keep the burst open, so only the hard cap can end it.
+    for(let elapsed = 0; elapsed < (SEED_WINDOW_MAX_MS - 200); elapsed += 200) {
+
+      socket.feed(line(12, 30, "post-horizon"));
+
+      // eslint-disable-next-line no-await-in-loop
+      await settle(2);
+
+      clock.advance(200);
+    }
+
+    socket.feed(line(12, 30, "post-horizon"));
+    await settle(2);
+    clock.advance(199);
+    await settle(5);
+
+    assert.equal(socket.aborted, false, "a millisecond short of the hard cap the burst is still open");
+
+    clock.advance(1);
+    await settle(5);
+
+    assert.equal(socket.aborted, true, "and at the hard cap it ends, however far the wall clock was set back");
+    assert.deepEqual((await collected).map((record) => record.message), ["in-window"], "the one-shot serves its window and nothing past the horizon");
+  });
+
+  test("a wall clock set forward before a quiet gap inside the settle floor does not end a seed-covers one-shot early, and its until bound stays the call's wall horizon",
+    async () => {
+
+      const clock = new TestClock(WINDOW_HORIZON);
+      const socket = new ScriptedSocket([ line(10, 0, "pre"), line(11, 30, "in-window") ]);
+      const download = windowFetch({ mode: "open" });
+
+      await using client = windowClient(download.fetch, socket, clock);
+
+      const collected = collect(client.tail({ follow: false, mode: "window", since: epochAt(11, 0), until: null }));
+
+      // Let the seed cover the window and the burst watch arm, then set the wall clock an hour forward and leave the log quiet for a gap inside the settle floor.
+      await settle(10);
+      clock.stepWall(HOUR_MS);
+      clock.advance(600);
+
+      // A late in-window line, and one stamped after the call's noon horizon though before the wall reading the step left, which the window's bound filters out.
+      socket.feed(line(11, 50, "late-in-window"));
+      socket.feed(line(12, 30, "past-the-horizon"));
+      await settle(5);
+      clock.advance(SEED_SETTLE_MS + 500);
+      await settle(5);
+
+      assert.equal(socket.aborted, true, "the burst ends once the settle floor has passed and the log has gone quiet");
+      assert.deepEqual((await collected).map((record) => record.message), [ "in-window", "late-in-window" ],
+        "the gap inside the floor ends nothing, and the until bound is the wall reading at the call rather than after the step");
+    });
+
+  test("a count's seed-only phase whose wall clock is set back before its deadline arms still surfaces the download's error at the hard cap", async () => {
+
+    const clock = new TestClock(WINDOW_HORIZON);
+    const seed = [ line(11, 1, "first"), line(11, 2, "second") ];
+    const socket = new ScriptedSocket(seed);
+    const failure: PromiseWithResolvers<void> = Promise.withResolvers();
+    const download = windowFetch({ gate: failure.promise, mode: "reject" });
+
+    await using client = windowClient(download.fetch, socket, clock);
+
+    let surfaced = false;
+
+    // The seed holds fewer lines than asked and the socket stays open, so once the download fails only the seed-only phase's deadline can end the request.
+    const rejection = assert.rejects(collect(client.tail({ mode: "history", quantity: seed.length + 1 })), (error: unknown) => {
+
+      assert.ok(error instanceof Error);
+      assert.ok(error.cause instanceof Error);
+      assert.match(error.cause.message, /no log file/i, "the download's own error must be carried as the cause");
+
+      return true;
+    }).then((): void => {
+
+      surfaced = true;
+    });
+
+    // The channel has read its seed window's start once the download is under way. The wall clock is set back an hour, and only then does the download fail, so
+    // the seed-only phase arms its deadline after the step.
+    await settleUntil(() => download.downloadStarted(), { description: "the speculative download to start" });
+    clock.stepWall(-HOUR_MS);
+    failure.resolve();
+    await settle(10);
+    clock.advance(SEED_WINDOW_MAX_MS - 1);
+    await settle(5);
+
+    assert.equal(surfaced, false, "a millisecond short of the hard cap the seed-only phase is still waiting");
+
+    clock.advance(1);
+    await settle(5);
+
+    assert.equal(surfaced, true, "and at the hard cap it surfaces the download's error, however far the wall clock was set back");
+
+    await rejection;
+  });
+});

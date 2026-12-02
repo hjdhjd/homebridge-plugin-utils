@@ -375,7 +375,8 @@ export function openTestSession(name = "Plugin") {
  *                                     throw from the predicate propagates verbatim - that's a real test-author error worth surfacing immediately, not a polling
  *                                     condition we should swallow and retry.
  * @param {Object} [options]
- * @param {number} [options.timeout=1000] - Wall-clock timeout in milliseconds. Failures throw after this elapses.
+ * @param {number} [options.timeout=1000] - Timeout in milliseconds, measured on the monotonic clock through `performance.now()` so a mocked or stepped wall
+ *                                          clock neither ends the wait early nor holds it past its bound. Failures throw after this elapses.
  * @param {string} [options.message] - Optional context for the failure message, describing what the test was waiting on.
  * @returns {Promise<unknown>} Resolves with the predicate's truthy return value.
  * @throws {Error} When the predicate has not become truthy within `timeout` milliseconds, or when the predicate itself throws (the predicate's error propagates).
@@ -391,11 +392,11 @@ export async function waitFor(predicate, { timeout = 1000, message } = {}) {
     return result;
   }
 
-  const start = Date.now();
+  const start = performance.now();
 
   while(!result) {
 
-    if((Date.now() - start) > timeout) {
+    if((performance.now() - start) > timeout) {
 
       throw new Error("waitFor: " + (message ?? "predicate did not become truthy") + " within " + timeout + "ms");
     }

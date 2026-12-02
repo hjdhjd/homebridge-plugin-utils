@@ -1368,11 +1368,11 @@ describe("webUiFeatureOptions.hide", () => {
     // hide() now flushes; the flush drain commits via the never-settling updatePluginConfig. Time the awaited hide(): it must resolve near the teardown cap (2000ms),
     // NOT hang indefinitely. We allow generous headroom over the 2000ms cap for the debounce + scheduling, while staying well under the 15s test timeout that a true
     // hang would hit.
-    const startedAt = Date.now();
+    const startedAt = performance.now();
 
     await orchestrator.hide();
 
-    const elapsed = Date.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
 
     assert.ok(elapsed < 5000, "hide() must resolve via the teardown cap rather than hanging on the stalled host write");
 

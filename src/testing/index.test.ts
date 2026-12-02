@@ -414,6 +414,29 @@ describe("waitUntil", () => {
     await assert.rejects(async () => waitUntil(() => false, { description: "a condition that never holds", pollMs: 1, timeoutMs: 20 }),
       { message: "waitUntil: a condition that never holds did not hold within 20 ms." });
   });
+
+  test("measures its deadline on the monotonic clock, so a wall clock stepped forward on every read ends the wait no earlier than its bound", async (t) => {
+
+    // Only `Date` is mocked, so the polls sleep on the real timers while the predicate sets the wall clock an hour forward each time it is read. A deadline measured
+    // on the wall clock would pass at the first read and reject at once, and the real time the row measures alongside is what tells the two apart.
+    t.mock.timers.enable({ apis: ["Date"], now: 0 });
+
+    const timeoutMs = 50;
+    const startedAt = performance.now();
+    let reads = 0;
+
+    await assert.rejects(async () => waitUntil(() => {
+
+      reads++;
+      t.mock.timers.setTime(reads * 3600000);
+
+      return false;
+    }, { description: "a condition that never holds", pollMs: 1, timeoutMs }),
+    { message: "waitUntil: a condition that never holds did not hold within " + timeoutMs.toString() + " ms." });
+
+    assert.ok((performance.now() - startedAt) >= timeoutMs, "the wait must reject only once its bound has passed in real time");
+    assert.ok(reads > 1, "and must have kept polling across the wall clock's steps until then");
+  });
 });
 
 describe("settle", () => {
@@ -563,7 +586,7 @@ describe("settleUntil", () => {
     let yielded = 0;
     let polled = 0;
 
-    const yieldStarted = Date.now();
+    const yieldStarted = performance.now();
 
     await settleUntil(() => {
 
@@ -572,8 +595,8 @@ describe("settleUntil", () => {
       return yielded === 11;
     }, { description: "a condition that turns true on the eleventh read" });
 
-    const yieldCost = Date.now() - yieldStarted;
-    const pollStarted = Date.now();
+    const yieldCost = performance.now() - yieldStarted;
+    const pollStarted = performance.now();
 
     await waitUntil(() => {
 
@@ -582,7 +605,7 @@ describe("settleUntil", () => {
       return polled === 11;
     }, { description: "a condition that turns true on the eleventh read" });
 
-    const pollCost = Date.now() - pollStarted;
+    const pollCost = performance.now() - pollStarted;
 
     /* The same ten attempts, driven both ways under the same load. `waitUntil` sleeps a 5 ms poll before each retry and so cannot finish inside 50 ms; this helper
      * only yields, so it pays scheduler overhead and nothing else. Comparing the two rather than testing against a written-down millisecond budget is what keeps

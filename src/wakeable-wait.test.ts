@@ -109,13 +109,13 @@ describe("WakeableWait - waiting and waking", () => {
   test("on the default system clock a wake ends a long wait immediately and a short wait elapses on its own", async () => {
 
     const pause = new WakeableWait();
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const waited = pause.wait(60000);
 
     setImmediate(() => pause.wake("changed"));
 
     assert.deepEqual(await waited, { kind: "woken", reason: "changed" });
-    assert.ok((Date.now() - startedAt) < 1000, "the wake ends the wait rather than letting its window run out");
+    assert.ok((performance.now() - startedAt) < 1000, "the wake ends the wait rather than letting its window run out");
     assert.deepEqual(await pause.wait(1), { kind: "elapsed" });
   });
 });

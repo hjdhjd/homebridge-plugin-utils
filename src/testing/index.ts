@@ -412,6 +412,9 @@ export async function assertNoUnhandledRejections<T>(body: () => Promise<T>): Pr
  * parsed. A deadline that fails loudly is what makes those waits honest...a fixed sleep passes on the absence of evidence, and it pays its full duration on every
  * run whether or not the state settled in the first millisecond.
  *
+ * The deadline is measured on the platform's monotonic clock, through `performance.now()`, so a wall-clock step while the wait polls - a suite's mocked `Date`, or
+ * the host's clock being set - neither ends the wait early nor holds it past its bound.
+ *
  * @param predicate           - The condition to poll. Called immediately and then once per interval, so a state that is already settled costs no wait at all.
  * @param options             - Wait options.
  * @param options.description - What the wait is for, in the grammar of "waiting for _____". It is the whole of the failure message, so name the state rather than
@@ -432,11 +435,11 @@ export async function assertNoUnhandledRejections<T>(body: () => Promise<T>): Pr
 export async function waitUntil(predicate: () => boolean, { description, pollMs = 5, timeoutMs = 1000 }: { description: string; pollMs?: number;
   timeoutMs?: number; }): Promise<void> {
 
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
 
   while(!predicate()) {
 
-    if(Date.now() >= deadline) {
+    if(performance.now() >= deadline) {
 
       throw new Error("waitUntil: " + description + " did not hold within " + timeoutMs.toString() + " ms.");
     }

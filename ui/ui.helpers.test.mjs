@@ -424,11 +424,11 @@ describe("waitFor", () => {
 
     // Asserts the contract that the timeout option actually drives the failure window. A 1ms timeout that takes longer than ~50ms would prove the timeout isn't
     // being read; we assert the timeout elapses faster than the default-1000ms would have allowed.
-    const start = Date.now();
+    const start = performance.now();
 
     await assert.rejects(waitFor(() => false, { timeout: 10 }));
 
-    const elapsed = Date.now() - start;
+    const elapsed = performance.now() - start;
 
     assert.ok(elapsed < 200, "10ms timeout must fail well within 200ms - we're proving the option is honored, not the default-1000ms");
   });

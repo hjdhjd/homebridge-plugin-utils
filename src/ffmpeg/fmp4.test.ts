@@ -14,11 +14,14 @@
  * A row that breaks a rule that layout keeps builds its fragment or segment from the fullbox builders. One row reads FFmpeg's own output for its test pattern, gated
  * on the FFmpeg integration predicate. The keyframe reader's rows that lay out runs of their own build a moof alone from the fullbox builders, because the keyframe
  * readers read no mdat.
+ *
+ * The stream-description, sample-time and capture-time readers, and the capture-time writer, are held to builder-made boxes, and the readers to FFmpeg's own H.264
+ * with AAC and HEVC with Opus where the FFmpeg integration predicate allows.
  */
-import { BOX_HEADER_SIZE, HDLR_TYPE_SOUN, SAMPLE_FLAG_NON_SYNC, findBox, findKeyframe, findVideoTrack, hasAudioTrack, isKeyframe, splitMoofMdat,
-  splitVideoFrames, startsWithKeyframe } from "./fmp4.ts";
+import { BOX_HEADER_SIZE, HDLR_TYPE_SOUN, SAMPLE_FLAG_NON_SYNC, describeInitSegment, findBox, findKeyframe, findVideoTrack, hasAudioTrack, isKeyframe,
+  makeProducerReferenceTime, readProducerReferenceTime, readVideoSampleTimes, splitMoofMdat, splitVideoFrames, startsWithKeyframe } from "./fmp4.ts";
 import { BOX_TYPE_MOOF, Mp4BoxParser } from "./mp4-parser.ts";
-import { HDLR_TYPE_VIDE, makeBox, makeContainer, makeFragment, makeHdlrBox, makeInitSegment, makeMdhdBox, makeTfhdBox, makeTkhdBox,
+import { HDLR_TYPE_VIDE, makeBox, makeContainer, makeFragment, makeHdlrBox, makeInitSegment, makeMdhdBox, makePrftBox, makeTfdtBox, makeTfhdBox, makeTkhdBox,
   makeTrunBox } from "./fmp4-builders.ts";
 import type { InitSegmentTrack, TrunSample } from "./fmp4-builders.ts";
 import { describe, test } from "node:test";
@@ -1169,6 +1172,383 @@ describe("startsWithKeyframe", () => {
   });
 });
 
+// An stsd holding `entry`, inside the minf and stbl a track's mdia holds it in, declaring `entryCount` entries whatever it holds.
+function sampleTableOf(entry: Buffer, entryCount = 1): Buffer {
+
+  const header = Buffer.alloc(8);
+
+  header.writeUInt32BE(entryCount, 4);
+
+  return makeContainer("minf", [makeContainer("stbl", [makeBox("stsd", Buffer.concat([ header, entry ]))])]);
+}
+
+// A visual sample entry coded `format`, its fields filling `fieldBytes` bytes after its header with its width and height at bytes 24 and 26 where they fit.
+function visualEntryOf(format: string, { fieldBytes = 78, height = 360, width = 640 }: { fieldBytes?: number; height?: number; width?: number } = {}): Buffer {
+
+  const fields = Buffer.alloc(fieldBytes);
+
+  if(fieldBytes >= 28) {
+
+    fields.writeUInt16BE(width, 24);
+    fields.writeUInt16BE(height, 26);
+  }
+
+  return makeBox(format, fields);
+}
+
+// An initialization segment's moov holding one video track whose mdia holds `minf`, and optionally an audio track whose mdia holds `audioMinf`.
+function segmentWithTables(minf: Nullable<Buffer>, audioMinf?: Buffer): Buffer {
+
+  const trak = (handler: number, id: number, timescale: number, table: Nullable<Buffer> | undefined): Buffer => makeContainer("trak", [ makeTkhdBox({ trackId: id }),
+    makeContainer("mdia", [ makeMdhdBox({ timescale }), makeHdlrBox(handler), ...(table ? [table] : []) ]) ]);
+
+  return makeContainer("moov", [ trak(HDLR_TYPE_VIDE, 1, 90000, minf), ...((audioMinf === undefined) ? [] : [trak(HDLR_TYPE_SOUN, 2, 48000, audioMinf)]) ]);
+}
+
+describe("describeInitSegment", () => {
+
+  // A segment of a video track and an audio track, each coded as a row picks, or without the track a row leaves out.
+  const segmentOf = (video: Nullable<string>, audio: Nullable<string>): Buffer => makeInitSegment([
+
+    ...((video === null) ? [] : [{ handler: HDLR_TYPE_VIDE, id: 1, sampleEntry: { format: video, height: 1080, width: 1920 }, timescale: 90000 }]),
+    ...((audio === null) ? [] : [{ handler: HDLR_TYPE_SOUN, id: 2, sampleEntry: { format: audio }, timescale: 48000 }])
+  ]);
+
+  const VIDEO_CODES = [ [ "avc1", "h264" ], [ "avc3", "h264" ], [ "hvc1", "hevc" ], [ "hev1", "hevc" ], [ "av01", "av1" ], [ "vp09", "unknown" ] ] as const;
+  const AUDIO_CODES = [ [ "mp4a", "aac" ], [ "Opus", "opus" ], [ "ac-3", "unknown" ] ] as const;
+
+  for(const [ format, codec ] of VIDEO_CODES) {
+
+    test("reads a video sample entry coded " + format + " as " + codec + ", with the size it states and the track's ID and timescale", () => {
+
+      assert.deepEqual(describeInitSegment(segmentOf(format, null)), { audio: null, video: { codec, height: 1080, timescale: 90000, trackId: 1, width: 1920 } });
+    });
+  }
+
+  for(const [ format, codec ] of AUDIO_CODES) {
+
+    test("reads an audio sample entry coded " + format + " as " + codec, () => {
+
+      assert.deepEqual(describeInitSegment(segmentOf("hvc1", format)).audio, { codec });
+    });
+  }
+
+  test("answers null for each stream the segment has no track of, and for every stream when it has no moov", () => {
+
+    assert.deepEqual(describeInitSegment(segmentOf(null, "mp4a")), { audio: { codec: "aac" }, video: null });
+    assert.deepEqual(describeInitSegment(makeInitSegment([])), { audio: null, video: null });
+    assert.deepEqual(describeInitSegment(makeBox("ftyp", Buffer.from("iso5"))), { audio: null, video: null });
+  });
+
+  test("reads the first video track and the first audio track, each by its handler, with boxes of version 0 and version 1 among them", () => {
+
+    const init = makeInitSegment([
+
+      { handler: HDLR_TYPE_SOUN, id: 1, sampleEntry: { format: "Opus" }, timescale: 48000 },
+      { handler: HDLR_TYPE_VIDE, id: 3, mdhdVersion: 1, sampleEntry: { format: "hvc1", height: 360, width: 640 }, timescale: 15360, tkhdVersion: 1 },
+      { handler: HDLR_TYPE_VIDE, id: 4, sampleEntry: { format: "avc1", height: 1080, width: 1920 }, timescale: 90000 },
+      { handler: HDLR_TYPE_SOUN, id: 5, sampleEntry: { format: "mp4a" }, timescale: 48000 }
+    ]);
+
+    assert.deepEqual(describeInitSegment(init), { audio: { codec: "opus" }, video: { codec: "hevc", height: 360, timescale: 15360, trackId: 3, width: 640 } });
+  });
+
+  describe("answers null for a video track it cannot read, and an unknown codec for an audio track whose sample entry it cannot read", () => {
+
+    test("a track with no sample entry", () => {
+
+      assert.deepEqual(describeInitSegment(makeInitSegment([ { handler: HDLR_TYPE_VIDE, id: 1, timescale: 90000 }, { handler: HDLR_TYPE_SOUN, id: 2,
+        timescale: 48000 } ])), { audio: { codec: "unknown" }, video: null });
+    });
+
+    test("an stsd that declares no entry, whatever it holds", () => {
+
+      assert.deepEqual(describeInitSegment(segmentWithTables(sampleTableOf(visualEntryOf("hvc1"), 0), sampleTableOf(makeBox("Opus", Buffer.alloc(28)), 0))),
+        { audio: { codec: "unknown" }, video: null });
+    });
+
+    test("an stsd too short for its fixed header and an entry", () => {
+
+      // The stsd declares one entry and ends where the entry would begin.
+      const tooShort = makeContainer("minf", [makeContainer("stbl", [makeBox("stsd", Buffer.from([ 0, 0, 0, 0, 0, 0, 0, 1 ]))])]);
+
+      assert.deepEqual(describeInitSegment(segmentWithTables(tooShort, tooShort)), { audio: { codec: "unknown" }, video: null });
+    });
+
+    test("an entry whose declared size is below the header size or reaches past its stsd", () => {
+
+      const pastStsd = visualEntryOf("hvc1");
+      const belowHeader = visualEntryOf("hvc1");
+      const audioBelowHeader = makeBox("Opus", Buffer.alloc(28));
+
+      pastStsd.writeUInt32BE(pastStsd.length + 4, 0);
+      belowHeader.writeUInt32BE(4, 0);
+      audioBelowHeader.writeUInt32BE(4, 0);
+
+      assert.equal(describeInitSegment(segmentWithTables(sampleTableOf(pastStsd))).video, null);
+      assert.deepEqual(describeInitSegment(segmentWithTables(sampleTableOf(belowHeader), sampleTableOf(audioBelowHeader))), { audio: { codec: "unknown" },
+        video: null });
+    });
+
+    test("a visual sample entry too short to state its width and height", () => {
+
+      assert.equal(describeInitSegment(segmentWithTables(sampleTableOf(visualEntryOf("hvc1", { fieldBytes: 27 })))).video, null);
+      assert.deepEqual(describeInitSegment(segmentWithTables(sampleTableOf(visualEntryOf("hvc1", { fieldBytes: 28 })))).video,
+        { codec: "hevc", height: 360, timescale: 90000, trackId: 1, width: 640 });
+    });
+
+    test("a video track whose tkhd cannot be read, as findVideoTrack reads it", () => {
+
+      const trak = makeContainer("trak", [makeContainer("mdia", [ makeMdhdBox({ timescale: 90000 }), makeHdlrBox(HDLR_TYPE_VIDE),
+        sampleTableOf(visualEntryOf("hvc1")) ])]);
+
+      assert.equal(describeInitSegment(makeContainer("moov", [trak])).video, null);
+    });
+  });
+});
+
+describe("readVideoSampleTimes", () => {
+
+  // A moof alone, holding one track fragment of the children a row lays out.
+  const moofOf = (...children: Buffer[]): Buffer => makeContainer("moof", [ makeBox("mfhd", Buffer.alloc(8)), makeContainer("traf", children) ]);
+
+  // The times a row expects, each sample's decode time and presentation time in that order.
+  const timesOf = (pairs: readonly (readonly [bigint, bigint])[]): { decodeTime: bigint; presentationTime: bigint }[] => {
+
+    return pairs.map(([ decodeTime, presentationTime ]) => ({ decodeTime, presentationTime }));
+  };
+
+  test("answers each sample's decode time from a tfdt of version 0, adding the durations before it, and presenting it at its decode time when the run carries no " +
+    "offsets", () => {
+
+    const fragment = makeFragment({ decodeTime: 900000n, samples: [ { duration: 3000, size: 10 }, { duration: 3003, size: 10 }, { duration: 2997, size: 10 } ],
+      trackId: 1 });
+
+    assert.deepEqual(readVideoSampleTimes(fragment, VIDEO), timesOf([ [ 900000n, 900000n ], [ 903000n, 903000n ], [ 906003n, 906003n ] ]));
+  });
+
+  test("reads a version 1 tfdt's 64-bit decode time", () => {
+
+    const fragment = makeFragment({ decodeTime: 2n ** 40n, samples: [ { duration: 3000, size: 10 }, { duration: 3000, size: 10 } ], tfdtVersion: 1, trackId: 1 });
+
+    assert.deepEqual(readVideoSampleTimes(fragment, VIDEO), timesOf([ [ 2n ** 40n, 2n ** 40n ], [ (2n ** 40n) + 3000n, (2n ** 40n) + 3000n ] ]));
+  });
+
+  test("answers a version 0 tfdt's 32-bit time as written, the samples after it reaching past two to the 32nd by their durations", () => {
+
+    const fragment = makeFragment({ decodeTime: 4294967000n, samples: [ { duration: 3000, size: 10 }, { duration: 3000, size: 10 } ], trackId: 1 });
+
+    assert.deepEqual(readVideoSampleTimes(fragment, VIDEO), timesOf([ [ 4294967000n, 4294967000n ], [ 4294970000n, 4294970000n ] ]));
+  });
+
+  test("adds each sample's composition offset, read unsigned from a version 0 run and signed from a version 1 run", () => {
+
+    const samples = [ { compositionOffset: 6000, duration: 3000 }, { compositionOffset: -3000, duration: 3000 }, { compositionOffset: 0, duration: 3000 } ];
+    const run = { includeCompositionOffset: true, includeDuration: true, samples };
+    const versionOne = makeTrunBox(run);
+
+    versionOne.writeUInt8(1, BOX_HEADER_SIZE);
+
+    // Offsets in a run of version 0 are unsigned, so the offset written negative is read as two to the 32nd less its size.
+    assert.deepEqual(readVideoSampleTimes(moofOf(makeTfhdBox({ trackId: 1 }), makeTfdtBox({ decodeTime: 9000n }), makeTrunBox(run)), VIDEO),
+      timesOf([ [ 9000n, 15000n ], [ 12000n, 12000n + 4294964296n ], [ 15000n, 15000n ] ]));
+    assert.deepEqual(readVideoSampleTimes(moofOf(makeTfhdBox({ trackId: 1 }), makeTfdtBox({ decodeTime: 9000n }), versionOne), VIDEO),
+      timesOf([ [ 9000n, 15000n ], [ 12000n, 9000n ], [ 15000n, 15000n ] ]));
+  });
+
+  test("reads a duration from the track fragment header when the run carries none", () => {
+
+    const fragment = makeFragment({ decodeTime: 1000n, header: { defaultSampleDuration: 1500 }, run: { includeSize: true }, samples: [ { size: 10 }, { size: 10 },
+      { size: 10 } ], trackId: 1 });
+
+    assert.deepEqual(readVideoSampleTimes(fragment, VIDEO), timesOf([ [ 1000n, 1000n ], [ 2500n, 2500n ], [ 4000n, 4000n ] ]));
+  });
+
+  test("answers the last sample whose duration is stated nowhere, since no sample's time follows from it, and no sample for a run that declares none", () => {
+
+    assert.deepEqual(readVideoSampleTimes(makeFragment({ decodeTime: 7n, run: { includeSize: true }, samples: [{ size: 10 }], trackId: 1 }), VIDEO),
+      timesOf([[ 7n, 7n ]]));
+    assert.deepEqual(readVideoSampleTimes(moofOf(makeTfhdBox({ trackId: 1 }), makeTfdtBox(), makeTrunBox({ includeDuration: true, samples: [] })), VIDEO), []);
+  });
+
+  test("counts decode time across every run of the track fragment, in order", () => {
+
+    const moof = moofOf(makeTfhdBox({ trackId: 1 }), makeTfdtBox({ decodeTime: 1000n }), makeTrunBox({ includeDuration: true, samples: [ { duration: 100 },
+      { duration: 100 } ] }), makeTrunBox({ includeDuration: true, samples: [ { duration: 200 }, { duration: 200 } ] }));
+
+    assert.deepEqual(readVideoSampleTimes(moof, VIDEO), timesOf([ [ 1000n, 1000n ], [ 1100n, 1100n ], [ 1200n, 1200n ], [ 1400n, 1400n ] ]));
+  });
+
+  test("reads the track fragment that names the track, from a whole fragment or its moof alone", () => {
+
+    const fragment = makeFragment({ decodeTime: 900n, samples: [{ duration: 3000, size: 10 }], secondTrack: { decodeTime: 48000n, samples: AUDIO.samples,
+      tfdtVersion: 1, trackId: AUDIO.trackId }, trackId: 1 });
+    const moof = present(findBox(fragment, "moof"), "the fragment's moof");
+    const audio = { id: AUDIO.trackId, timescale: 48000 };
+
+    assert.deepEqual(readVideoSampleTimes(fragment, audio), timesOf([ [ 48000n, 48000n ], [ 49920n, 49920n ] ]));
+    assert.deepEqual(readVideoSampleTimes(fragment.subarray(moof.offset, moof.offset + moof.size), audio), readVideoSampleTimes(fragment, audio));
+    assert.deepEqual(readVideoSampleTimes(fragment, VIDEO), timesOf([[ 900n, 900n ]]));
+  });
+
+  test("answers its limit's worth of samples in one step from a run that states no entry fields and declares the largest count its field holds", () => {
+
+    // Each sample takes the header's default duration, and an answer of every sample the run declares would take billions of steps, which the one-step limit does not
+    // allow.
+    const moof = moofOf(makeTfhdBox({ defaultSampleDuration: 3000, trackId: 1 }), makeTfdtBox({ decodeTime: 1000n }), makeTrunBox({ sampleCount: 0xFFFFFFFF,
+      samples: [] }));
+
+    assert.deepEqual(inOneStep(() => readVideoSampleTimes(moof, VIDEO, 3)), timesOf([ [ 1000n, 1000n ], [ 4000n, 4000n ], [ 7000n, 7000n ] ]));
+  });
+
+  test("reads nothing past the sample its limit is met at, so a run or a duration past it answers no null", () => {
+
+    // Unlimited, each of these answers null: the second run is of a version above 1, and the first sample's duration is stated nowhere while the second's time needs it.
+    const versionTwo = makeTrunBox({ includeDuration: true, samples: [{ duration: 1 }] });
+
+    versionTwo.writeUInt8(2, BOX_HEADER_SIZE);
+
+    const pastTheRun = moofOf(makeTfhdBox({ trackId: 1 }), makeTfdtBox({ decodeTime: 50n }), makeTrunBox({ includeDuration: true, samples: [ { duration: 10 },
+      { duration: 10 } ] }), versionTwo);
+    const pastTheDuration = makeFragment({ decodeTime: 50n, run: { includeSize: true }, samples: [ { size: 10 }, { size: 10 } ], trackId: 1 });
+
+    assert.equal(readVideoSampleTimes(pastTheRun, VIDEO), null);
+    assert.deepEqual(readVideoSampleTimes(pastTheRun, VIDEO, 2), timesOf([ [ 50n, 50n ], [ 60n, 60n ] ]));
+    assert.equal(readVideoSampleTimes(pastTheDuration, VIDEO), null);
+    assert.deepEqual(readVideoSampleTimes(pastTheDuration, VIDEO, 1), timesOf([[ 50n, 50n ]]));
+  });
+
+  describe("answers null", () => {
+
+    test("for a fragment with no moof, and for one whose track fragments name another track", () => {
+
+      assert.equal(readVideoSampleTimes(makeBox("mdat", Buffer.alloc(4)), VIDEO), null);
+      assert.equal(readVideoSampleTimes(makeFragment({ samples: [{ duration: 3000, size: 10 }], trackId: 2 }), VIDEO), null);
+    });
+
+    test("for a track fragment with no tfdt, or with no trun", () => {
+
+      assert.equal(readVideoSampleTimes(moofOf(makeTfhdBox({ trackId: 1 }), makeTrunBox({ includeDuration: true, samples: [{ duration: 1 }] })), VIDEO), null);
+      assert.equal(readVideoSampleTimes(moofOf(makeTfhdBox({ trackId: 1 }), makeTfdtBox()), VIDEO), null);
+    });
+
+    test("for a tfdt too short for its header or its version's time, or of a version above 1", () => {
+
+      const run = makeTrunBox({ includeDuration: true, samples: [{ duration: 1 }] });
+      const versionTwo = makeTfdtBox({ decodeTime: 5n, version: 1 });
+      const shortVersionOne = makeBox("tfdt", Buffer.alloc(8));
+
+      versionTwo.writeUInt8(2, BOX_HEADER_SIZE);
+      shortVersionOne.writeUInt8(1, BOX_HEADER_SIZE);
+
+      for(const tfdt of [ makeBox("tfdt", Buffer.alloc(2)), makeBox("tfdt", Buffer.alloc(6)), shortVersionOne, versionTwo ]) {
+
+        assert.equal(readVideoSampleTimes(moofOf(makeTfhdBox({ trackId: 1 }), tfdt, run), VIDEO), null);
+      }
+    });
+
+    test("for a run too short for its fixed header, of a version above 1, or holding fewer entries than it declares", () => {
+
+      const versionTwo = makeTrunBox({ includeDuration: true, samples: [{ duration: 1 }] });
+
+      versionTwo.writeUInt8(2, BOX_HEADER_SIZE);
+
+      for(const trun of [ makeBox("trun", Buffer.alloc(4)), versionTwo, makeTrunBox({ includeDuration: true, sampleCount: 3, samples: [{ duration: 1 }] }) ]) {
+
+        assert.equal(readVideoSampleTimes(moofOf(makeTfhdBox({ trackId: 1 }), makeTfdtBox(), trun), VIDEO), null);
+      }
+    });
+
+    test("for a run of a box header alone that ends the buffer, whose version would lie past it", () => {
+
+      // The run, its box header alone, ends the buffer, so a reader that took the run's version before refusing it would read past the buffer and throw.
+      const moof = moofOf(makeTfhdBox({ trackId: 1 }), makeTfdtBox(), makeBox("trun", Buffer.alloc(0)));
+
+      assert.equal(readVideoSampleTimes(moof, VIDEO), null);
+    });
+
+    test("for a later sample whose time needs a duration its run and the track fragment header leave unstated, or a header too short for its default", () => {
+
+      // The header announces a default duration and ends partway into it.
+      const truncated = Buffer.from(makeTfhdBox({ defaultSampleDuration: 3000, trackId: 1 }).subarray(0, 18));
+
+      truncated.writeUInt32BE(truncated.length, 0);
+
+      assert.equal(readVideoSampleTimes(makeFragment({ run: { includeSize: true }, samples: [ { size: 10 }, { size: 10 } ], trackId: 1 }), VIDEO), null);
+      assert.equal(readVideoSampleTimes(moofOf(truncated, makeTfdtBox(), makeTrunBox({ includeSize: true, samples: [ { size: 1 }, { size: 1 } ] })), VIDEO), null);
+    });
+  });
+});
+
+describe("readProducerReferenceTime and makeProducerReferenceTime", () => {
+
+  // An NTP time with every byte distinct, so a field read from the wrong offset cannot match.
+  const NTP = 0xE9A1B2C3D4E5F607n;
+
+  test("reads a version 0 box's 32-bit media time and a version 1 box's 64-bit one, with the track and the NTP time", () => {
+
+    assert.deepEqual(readProducerReferenceTime(makePrftBox({ mediaTime: 4294967295n, ntpTime: NTP, trackId: 7, version: 0 })),
+      { mediaTime: 4294967295n, ntpTime: NTP, trackId: 7 });
+    assert.deepEqual(readProducerReferenceTime(makePrftBox({ mediaTime: 2n ** 40n, ntpTime: NTP, trackId: 1 })), { mediaTime: 2n ** 40n, ntpTime: NTP, trackId: 1 });
+  });
+
+  test("reads a box whatever its flags say, and within its declared size when the buffer carries more", () => {
+
+    const box = makePrftBox({ mediaTime: 90000n, ntpTime: NTP, trackId: 1 });
+
+    box.writeUIntBE(0x000018, BOX_HEADER_SIZE + 1, 3);
+
+    assert.deepEqual(readProducerReferenceTime(Buffer.concat([ box, makeBox("moof") ])), { mediaTime: 90000n, ntpTime: NTP, trackId: 1 });
+  });
+
+  test("answers null for a buffer that does not open with a prft box, or is too short for one's version", () => {
+
+    assert.equal(readProducerReferenceTime(makeBox("moof", Buffer.alloc(24))), null);
+    assert.equal(readProducerReferenceTime(makeBox("prft", Buffer.alloc(3))), null);
+    assert.equal(readProducerReferenceTime(Buffer.alloc(0)), null);
+  });
+
+  test("answers null for a version above 1", () => {
+
+    const box = makePrftBox({ mediaTime: 1n, ntpTime: NTP, trackId: 1 });
+
+    box.writeUInt8(2, BOX_HEADER_SIZE);
+
+    assert.equal(readProducerReferenceTime(box), null);
+  });
+
+  test("answers null for a box whose declared size is too short for its version's fields, or reaches past the buffer", () => {
+
+    const versionOneAtVersionZeroSize = makePrftBox({ mediaTime: 1n, ntpTime: NTP, trackId: 1 });
+    const versionZero = makePrftBox({ mediaTime: 1n, ntpTime: NTP, trackId: 1, version: 0 });
+
+    versionOneAtVersionZeroSize.writeUInt32BE(versionZero.length, 0);
+
+    assert.equal(readProducerReferenceTime(versionOneAtVersionZeroSize), null);
+    assert.equal(readProducerReferenceTime(versionZero.subarray(0, versionZero.length - 1)), null);
+  });
+
+  test("writes version 1 with no flags, the bytes the independent builder writes, and reads back what it wrote", () => {
+
+    const time = { mediaTime: 123456789012n, ntpTime: NTP, trackId: 3 };
+    const box = makeProducerReferenceTime(time);
+
+    assert.deepEqual(box, makePrftBox(time));
+    assert.equal(box.readUInt32BE(BOX_HEADER_SIZE), 0x01000000);
+    assert.deepEqual(readProducerReferenceTime(box), time);
+  });
+
+  test("writes the largest times the 64-bit fields hold, and refuses a time or a track outside its field's unsigned range", () => {
+
+    const largest = { mediaTime: (2n ** 64n) - 1n, ntpTime: (2n ** 64n) - 1n, trackId: 4294967295 };
+
+    assert.deepEqual(readProducerReferenceTime(makeProducerReferenceTime(largest)), largest);
+    assert.throws(() => makeProducerReferenceTime({ ...largest, mediaTime: -1n }), RangeError);
+    assert.throws(() => makeProducerReferenceTime({ ...largest, ntpTime: 2n ** 64n }), RangeError);
+    assert.throws(() => makeProducerReferenceTime({ ...largest, trackId: 4294967296 }), RangeError);
+  });
+});
+
 describe("splitVideoFrames over FFmpeg's own fragments", { skip: !ffmpegIntegrationEnabled }, () => {
 
   test("splits every fragment FFmpeg writes for its own test pattern and a tone, rejoining each, numbering the frames and summing to the clip's length", async (t) => {
@@ -1217,4 +1597,73 @@ describe("splitVideoFrames over FFmpeg's own fragments", { skip: !ffmpegIntegrat
     assert.equal(pieces.length, frames);
     assert.ok(Math.abs(pieces.reduce((total, { duration }) => total + duration, 0) - ((frames * 1000) / rate)) < (1000 / rate), "the durations sum to the clip's length");
   });
+});
+
+describe("describeInitSegment, readVideoSampleTimes and readProducerReferenceTime over FFmpeg's own fragments", { skip: !ffmpegIntegrationEnabled }, () => {
+
+  /* FFmpeg's own fragmented output for its test pattern and a tone, in each codec pair a camera's stream arrives in, with the capture-time box FFmpeg writes ahead
+   * of each fragment. The truths come from FFmpeg itself: the codecs and size it was asked to write, the frame count and rate it was given, which put every sample
+   * on one grid in presentation order, and the capture-time box, whose media time FFmpeg takes from the presentation time of the first sample of the fragment
+   * behind it. Each encoder's default reorders frames, so the composition offsets are read too.
+   */
+  const STREAMS = [
+
+    { args: [ "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "32k" ], audio: "aac", encoders: [ [ "h264", "libx264" ], [ "aac", "aac" ] ],
+      label: "H.264 with AAC", video: "h264" },
+    { args: [ "-c:v", "libx265", "-pix_fmt", "yuv420p", "-x265-params", "log-level=error", "-tag:v", "hvc1", "-c:a", "libopus", "-b:a", "32k" ], audio: "opus",
+      encoders: [ [ "hevc", "libx265" ], [ "opus", "libopus" ] ], label: "HEVC with Opus", video: "hevc" }
+  ] as const;
+
+  for(const { args, audio, encoders, label, video } of STREAMS) {
+
+    test("reads FFmpeg's " + label + ": its codecs and size, every sample's times on one grid in presentation order, and each capture-time box", async (t) => {
+
+      // FFmpeg is located the way the options suite's integration rows locate it.
+      const codecs = await FfmpegCodecs.probe({ log: silentLog() });
+
+      assert.ok(codecs, "FfmpegCodecs.probe() must succeed for the integration row to run");
+
+      if(!encoders.every(([ codec, encoder ]) => codecs.hasEncoder(codec, encoder))) {
+
+        t.skip("host does not advertise " + encoders.map(([ , encoder ]) => encoder).join(" and "));
+
+        return;
+      }
+
+      const frames = 60;
+      const rate = 30;
+      const { stdout } = await execFileAsync(codecs.ffmpegExec, [ "-hide_banner", "-nostats", "-loglevel", "error", "-f", "lavfi", "-i",
+        "testsrc2=size=320x180:rate=" + rate.toString(), "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5", "-map", "0:v", "-map", "1:a",
+        "-frames:v", frames.toString(), ...args, "-g", rate.toString(), "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+        "-frag_duration", "500000", "-write_prft", "wallclock", "-f", "mp4", "pipe:1" ], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 });
+      const boxes = [...new Mp4BoxParser().consume(stdout)].map(({ bytes }) => ({ bytes, type: bytes.toString("latin1", 4, 8) }));
+      const firstFragment = boxes.findIndex(({ type }) => [ "moof", "prft" ].includes(type));
+      const init = Buffer.concat(boxes.slice(0, firstFragment).map(({ bytes }) => bytes));
+      const track = present(findVideoTrack(init), "the video track of FFmpeg's header");
+
+      assert.deepEqual(describeInitSegment(init), { audio: { codec: audio }, video: { codec: video, height: 180, timescale: track.timescale, trackId: track.id,
+        width: 320 } });
+
+      // Every fragment's samples, in decode order, each fragment's opening with the capture-time box FFmpeg wrote ahead of it.
+      const fragments = boxes.flatMap(({ bytes, type }, index) => (type === "moof") ? [{ prft: boxes[index - 1], times: present(readVideoSampleTimes(bytes, track),
+        "the sample times of every fragment") }] : []);
+      const times = fragments.flatMap((fragment) => fragment.times);
+      const step = BigInt(track.timescale / rate);
+      const presented = times.map(({ presentationTime }) => presentationTime).toSorted((left, right) => ((left < right) ? -1 : 1));
+
+      assert.equal(times.length, frames);
+      assert.deepEqual(new Set(times.slice(1).map(({ decodeTime }, index) => decodeTime - (times[index]?.decodeTime ?? 0n))), new Set([step]));
+      assert.deepEqual(new Set(presented.slice(1).map((time, index) => time - (presented[index] ?? 0n))), new Set([step]));
+      assert.ok(times.some(({ decodeTime, presentationTime }) => decodeTime !== presentationTime), "the encoder reorders frames, so some sample carries an offset");
+
+      for(const { prft, times: fragmentTimes } of fragments) {
+
+        assert.equal(prft?.type, "prft", "FFmpeg writes a capture-time box ahead of each fragment");
+
+        const reference = present(readProducerReferenceTime(prft.bytes), "each capture-time box FFmpeg writes");
+
+        assert.deepEqual([ reference.trackId, reference.mediaTime ], [ track.id, fragmentTimes[0]?.presentationTime ]);
+      }
+    });
+  }
 });

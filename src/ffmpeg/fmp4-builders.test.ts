@@ -4,8 +4,9 @@
  * production code per the testing convention - every branch, every error path, every flag combination - because the suites that consume these builders (parser,
  * assembler, fmp4 predicate tests) silently lose their meaning if the builders themselves drift from the wire layouts they encode.
  */
-import { BOX_HEADER_SIZE, HDLR_TYPE_SOUN, SAMPLE_FLAG_NON_SYNC, findBox, findVideoTrack, hasAudioTrack, splitVideoFrames } from "./fmp4.ts";
-import { HDLR_TYPE_VIDE, makeBox, makeContainer, makeFragment, makeHdlrBox, makeInitSegment, makeMdhdBox, makeTfhdBox, makeTkhdBox,
+import { BOX_HEADER_SIZE, HDLR_TYPE_SOUN, SAMPLE_FLAG_NON_SYNC, describeInitSegment, findBox, findVideoTrack, hasAudioTrack, readProducerReferenceTime,
+  readVideoSampleTimes, splitVideoFrames } from "./fmp4.ts";
+import { HDLR_TYPE_VIDE, makeBox, makeContainer, makeFragment, makeHdlrBox, makeInitSegment, makeMdhdBox, makePrftBox, makeTfdtBox, makeTfhdBox, makeTkhdBox,
   makeTrunBox } from "./fmp4-builders.ts";
 import { describe, test } from "node:test";
 import { expectAt, present } from "../testing/index.ts";
@@ -327,8 +328,44 @@ describe("makeTkhdBox and makeMdhdBox", () => {
   });
 });
 
+describe("makeTfdtBox and makePrftBox", () => {
+
+  test("write a version 0 tfdt stating zero by default, its 32-bit decode time at byte 12, and a version 1 tfdt with a 64-bit one there", () => {
+
+    const zero = makeTfdtBox();
+    const v0 = makeTfdtBox({ decodeTime: 4294967295n });
+    const v1 = makeTfdtBox({ decodeTime: 2n ** 40n, version: 1 });
+
+    assert.deepEqual(zero, makeBox("tfdt", Buffer.alloc(8)));
+    assert.deepEqual([ v0.length, v0.readUInt8(8), v0.readUInt32BE(12) ], [ 16, 0, 4294967295 ]);
+    assert.deepEqual([ v1.length, v1.readUInt8(8), v1.readBigUInt64BE(12) ], [ 20, 1, 2n ** 40n ]);
+  });
+
+  test("refuse a decode time too large for a version 0 field", () => {
+
+    assert.throws(() => makeTfdtBox({ decodeTime: 2n ** 32n }), RangeError);
+  });
+
+  test("write a version 1 prft by default, and version 0 or version 1 with the track at byte 12, the NTP time at byte 16 and the media time at byte 24", () => {
+
+    const ntpTime = 0x0102030405060708n;
+    const v1 = makePrftBox({ mediaTime: 2n ** 40n, ntpTime, trackId: 9 });
+    const v0 = makePrftBox({ mediaTime: 90000n, ntpTime, trackId: 9, version: 0 });
+
+    assert.equal(v1.subarray(4, 8).toString("ascii"), "prft");
+    assert.deepEqual([ v1.length, v1.readUInt32BE(8), v1.readUInt32BE(12), v1.readBigUInt64BE(16), v1.readBigUInt64BE(24) ], [ 32, 0x01000000, 9, ntpTime, 2n ** 40n ]);
+    assert.deepEqual([ v0.length, v0.readUInt32BE(8), v0.readUInt32BE(12), v0.readBigUInt64BE(16), v0.readUInt32BE(24) ], [ 28, 0, 9, ntpTime, 90000 ]);
+    assert.deepEqual(readProducerReferenceTime(v0), { mediaTime: 90000n, ntpTime, trackId: 9 });
+  });
+
+  test("refuse a media time too large for a version 0 field", () => {
+
+    assert.throws(() => makePrftBox({ mediaTime: 2n ** 32n, ntpTime: 0n, trackId: 1, version: 0 }), RangeError);
+  });
+});
+
 // The boxes the composers nest others in.
-const CONTAINERS = [ "mdia", "moof", "moov", "traf", "trak" ];
+const CONTAINERS = [ "mdia", "minf", "moof", "moov", "stbl", "traf", "trak" ];
 
 // Every box in `buffer` in the order it is written, each with its path through the containers above it, so a row reads a composed layout whole.
 function boxesOf(buffer: Buffer, parent = ""): { bytes: Buffer; path: string }[] {
@@ -382,6 +419,33 @@ describe("makeInitSegment", () => {
     assert.deepEqual(findVideoTrack(init), { id: 7, timescale: 15360 });
     assert.equal(hasAudioTrack(init), true);
     assert.equal(hasAudioTrack(makeInitSegment([{ handler: HDLR_TYPE_VIDE, id: 1, timescale: 90000 }])), false);
+  });
+
+  test("writes a track's sample entry into a minf after its hdlr: a visual entry stating the width and height for video, an audio entry for sound", () => {
+
+    const init = makeInitSegment([ { handler: HDLR_TYPE_VIDE, id: 1, sampleEntry: { format: "hvc1", height: 720, width: 1280 }, timescale: 90000 },
+      { handler: HDLR_TYPE_SOUN, id: 2, sampleEntry: { format: "Opus" }, timescale: 48000 }, { handler: HDLR_TYPE_SOUN, id: 3, timescale: 48000 } ]);
+    const boxes = boxesOf(init);
+    const trak = [ "moov/trak", "moov/trak/tkhd", "moov/trak/mdia", "moov/trak/mdia/mdhd", "moov/trak/mdia/hdlr" ];
+    const table = [ "moov/trak/mdia/minf", "moov/trak/mdia/minf/stbl", "moov/trak/mdia/minf/stbl/stsd" ];
+    const [ videoStsd, audioStsd ] = bytesOfType(boxes, "stsd");
+    const videoEntry = present(videoStsd, "the video track's stsd").subarray(16);
+    const audioEntry = present(audioStsd, "the audio track's stsd").subarray(16);
+
+    // A track without a sample entry holds no minf, and each with one holds a minf after its hdlr, whose stsd declares one entry.
+    assert.deepEqual(boxes.map(({ path }) => path), [ "ftyp", "moov", "moov/mvhd", ...trak, ...table, ...trak, ...table, ...trak ]);
+    assert.deepEqual([ videoStsd?.readUInt32BE(12), audioStsd?.readUInt32BE(12) ], [ 1, 1 ]);
+
+    // A visual sample entry is 86 bytes with its width and height at bytes 32 and 34, and an audio sample entry is 36 bytes.
+    assert.deepEqual([ videoEntry.length, videoEntry.toString("latin1", 4, 8), videoEntry.readUInt16BE(32), videoEntry.readUInt16BE(34) ], [ 86, "hvc1", 1280, 720 ]);
+    assert.deepEqual([ audioEntry.length, audioEntry.toString("latin1", 4, 8) ], [ 36, "Opus" ]);
+    assert.deepEqual(describeInitSegment(init), { audio: { codec: "opus" }, video: { codec: "hevc", height: 720, timescale: 90000, trackId: 1, width: 1280 } });
+  });
+
+  test("writes a video sample entry of no width or height as zeros when the track states neither", () => {
+
+    assert.deepEqual(describeInitSegment(makeInitSegment([{ handler: HDLR_TYPE_VIDE, id: 1, sampleEntry: { format: "avc1" }, timescale: 90000 }])).video,
+      { codec: "h264", height: 0, timescale: 90000, trackId: 1, width: 0 });
   });
 });
 
@@ -443,5 +507,22 @@ describe("makeFragment", () => {
     // Each piece but the last ends where its frame ends, and the last carries the audio sample after the video.
     assert.deepEqual(pieces.map(({ bytes }) => (bytes.byteOffset - fragment.byteOffset) + bytes.length), [ start + 10, start + 30, fragment.length ]);
     assert.deepEqual(pieces.map(({ duration }) => duration), [ 10, 10, 10 ]);
+  });
+
+  test("writes each track's decode time into its tfdt at the version it picks, which the sample-time reader reads back", () => {
+
+    const fragment = makeFragment({ decodeTime: 4294967295n, samples: [ { duration: 3000, size: 10 }, { duration: 3000, size: 20 } ],
+      secondTrack: { decodeTime: 2n ** 40n, samples: [{ duration: 1920, size: 7 }], tfdtVersion: 1, trackId: 2 }, trackId: 1 });
+
+    assert.deepEqual(bytesOfType(boxesOf(fragment), "tfdt"), [ makeTfdtBox({ decodeTime: 4294967295n }), makeTfdtBox({ decodeTime: 2n ** 40n, version: 1 }) ]);
+    assert.deepEqual(readVideoSampleTimes(fragment, { id: 1, timescale: 90000 })?.map(({ decodeTime }) => decodeTime), [ 4294967295n, 4294970295n ]);
+    assert.deepEqual(readVideoSampleTimes(fragment, { id: 2, timescale: 48000 })?.map(({ decodeTime }) => decodeTime), [2n ** 40n]);
+  });
+
+  test("writes each tfdt as a version 0 box stating zero when its track gives no decode time or version", () => {
+
+    const fragment = makeFragment({ samples: [{ duration: 3000, size: 10 }], secondTrack: { samples: [{ duration: 1920, size: 7 }], trackId: 2 }, trackId: 1 });
+
+    assert.deepEqual(bytesOfType(boxesOf(fragment), "tfdt"), [ makeBox("tfdt", Buffer.alloc(8)), makeBox("tfdt", Buffer.alloc(8)) ]);
   });
 });

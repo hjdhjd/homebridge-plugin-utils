@@ -9,8 +9,9 @@
  * This module provides lightweight, Buffer-based utilities for inspecting ISO Base Media File Format (ISO BMFF) structures commonly found in fragmented MP4 (fMP4)
  * streams. It enables locating specific box types, splitting fragments into their moof/mdat components, finding a fragment's first keyframe (sync sample) from its
  * samples' flags and whether a decoder can take the fragment from its first byte, identifying audio track presence in initialization segments, finding an
- * initialization segment's video track, and cutting a fragment into pieces that each end where one of that track's frames ends, with the frame's duration, for a
- * paced write.
+ * initialization segment's video track, describing its video and audio streams from their sample entries, cutting a fragment into pieces that each end where one
+ * of that track's frames ends, with the frame's duration, for a paced write, reading each sample's decode and presentation time from a fragment, and reading and
+ * writing the capture-time box that states when a sample was taken.
  *
  * These utilities operate on complete Buffers and are independent of FFmpeg processes or streaming pipelines.
  *
@@ -145,6 +146,34 @@ export const HDLR_TYPE_VIDE = 0x76696465;
 // Offset from the start of an hdlr fullbox to the handler_type field: standard box header (8 bytes) + version/flags (4 bytes) + pre_defined (4 bytes).
 const HDLR_TYPE_OFFSET = BOX_HEADER_SIZE + 8;
 
+// STSD fullbox header size: the standard box header, then the version/flags word and the entry_count, after which the sample entries follow as boxes.
+const STSD_HEADER_SIZE = BOX_HEADER_SIZE + 8;
+
+// Offset from the start of a visual sample entry to its width, which its height follows: the standard box header, the sample entry's reserved bytes and
+// data_reference_index (8 bytes), and the visual entry's pre_defined and reserved fields (16 bytes). Each of width and height is 16 bits.
+const VISUAL_SAMPLE_ENTRY_WIDTH_OFFSET = BOX_HEADER_SIZE + 24;
+
+// TFDT fullbox header size: the standard box header, then the version/flags word, after which the base media decode time follows, 32-bit in version 0 and 64-bit
+// in version 1.
+const TFDT_HEADER_SIZE = BOX_HEADER_SIZE + 4;
+
+// The capture-time box's type, ASCII "prft" as a 32-bit big-endian integer, compared without allocating a string for each box read.
+const PRFT_TYPE = 0x70726674;
+
+// Offsets from the start of a capture-time (prft) fullbox to its fields, after the standard box header and the version/flags word: the reference track_ID, the 64-bit
+// NTP time, and the media time, 32-bit in version 0 and 64-bit in version 1. The box ends with the media time, so each version's size is that field's end.
+const PRFT_TRACK_OFFSET = BOX_HEADER_SIZE + 4;
+const PRFT_NTP_OFFSET = PRFT_TRACK_OFFSET + 4;
+const PRFT_MEDIA_TIME_OFFSET = PRFT_NTP_OFFSET + 8;
+const PRFT_VERSION_0_SIZE = PRFT_MEDIA_TIME_OFFSET + 4;
+const PRFT_VERSION_1_SIZE = PRFT_MEDIA_TIME_OFFSET + 8;
+
+// The sample-entry codes each codec is written under, and the codec each names. The codes avc1 and avc3 name H.264 and hvc1 and hev1 name HEVC, the parameter
+// sets in the entry or in the stream, AV1 is av01, AAC is mp4a and Opus is Opus. A code outside these names a codec this module reports as unknown.
+const VIDEO_SAMPLE_ENTRY_CODECS: ReadonlyMap<string, FMp4VideoDescription["codec"]> = new Map([ [ "av01", "av1" ], [ "avc1", "h264" ], [ "avc3", "h264" ],
+  [ "hev1", "hevc" ], [ "hvc1", "hevc" ] ]);
+const AUDIO_SAMPLE_ENTRY_CODECS: ReadonlyMap<string, FMp4AudioDescription["codec"]> = new Map([ [ "Opus", "opus" ], [ "mp4a", "aac" ] ]);
+
 // The per-sample fields a TRUN entry can carry, in the order the spec lays them out within the entry. An entry holds exactly the ones its run's flags set, so the
 // stride of an entry and the offset of each field within it are each read from this one list.
 const TRUN_ENTRY_FIELDS = [ TRUN_FLAG_SAMPLE_DURATION, TRUN_FLAG_SAMPLE_SIZE, TRUN_FLAG_SAMPLE_FLAGS, TRUN_FLAG_SAMPLE_COMPOSITION_OFFSET ] as const;
@@ -180,6 +209,83 @@ export interface FMp4Track {
 
   readonly id: number;
   readonly timescale: number;
+}
+
+/**
+ * An initialization segment's first video track, as {@link describeInitSegment} reads it from the track's boxes and its first sample entry.
+ *
+ * @property codec     - The codec the sample entry names: `"av1"`, `"h264"` or `"hevc"`, or `"unknown"` for any other code.
+ * @property height    - The height the sample entry states, in pixels.
+ * @property timescale - The track's media timescale, the number of ticks in one second.
+ * @property trackId   - The track's `track_ID`, which each of its track fragments names in its `tfhd`.
+ * @property width     - The width the sample entry states, in pixels.
+ *
+ * @category FFmpeg
+ */
+export interface FMp4VideoDescription {
+
+  readonly codec: "av1" | "h264" | "hevc" | "unknown";
+  readonly height: number;
+  readonly timescale: number;
+  readonly trackId: number;
+  readonly width: number;
+}
+
+/**
+ * An initialization segment's first audio track, as {@link describeInitSegment} reads it from the track's first sample entry.
+ *
+ * @property codec     - The codec the sample entry names: `"aac"` or `"opus"`, or `"unknown"` for any other code or a track whose sample entry cannot be read.
+ *
+ * @category FFmpeg
+ */
+export interface FMp4AudioDescription {
+
+  readonly codec: "aac" | "opus" | "unknown";
+}
+
+/**
+ * What an fMP4 initialization segment says of its streams, as {@link describeInitSegment} reads it.
+ *
+ * @property audio     - The first audio track, or `null` when the segment has none.
+ * @property video     - The first video track, or `null` when the segment has none or that track cannot be read.
+ *
+ * @category FFmpeg
+ */
+export interface FMp4Description {
+
+  readonly audio: Nullable<FMp4AudioDescription>;
+  readonly video: Nullable<FMp4VideoDescription>;
+}
+
+/**
+ * One sample's times in a track fragment, as {@link readVideoSampleTimes} reads them, each in the track's ticks.
+ *
+ * @property decodeTime       - The sample's decode time: the track fragment's base media decode time plus the durations of every sample before it.
+ * @property presentationTime - The sample's presentation time: its decode time plus its composition offset.
+ *
+ * @category FFmpeg
+ */
+export interface FMp4SampleTime {
+
+  readonly decodeTime: bigint;
+  readonly presentationTime: bigint;
+}
+
+/**
+ * A capture-time box, ISO BMFF's producer reference time (`prft`): the wall-clock time at which the sample at a media time on a track was taken.
+ *
+ * @property mediaTime - The media time the box names, in the track's ticks.
+ * @property ntpTime   - The wall-clock time at that media time, as a 64-bit NTP timestamp: seconds since 1900 in the upper 32 bits and the fraction of a second in the
+ *                       lower 32.
+ * @property trackId   - The `track_ID` of the track the media time is on.
+ *
+ * @category FFmpeg
+ */
+export interface FMp4ProducerReferenceTime {
+
+  readonly mediaTime: bigint;
+  readonly ntpTime: bigint;
+  readonly trackId: number;
 }
 
 // Where a TRUN's fields sit, as positions in the buffer that holds it, read from its fixed header alone. A field the run's flags omit is null. No bound past the fixed
@@ -511,21 +617,44 @@ export function findVideoTrack(initSegment: Buffer): Nullable<FMp4Track> {
 
   const track = findTrackByHandler(initSegment, HDLR_TYPE_VIDE);
 
-  if(!track) {
+  return track && readTrackIdentity(initSegment, track);
+}
 
-    return null;
-  }
+/**
+ * Describes an fMP4 initialization segment's streams: its first video track, with its codec, size, timescale and track ID, and its first audio track, with its codec.
+ *
+ * Finds each track as {@link findVideoTrack} and {@link hasAudioTrack} do, by its media handler, and reads its first sample entry, the first entry of the `stsd` in
+ * its `mdia -> minf -> stbl`. The entry's code names the codec: `avc1` and `avc3` are H.264, `hvc1` and `hev1` are HEVC and `av01` is AV1, and `mp4a` is AAC and
+ * `Opus` is Opus. Any other code is reported as unknown. A video track's width and height are the ones its visual sample entry states, and its track ID and timescale
+ * are read as {@link findVideoTrack} reads them.
+ *
+ * @param initSegment - A buffer containing a complete fMP4 initialization segment (typically ftyp + moov), or one followed by fragments.
+ *
+ * @returns The description. Its video is `null` when the segment has no video track, or when that track's `tkhd` or `mdhd` cannot be read as {@link findVideoTrack}
+ *          reads them, or its sample entry is missing, its `stsd` declares no entry, or the entry is too short to state a width and height. Its audio is `null` when
+ *          the segment has no audio track, and names an unknown codec when that track's sample entry is missing or its `stsd` declares none.
+ *
+ * @example
+ *
+ * ```ts
+ * const { audio, video } = describeInitSegment(initSegment);
+ *
+ * // A stream HomeKit's newer camera form takes as it is: HEVC video and Opus sound, or no sound at all.
+ * const conforming = (video?.codec === "hevc") && (!audio || (audio.codec === "opus"));
+ * ```
+ *
+ * @category FFmpeg
+ */
+export function describeInitSegment(initSegment: Buffer): FMp4Description {
 
-  const id = readFieldAfterTimes(initSegment, findBox(initSegment, "tkhd", track.trak.offset + BOX_HEADER_SIZE, track.trak.offset + track.trak.size));
-  const timescale = readFieldAfterTimes(initSegment, findBox(initSegment, "mdhd", track.mdia.offset + BOX_HEADER_SIZE, track.mdia.offset + track.mdia.size));
+  const audio = findTrackByHandler(initSegment, HDLR_TYPE_SOUN);
+  const video = findTrackByHandler(initSegment, HDLR_TYPE_VIDE);
 
-  // A timescale of zero would make every duration a division by zero, so a track that states one is a track this module cannot time.
-  if((id === null) || !timescale) {
+  return {
 
-    return null;
-  }
-
-  return { id, timescale };
+    audio: audio && { codec: AUDIO_SAMPLE_ENTRY_CODECS.get(findSampleEntry(initSegment, audio.mdia)?.format ?? "") ?? "unknown" },
+    video: video && describeVideoTrack(initSegment, video)
+  };
 }
 
 /**
@@ -619,6 +748,180 @@ export function splitVideoFrames(fragment: Buffer, track: FMp4Track): Nullable<P
   const header = readTrackFragmentHeader(fragment, found.tfhd);
 
   return header && splitRun(fragment, { header, mdat, moof, timescale: track.timescale, traf: found.traf });
+}
+
+/**
+ * Reads the decode and presentation time of each sample of a track in an fMP4 fragment, in the track's ticks.
+ *
+ * Reads the first `moof`'s track fragment whose `tfhd` names `track`, its `tfdt` for the first sample's decode time, and every `trun` in it in order until it has
+ * read `limit` samples. Each sample's decode time is the one before it plus that sample's duration, and its presentation time is its decode time plus its composition
+ * offset, read unsigned from a run of version 0 and signed from a run of version 1. A duration is read from the sample's entry when its run carries per-sample
+ * durations, else from the `tfhd`'s default sample duration, read only from a `tfhd` that holds every field its flags announce. A default only the initialization
+ * segment states, in its `trex`, is not read, as the other readers here read a sample's size and flags. The last sample's duration is never needed, since no sample's
+ * time follows from it. The times are as the boxes state them, so a version 0 `tfdt`'s 32-bit decode time is answered as written, and carrying it past its wrap is
+ * the caller's.
+ *
+ * Only the `moof` is read, so the fragment's header alone, without its `mdat`, is enough.
+ *
+ * @remarks **Trust boundary.** A run whose entries carry durations or offsets holds an entry for each sample it declares, inside its box, so the bytes a fragment
+ * holds bound the samples answered. A run whose entries carry no field at all declares its samples in no bytes, each answered from the defaults, so nothing but
+ * `limit` bounds what such a run can make this answer, and a caller reading fragments from a source it does not trust passes one.
+ *
+ * @param fragment - A buffer containing an fMP4 fragment, or the fragment's `moof` alone.
+ * @param track    - The track whose samples to read, typically the video track {@link findVideoTrack} read from the stream's initialization segment.
+ * @param limit    - The most samples to answer, every sample the runs declare when it is omitted. Once that many are read nothing past them is, so neither a sample
+ *                   nor a run past them can make the answer `null`.
+ *
+ * @returns Each sample's times, in decode order and no more than `limit` of them, an empty list when the track fragment's runs declare no samples, or `null`: when
+ *          the fragment has no `moof`, when no track fragment names `track`, when that track fragment has no `tfdt` or no `trun`, when its `tfdt` is too short or of a
+ *          version above 1, when a run is too short for its fixed header, of a version above 1, or holding fewer entries than it declares, or when a sample's duration
+ *          is stated in neither its entry nor the `tfhd` and a later sample's time needs it.
+ *
+ * @category FFmpeg
+ */
+export function readVideoSampleTimes(fragment: Buffer, track: FMp4Track, limit = Number.POSITIVE_INFINITY): Nullable<FMp4SampleTime[]> {
+
+  const moof = findBox(fragment, "moof");
+  const found = moof && findTrackFragment(fragment, moof, track);
+
+  if(!found) {
+
+    return null;
+  }
+
+  const trafEnd = found.traf.offset + found.traf.size;
+  const times: FMp4SampleTime[] = [];
+  let defaultDuration: Nullable<number> | undefined;
+
+  // The decode time of the next sample, or null once a sample's duration is stated nowhere, since no later sample's time can then be placed.
+  let next = readDecodeTime(fragment, findBox(fragment, "tfdt", found.traf.offset + BOX_HEADER_SIZE, trafEnd));
+  let trun = findBox(fragment, "trun", found.traf.offset + BOX_HEADER_SIZE, trafEnd);
+
+  if((next === null) || !trun) {
+
+    return null;
+  }
+
+  for(; trun; trun = findBox(fragment, "trun", trun.offset + trun.size, trafEnd)) {
+
+    const run = readTrackRun(fragment, trun);
+
+    // A run too short for its fixed header has no version to read, and the byte past its header may lie past the fragment.
+    if(!run) {
+
+      return null;
+    }
+
+    const version = fragment.readUInt8(trun.offset + BOX_HEADER_SIZE);
+
+    // The run must be one whose layout this module knows and hold every entry it declares.
+    if((version > 1) || ((run.firstEntry + (run.sampleCount * run.stride)) > (trun.offset + trun.size))) {
+
+      return null;
+    }
+
+    const durationAt = (run.flags & TRUN_FLAG_SAMPLE_DURATION) ? entryFieldOffset(run.flags, TRUN_FLAG_SAMPLE_DURATION) : null;
+    const offsetAt = (run.flags & TRUN_FLAG_SAMPLE_COMPOSITION_OFFSET) ? entryFieldOffset(run.flags, TRUN_FLAG_SAMPLE_COMPOSITION_OFFSET) : null;
+
+    // A run whose entries carry no durations gives every sample the header's default, read once, by the first run that needs it.
+    if((durationAt === null) && (defaultDuration === undefined)) {
+
+      defaultDuration = readTrackFragmentHeader(fragment, found.tfhd)?.defaultDuration ?? null;
+    }
+
+    // A run's samples are read only while the caller's limit has room, so a run that declares more than the limit in no bytes costs no more than the limit.
+    for(let entry = run.firstEntry, sample = 0; (sample < run.sampleCount) && (times.length < limit); entry += run.stride, sample++) {
+
+      if(next === null) {
+
+        return null;
+      }
+
+      const duration = (durationAt === null) ? (defaultDuration ?? null) : fragment.readUInt32BE(entry + durationAt);
+      const offset = (offsetAt === null) ? 0 : ((version === 0) ? fragment.readUInt32BE(entry + offsetAt) : fragment.readInt32BE(entry + offsetAt));
+
+      times.push({ decodeTime: next, presentationTime: next + BigInt(offset) });
+      next = (duration === null) ? null : (next + BigInt(duration));
+    }
+
+    // The limit is met, so no run past this one is read, and none can turn the samples already answered into a null.
+    if(times.length >= limit) {
+
+      return times;
+    }
+  }
+
+  return times;
+}
+
+/**
+ * Reads a capture-time box, ISO BMFF's producer reference time (`prft`), of version 0 or version 1: the track it names, its NTP time, and its media time, 32-bit in
+ * version 0 and 64-bit in version 1. Its flags, which say where in the producer's chain the time was taken, are not read.
+ *
+ * @param box - A buffer that opens with the box, such as the bytes `Mp4BoxParser` yields for it.
+ *
+ * @returns The box's times, or `null` when the buffer does not open with a `prft` box, when the box is of a version above 1, or when its declared size is too short
+ *          for its version's fields or reaches past the buffer.
+ *
+ * @category FFmpeg
+ */
+export function readProducerReferenceTime(box: Buffer): Nullable<FMp4ProducerReferenceTime> {
+
+  if((box.length < (BOX_HEADER_SIZE + 4)) || (box.readUInt32BE(4) !== PRFT_TYPE)) {
+
+    return null;
+  }
+
+  const size = box.readUInt32BE(0);
+  const version = box.readUInt8(BOX_HEADER_SIZE);
+
+  if((version > 1) || (size < ((version === 0) ? PRFT_VERSION_0_SIZE : PRFT_VERSION_1_SIZE)) || (size > box.length)) {
+
+    return null;
+  }
+
+  return {
+
+    mediaTime: (version === 0) ? BigInt(box.readUInt32BE(PRFT_MEDIA_TIME_OFFSET)) : box.readBigUInt64BE(PRFT_MEDIA_TIME_OFFSET),
+    ntpTime: box.readBigUInt64BE(PRFT_NTP_OFFSET),
+    trackId: box.readUInt32BE(PRFT_TRACK_OFFSET)
+  };
+}
+
+/**
+ * Writes a capture-time box, ISO BMFF's producer reference time (`prft`), stating the wall-clock time at which the sample at a media time on a track was taken. It is
+ * written at version 1, with no flags: the track, the 64-bit NTP time and the 64-bit media time, the layout {@link readProducerReferenceTime} reads back.
+ *
+ * @param time - The box's track, NTP time and media time. The track must fit 32 bits and each time 64 bits, unsigned, so a caller summing an NTP time reduces it
+ *               modulo two to the 64th first.
+ *
+ * @returns The box, ready to stand in front of the fragment whose first sample it dates.
+ *
+ * @throws RangeError when the track or a time lies outside its field's unsigned range.
+ *
+ * @example
+ *
+ * ```ts
+ * // Date a fragment whose first sample presents at media time 90000 on track 1 with the NTP time the input stated for it.
+ * const dated = Buffer.concat([ makeProducerReferenceTime({ mediaTime: 90000n, ntpTime, trackId: 1 }), fragment ]);
+ * ```
+ *
+ * @category FFmpeg
+ */
+export function makeProducerReferenceTime({ mediaTime, ntpTime, trackId }: FMp4ProducerReferenceTime): Buffer {
+
+  const box = Buffer.alloc(PRFT_VERSION_1_SIZE);
+
+  box.writeUInt32BE(PRFT_VERSION_1_SIZE, 0);
+  box.writeUInt32BE(PRFT_TYPE, 4);
+
+  // Version 1 in the top byte and no flags below it.
+  box.writeUInt32BE(0x01000000, BOX_HEADER_SIZE);
+  box.writeUInt32BE(trackId, PRFT_TRACK_OFFSET);
+  box.writeBigUInt64BE(ntpTime, PRFT_NTP_OFFSET);
+  box.writeBigUInt64BE(mediaTime, PRFT_MEDIA_TIME_OFFSET);
+
+  return box;
 }
 
 /* The track fragment that holds a track, found from an fMP4 fragment's `moof`: the first whose `tfhd` names `track`, with that `tfhd`. Null when no track fragment
@@ -753,6 +1056,95 @@ function readFieldAfterTimes(buffer: Buffer, box: Nullable<FMp4Box>): Nullable<n
   }
 
   return buffer.readUInt32BE(box.offset + field);
+}
+
+// A track's ID and timescale, read from its tkhd and its mdhd. `findVideoTrack` and `describeInitSegment` each read a track's identity through here, so they read
+// the same track the same way.
+function readTrackIdentity(initSegment: Buffer, track: { mdia: FMp4Box; trak: FMp4Box }): Nullable<FMp4Track> {
+
+  const id = readFieldAfterTimes(initSegment, findBox(initSegment, "tkhd", track.trak.offset + BOX_HEADER_SIZE, track.trak.offset + track.trak.size));
+  const timescale = readFieldAfterTimes(initSegment, findBox(initSegment, "mdhd", track.mdia.offset + BOX_HEADER_SIZE, track.mdia.offset + track.mdia.size));
+
+  // A timescale of zero would make every duration a division by zero, so a track that states one is a track this module cannot time.
+  if((id === null) || !timescale) {
+
+    return null;
+  }
+
+  return { id, timescale };
+}
+
+// A video track's description: its identity, and the codec, width and height its first sample entry states. Null when any of them cannot be read.
+function describeVideoTrack(initSegment: Buffer, track: { mdia: FMp4Box; trak: FMp4Box }): Nullable<FMp4VideoDescription> {
+
+  const identity = readTrackIdentity(initSegment, track);
+  const entry = findSampleEntry(initSegment, track.mdia);
+
+  if(!identity || !entry || (entry.size < (VISUAL_SAMPLE_ENTRY_WIDTH_OFFSET + 4))) {
+
+    return null;
+  }
+
+  return {
+
+    codec: VIDEO_SAMPLE_ENTRY_CODECS.get(entry.format) ?? "unknown",
+    height: initSegment.readUInt16BE(entry.offset + VISUAL_SAMPLE_ENTRY_WIDTH_OFFSET + 2),
+    timescale: identity.timescale,
+    trackId: identity.id,
+    width: initSegment.readUInt16BE(entry.offset + VISUAL_SAMPLE_ENTRY_WIDTH_OFFSET)
+  };
+}
+
+/* A track's first sample entry, found from its `mdia` through `minf -> stbl -> stsd`, with the code its box type names. Null when any of those boxes is missing, when
+ * the `stsd` is too short for its fixed header or declares no entry, or when the first entry's declared size is below the header size or reaches past the `stsd`, the
+ * rule `findBox` holds each box it walks to. The code is read as a string because the codec tables are keyed by it, which costs one short string for each segment
+ * described.
+ */
+function findSampleEntry(initSegment: Buffer, mdia: FMp4Box): Nullable<FMp4Box & { format: string }> {
+
+  const minf = findBox(initSegment, "minf", mdia.offset + BOX_HEADER_SIZE, mdia.offset + mdia.size);
+  const stbl = minf && findBox(initSegment, "stbl", minf.offset + BOX_HEADER_SIZE, minf.offset + minf.size);
+  const stsd = stbl && findBox(initSegment, "stsd", stbl.offset + BOX_HEADER_SIZE, stbl.offset + stbl.size);
+
+  if(!stsd || (stsd.size < (STSD_HEADER_SIZE + BOX_HEADER_SIZE)) || (initSegment.readUInt32BE(stsd.offset + BOX_HEADER_SIZE + 4) === 0)) {
+
+    return null;
+  }
+
+  const offset = stsd.offset + STSD_HEADER_SIZE;
+  const size = initSegment.readUInt32BE(offset);
+
+  if((size < BOX_HEADER_SIZE) || (size > ((stsd.offset + stsd.size) - offset))) {
+
+    return null;
+  }
+
+  return { format: initSegment.toString("latin1", offset + 4, offset + BOX_HEADER_SIZE), offset, size };
+}
+
+// A track fragment's base media decode time, read from its tfdt: 32-bit in version 0 and 64-bit in version 1. Null for a missing box, a box too short for its
+// version's field, and a version above 1, whose layout this module does not know.
+function readDecodeTime(buffer: Buffer, tfdt: Nullable<FMp4Box>): Nullable<bigint> {
+
+  if(!tfdt || (tfdt.size < TFDT_HEADER_SIZE)) {
+
+    return null;
+  }
+
+  switch(buffer.readUInt8(tfdt.offset + BOX_HEADER_SIZE)) {
+
+    case 0:
+
+      return (tfdt.size < (TFDT_HEADER_SIZE + 4)) ? null : BigInt(buffer.readUInt32BE(tfdt.offset + TFDT_HEADER_SIZE));
+
+    case 1:
+
+      return (tfdt.size < (TFDT_HEADER_SIZE + 8)) ? null : buffer.readBigUInt64BE(tfdt.offset + TFDT_HEADER_SIZE);
+
+    default:
+
+      return null;
+  }
 }
 
 /* Read a TRUN's fixed header: its flags, its sample count, and the positions of its optional fields, its first entry and its entry stride. Null for a run too short

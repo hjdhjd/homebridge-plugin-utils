@@ -14,24 +14,28 @@
  *
  * - {@link makeBox} - the primitive: header + payload. Every higher builder composes against this.
  * - {@link makeContainer} - a convenience wrapper that concatenates nested box bytes into a parent container (e.g., `makeContainer("moov", [ trak1, trak2 ])`).
- * - {@link makeHdlrBox} / {@link makeTkhdBox} / {@link makeMdhdBox} / {@link makeTfhdBox} / {@link makeTrunBox} - fullbox builders that encode the specific header
- *   layouts the `fmp4.ts` readers read (`hasAudioTrack` and `findVideoTrack` walk the handler-type field, and `findVideoTrack` reads a track's ID and timescale;
- *   `findKeyframe`, `isKeyframe` and `startsWithKeyframe` read each run's sample flags and the track fragment header's default flags, and `startsWithKeyframe` the
- *   durations ahead of the keyframe and the header's default duration; `splitVideoFrames` reads a track fragment's header and its run's entries). Routing every test
- *   through one parser-aligned construction path means a future tweak to any reader's wire layout has exactly one builder to update.
- * - {@link makeInitSegment} / {@link makeFragment} - composers that build a whole initialization segment from its tracks and a whole fragment from its samples,
- *   in the layout a stream's producer writes, so a suite feeding a reader or a feed a stream states its tracks and frames rather than assembling their boxes. A
- *   malformed segment or fragment, one no producer writes, is built from the fullbox builders directly.
+ * - {@link makeHdlrBox} / {@link makeTkhdBox} / {@link makeMdhdBox} / {@link makeTfhdBox} / {@link makeTfdtBox} / {@link makeTrunBox} / {@link makePrftBox} -
+ *   fullbox builders that encode the specific header layouts the `fmp4.ts` readers read (`hasAudioTrack` and `findVideoTrack` walk the handler-type field, and
+ *   `findVideoTrack` reads a track's ID and timescale; `findKeyframe`, `isKeyframe` and `startsWithKeyframe` read each run's sample flags and the track fragment
+ *   header's default flags, and `startsWithKeyframe` the durations ahead of the keyframe and the header's default duration; `splitVideoFrames` reads a track
+ *   fragment's header and its run's entries; `readVideoSampleTimes` reads a track fragment's decode time, its runs' durations and composition offsets and the
+ *   header's default duration; and `readProducerReferenceTime` reads a capture-time box of version 0 or version 1). Routing every test through one parser-aligned
+ *   construction path means a future tweak to any reader's wire layout has exactly one builder to update.
+ * - {@link makeInitSegment} / {@link makeFragment} - composers that build a whole initialization segment from its tracks, their sample entries among them, and a
+ *   whole fragment from its samples and decode times, in the layout a stream's producer writes, so a suite feeding a reader or a feed a stream states its tracks
+ *   and frames rather than assembling their boxes. A malformed segment or fragment, one no producer writes, is built from the fullbox builders directly.
  *
  * **Wire-format constants.** Every wire-format value these builders write lives in `fmp4.ts` (TRUN and TFHD flag bits, sample-flag bits, the handler-type codes),
- * because the production readers read each of them, and is imported here so the production reader and the construction path share one definition.
+ * because the production readers read each of them, and is imported here so the production reader and the construction path share one definition. The capture-time
+ * box and the sample entries are written field by field here, apart from the production writer, so a suite holds the writer and the readers to an independent
+ * construction.
  *
  * @module
  */
-import { BOX_HEADER_SIZE, TFHD_FLAG_BASE_DATA_OFFSET, TFHD_FLAG_DEFAULT_BASE_IS_MOOF, TFHD_FLAG_DEFAULT_SAMPLE_DURATION, TFHD_FLAG_DEFAULT_SAMPLE_FLAGS,
-  TFHD_FLAG_DEFAULT_SAMPLE_SIZE, TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX, TRUN_FLAG_DATA_OFFSET, TRUN_FLAG_FIRST_SAMPLE_FLAGS, TRUN_FLAG_SAMPLE_COMPOSITION_OFFSET,
-  TRUN_FLAG_SAMPLE_DURATION, TRUN_FLAG_SAMPLE_FLAGS, TRUN_FLAG_SAMPLE_SIZE } from "./fmp4.ts";
-import type { FMp4Track } from "./fmp4.ts";
+import { BOX_HEADER_SIZE, HDLR_TYPE_VIDE, TFHD_FLAG_BASE_DATA_OFFSET, TFHD_FLAG_DEFAULT_BASE_IS_MOOF, TFHD_FLAG_DEFAULT_SAMPLE_DURATION,
+  TFHD_FLAG_DEFAULT_SAMPLE_FLAGS, TFHD_FLAG_DEFAULT_SAMPLE_SIZE, TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX, TRUN_FLAG_DATA_OFFSET, TRUN_FLAG_FIRST_SAMPLE_FLAGS,
+  TRUN_FLAG_SAMPLE_COMPOSITION_OFFSET, TRUN_FLAG_SAMPLE_DURATION, TRUN_FLAG_SAMPLE_FLAGS, TRUN_FLAG_SAMPLE_SIZE } from "./fmp4.ts";
+import type { FMp4ProducerReferenceTime, FMp4Track } from "./fmp4.ts";
 import assert from "node:assert/strict";
 
 // Re-export the video handler-type code from `fmp4.ts`, where `findVideoTrack` reads it, so a suite building a video track reaches it on the testing entry point
@@ -167,6 +171,73 @@ export function makeMdhdBox({ timescale, version = 0 }: { timescale: number; ver
   payload.writeUInt32BE(timescale, 4 + (2 * times));
 
   return makeBox("mdhd", payload);
+}
+
+/**
+ * Build a `tfdt` fullbox stating a track fragment's base media decode time, the decode time of its first sample, which `readVideoSampleTimes` reads. The time is
+ * 32-bit in version 0 and 64-bit in version 1.
+ *
+ * @param options            - Optional. Options that shape the emitted box.
+ * @param options.decodeTime - The decode time to write, in the track's timescale. Defaults to `0n`. A time of two to the 32nd or more fails the write at version 0
+ *                             with a `RangeError`.
+ * @param options.version    - The box version, `0` (the default) or `1`, which decides the width of the decode time.
+ *
+ * @returns A complete `tfdt` box.
+ *
+ * @category Testing
+ */
+export function makeTfdtBox({ decodeTime = 0n, version = 0 }: { decodeTime?: bigint; version?: 0 | 1 } = {}): Buffer {
+
+  // Version/flags (4), then the decode time (4 or 8).
+  const payload = Buffer.alloc((version === 0) ? 8 : 12);
+
+  payload.writeUInt8(version, 0);
+
+  if(version === 0) {
+
+    payload.writeUInt32BE(Number(decodeTime), 4);
+  } else {
+
+    payload.writeBigUInt64BE(decodeTime, 4);
+  }
+
+  return makeBox("tfdt", payload);
+}
+
+/**
+ * Build a capture-time box, ISO BMFF's producer reference time (`prft`), at version 0 or version 1: the track it names, its 64-bit NTP time, and its media time,
+ * 32-bit in version 0 and 64-bit in version 1, which `readProducerReferenceTime` reads. Its flags are written as zero. The production writer,
+ * `makeProducerReferenceTime`, writes version 1 alone, so a suite reading a version 0 box, or holding the writer to an independent construction, builds it here.
+ *
+ * @param options           - Options that shape the emitted box.
+ * @param options.mediaTime - The media time to write, in the track's ticks. A time of two to the 32nd or more fails the write at version 0 with
+ *                            a `RangeError`.
+ * @param options.ntpTime   - The 64-bit NTP time to write.
+ * @param options.trackId   - The track_ID the box names.
+ * @param options.version   - The box version, `0` or `1` (the default), which decides the width of the media time.
+ *
+ * @returns A complete `prft` box.
+ *
+ * @category Testing
+ */
+export function makePrftBox({ mediaTime, ntpTime, trackId, version = 1 }: FMp4ProducerReferenceTime & { version?: 0 | 1 }): Buffer {
+
+  // Version/flags (4), the reference track_ID (4), the NTP time (8), then the media time (4 or 8).
+  const payload = Buffer.alloc((version === 0) ? 20 : 24);
+
+  payload.writeUInt8(version, 0);
+  payload.writeUInt32BE(trackId, 4);
+  payload.writeBigUInt64BE(ntpTime, 8);
+
+  if(version === 0) {
+
+    payload.writeUInt32BE(Number(mediaTime), 16);
+  } else {
+
+    payload.writeBigUInt64BE(mediaTime, 16);
+  }
+
+  return makeBox("prft", payload);
 }
 
 /**
@@ -409,11 +480,14 @@ export function makeTrunBox({ dataOffset = 0, includeCompositionOffset = false, 
 
 /**
  * One track of an initialization segment built by {@link makeInitSegment}: its ID and timescale, as {@link ffmpeg/fmp4!FMp4Track | FMp4Track} holds them, its
- * media handler, and the version each of its `tkhd` and `mdhd` is written at. A box's version decides the width of its times and duration, and a producer chooses it
- * for each box on its own.
+ * media handler, the version each of its `tkhd` and `mdhd` is written at, and optionally its sample entry. A box's version decides the width of its times and
+ * duration, and a producer chooses it for each box on its own.
  *
  * @property handler     - The track's handler-type code, such as {@link HDLR_TYPE_VIDE} for video or `HDLR_TYPE_SOUN` for audio.
  * @property mdhdVersion - The version of the track's `mdhd`, `0` (the default) or `1`.
+ * @property sampleEntry - Optional. The track's one sample entry, which `describeInitSegment` reads: its format code, such as `"hvc1"`, `"avc1"`, `"mp4a"` or `"Opus"`,
+ *                         and for a video track the width and height its visual sample entry states, each defaulting to `0`. When given, the track's `mdia` holds a
+ *                         `minf` with the `stbl` whose `stsd` holds that entry; when omitted, the `mdia` holds no `minf`.
  * @property tkhdVersion - The version of the track's `tkhd`, `0` (the default) or `1`.
  *
  * @category Testing
@@ -422,13 +496,35 @@ export interface InitSegmentTrack extends FMp4Track {
 
   readonly handler: number;
   readonly mdhdVersion?: 0 | 1;
+  readonly sampleEntry?: { readonly format: string; readonly height?: number; readonly width?: number };
   readonly tkhdVersion?: 0 | 1;
+}
+
+// A track's `minf`, holding the `stbl` whose `stsd` declares and holds its one sample entry: a visual sample entry stating the width and height for a video track,
+// and an audio sample entry for any other. Past the entry count, the format code and the width and height, every field is written as zero.
+function makeSampleTable(handler: number, { format, height = 0, width = 0 }: NonNullable<InitSegmentTrack["sampleEntry"]>): Buffer {
+
+  // A visual sample entry's fields fill 78 bytes after its box header, its width and height at bytes 24 and 26 of them, and an audio sample entry's fill 28.
+  const fields = Buffer.alloc((handler === HDLR_TYPE_VIDE) ? 78 : 28);
+
+  if(handler === HDLR_TYPE_VIDE) {
+
+    fields.writeUInt16BE(width, 24);
+    fields.writeUInt16BE(height, 26);
+  }
+
+  // The stsd is a fullbox: its version/flags word, then the entry count, then the entries.
+  const header = Buffer.alloc(8);
+
+  header.writeUInt32BE(1, 4);
+
+  return makeContainer("minf", [makeContainer("stbl", [makeBox("stsd", Buffer.concat([ header, makeBox(format, fields) ]))])]);
 }
 
 /**
  * Build an initialization segment from its tracks: an `ftyp`, then a `moov` holding an `mvhd` and a `trak` for each track in the order given, each `trak` holding
- * the track's `tkhd` and an `mdia` with its `mdhd` and `hdlr`. These are the boxes `findVideoTrack` and `hasAudioTrack` walk, and past the fields they read and
- * the file type's brands, every field is written as zero.
+ * the track's `tkhd` and an `mdia` with its `mdhd` and `hdlr`, and with the `minf` that holds its sample entry when the track gives one. These are the boxes
+ * `findVideoTrack`, `hasAudioTrack` and `describeInitSegment` walk, and past the fields they read and the file type's brands, every field is written as zero.
  *
  * @param tracks - The segment's tracks, in order.
  *
@@ -444,8 +540,11 @@ export interface InitSegmentTrack extends FMp4Track {
  */
 export function makeInitSegment(tracks: readonly InitSegmentTrack[]): Buffer {
 
-  const traks = tracks.map(({ handler, id, mdhdVersion, timescale, tkhdVersion }) => makeContainer("trak", [ makeTkhdBox({ trackId: id, version: tkhdVersion }),
-    makeContainer("mdia", [ makeMdhdBox({ timescale, version: mdhdVersion }), makeHdlrBox(handler) ]) ]));
+  const traks = tracks.map(({ handler, id, mdhdVersion, sampleEntry, timescale, tkhdVersion }) => makeContainer("trak", [
+
+    makeTkhdBox({ trackId: id, version: tkhdVersion }),
+    makeContainer("mdia", [ makeMdhdBox({ timescale, version: mdhdVersion }), makeHdlrBox(handler), ...(sampleEntry ? [makeSampleTable(handler, sampleEntry)] : []) ])
+  ]));
 
   // The file type names its major brand, a minor version of zero and its compatible brands. The movie header is a version 0 box of zeros, which no reader here reads.
   return Buffer.concat([ makeBox("ftyp", Buffer.concat([ Buffer.from("iso5"), Buffer.alloc(4), Buffer.from("iso5mp41") ])),
@@ -454,28 +553,34 @@ export function makeInitSegment(tracks: readonly InitSegmentTrack[]): Buffer {
 
 /**
  * Build an fMP4 fragment in the layout the family's producers write: a `moof` holding an `mfhd` and the track fragment of `trackId`, then that of `secondTrack`
- * when one is given, and one `mdat` holding the first track's samples and then the second's. Each track fragment holds a `tfhd` naming its track, a `tfdt` and one
- * `trun` whose data offset is measured from the start of the `moof` to the track's first sample. Each sample is written into the `mdat` as `size` bytes of zeros,
- * whether or not its run carries the size.
+ * when one is given, and one `mdat` holding the first track's samples and then the second's. Each track fragment holds a `tfhd` naming its track, a `tfdt` stating
+ * its decode time and one `trun` whose data offset is measured from the start of the `moof` to the track's first sample. Each sample is written into the `mdat` as
+ * `size` bytes of zeros, whether or not its run carries the size.
  *
  * The first track's fragment is the one a test shapes: its header's defaults and flags, the fields its run's entries carry, and its data offset. The second track's
- * header sets default-base-is-moof alone, and its run's entries carry each sample's duration and size.
+ * header sets default-base-is-moof alone, and its run's entries carry each sample's duration and size. Each track's `tfdt` is {@link makeTfdtBox}'s for the decode
+ * time and version the track gives, a version 0 box stating zero when it gives neither.
  *
- * @param options                     - Options that shape the emitted fragment.
- * @param options.dataOffset          - The first track's data offset as written, in place of the position of its first sample, for a fragment whose run points
- *                                      somewhere other than its samples.
- * @param options.header              - The first track's `tfhd` options, as {@link makeTfhdBox} takes them, without the track_ID. Defaults to default-base-is-moof
- *                                      alone.
- * @param options.run                 - Which fields the first track's `trun` carries, and the value its first-sample flags hold, as {@link makeTrunBox} takes
- *                                      them. Defaults to each sample's duration and size in its entry and a first-sample-flags field marking a keyframe; a run
- *                                      given replaces that default whole, and the first-sample flags it carries mark a keyframe unless it picks a `sampleFlagsValue`.
- * @param options.samples             - The first track's samples, in order. Each is written to the `mdat` as its `size`, and to the run's entries as far as `run`
- *                                      says.
- * @param options.secondTrack         - A second track whose fragment and samples follow the first's.
- * @param options.secondTrack.samples - The second track's samples, in order, each written to the `mdat` as its `size` and to the run's entries with its duration
- *                                      and size.
- * @param options.secondTrack.trackId - The track_ID of the second track.
- * @param options.trackId             - The track_ID of the first track.
+ * @param options                         - Options that shape the emitted fragment.
+ * @param options.dataOffset              - The first track's data offset as written, in place of the position of its first sample, for a fragment whose run points
+ *                                          somewhere other than its samples.
+ * @param options.decodeTime              - The first track's decode time, written into its `tfdt`. Defaults to `0n`.
+ * @param options.header                  - The first track's `tfhd` options, as {@link makeTfhdBox} takes them, without the track_ID. Defaults to default-base-is-moof
+ *                                          alone.
+ * @param options.run                     - Which fields the first track's `trun` carries, and the value its first-sample flags hold, as {@link makeTrunBox} takes
+ *                                          them. Defaults to each sample's duration and size in its entry and a first-sample-flags field marking a keyframe; a run
+ *                                          given replaces that default whole, and the first-sample flags it carries mark a keyframe unless it picks a
+ *                                          `sampleFlagsValue`.
+ * @param options.samples                 - The first track's samples, in order. Each is written to the `mdat` as its `size`, and to the run's entries as far as
+ *                                          `run` says.
+ * @param options.secondTrack             - A second track whose fragment and samples follow the first's.
+ * @param options.secondTrack.decodeTime  - The second track's decode time, written into its `tfdt`. Defaults to `0n`.
+ * @param options.secondTrack.samples     - The second track's samples, in order, each written to the `mdat` as its `size` and to the run's entries with its
+ *                                          duration and size.
+ * @param options.secondTrack.tfdtVersion - The version of the second track's `tfdt`, `0` (the default) or `1`.
+ * @param options.secondTrack.trackId     - The track_ID of the second track.
+ * @param options.tfdtVersion             - The version of the first track's `tfdt`, `0` (the default) or `1`.
+ * @param options.trackId                 - The track_ID of the first track.
  *
  * @returns A complete fragment, its `moof` followed by its `mdat`.
  *
@@ -489,14 +594,16 @@ export function makeInitSegment(tracks: readonly InitSegmentTrack[]): Buffer {
  *
  * @category Testing
  */
-export function makeFragment({ dataOffset, header = {}, run = { includeDuration: true, includeSize: true, useFirstSampleFlags: true }, samples, secondTrack,
-  trackId }: {
+export function makeFragment({ dataOffset, decodeTime, header = {}, run = { includeDuration: true, includeSize: true, useFirstSampleFlags: true }, samples,
+  secondTrack, tfdtVersion, trackId }: {
   dataOffset?: number;
+  decodeTime?: bigint;
   header?: Omit<Parameters<typeof makeTfhdBox>[0], "trackId">;
   run?: Pick<Parameters<typeof makeTrunBox>[0], "includeCompositionOffset" | "includeDataOffset" | "includeDuration" | "includeSize" | "sampleFlagsValue" |
     "useFirstSampleFlags" | "usePerSampleFlags">;
   samples: readonly TrunSample[];
-  secondTrack?: { samples: readonly TrunSample[]; trackId: number };
+  secondTrack?: { decodeTime?: bigint; samples: readonly TrunSample[]; tfdtVersion?: 0 | 1; trackId: number };
+  tfdtVersion?: 0 | 1;
   trackId: number;
 }): Buffer {
 
@@ -508,9 +615,10 @@ export function makeFragment({ dataOffset, header = {}, run = { includeDuration:
   const moofOf = (firstSample: number): Buffer => makeContainer("moof", [
 
     makeBox("mfhd", Buffer.alloc(8)),
-    makeContainer("traf", [ makeTfhdBox({ ...header, trackId }), makeBox("tfdt", Buffer.alloc(8)),
+    makeContainer("traf", [ makeTfhdBox({ ...header, trackId }), makeTfdtBox({ decodeTime, version: tfdtVersion }),
       makeTrunBox({ ...run, dataOffset: dataOffset ?? firstSample, samples }) ]),
-    ...(secondTrack ? [makeContainer("traf", [ makeTfhdBox({ trackId: secondTrack.trackId }), makeBox("tfdt", Buffer.alloc(8)),
+    ...(secondTrack ? [makeContainer("traf", [ makeTfhdBox({ trackId: secondTrack.trackId }),
+      makeTfdtBox({ decodeTime: secondTrack.decodeTime, version: secondTrack.tfdtVersion }),
       makeTrunBox({ dataOffset: firstSample + firstBytes.length, includeDuration: true, includeSize: true, samples: secondTrack.samples }) ])] : [])
   ]);
 

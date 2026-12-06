@@ -170,8 +170,7 @@ export interface FMp4AudioTarget {
  * @property audioFilters        - Audio filters for FFmpeg to process. These are passed as an array of filters, and they live inside the audio target, so supplying
  *                                 one forces a transcode. Defaults to none.
  * @property fps                 - The video frames per second for the session. Defaults to 30.
- * @property hardwareDecoding    - Enable hardware-accelerated video decoding if available. Defaults to what was specified in `ffmpegOptions` when FFmpeg is at least
- *                                 8.x; on an older FFmpeg the default is always `false` regardless of what `ffmpegOptions` specifies.
+ * @property hardwareDecoding    - Enable hardware-accelerated video decoding if available. Defaults to what was specified in `ffmpegOptions`.
  * @property hardwareTranscoding - Enable hardware-accelerated video transcoding if available. Defaults to what was specified in `ffmpegOptions`.
  * @property probesize           - Number of bytes to analyze for stream information. Defaults to 5,000,000 bytes (mirrors FFmpeg's own default probesize).
  * @property timeshift           - Timeshift offset for event-based recording (in milliseconds). Defaults to 0.
@@ -293,8 +292,8 @@ function resolveBaseOptions(partial: Partial<FMp4BaseOptions>): Required<FMp4Bas
 }
 
 // Apply defaults to a partial recording options object: the input description the base resolver supplies, plus every field describing the transcode a recording
-// performs. Hardware decoding defaults vary with FFmpeg version (only the 8.x line supports it stably); hardware transcoding follows the caller's resolved config.
-// One resolver per mode, each answering a `Required<>` shape, so the compiler keeps proving a definite value for every field its assembler reads.
+// performs. Hardware decoding and hardware transcoding each follow the caller's resolved config. One resolver per mode, each answering a `Required<>` shape, so the
+// compiler keeps proving a definite value for every field its assembler reads.
 function resolveRecordingOptions(options: FfmpegOptions, partial: Partial<FMp4RecordingOptions>): Required<FMp4RecordingOptions> {
 
   return {
@@ -302,7 +301,7 @@ function resolveRecordingOptions(options: FfmpegOptions, partial: Partial<FMp4Re
     ...resolveBaseOptions(partial),
     audioFilters: partial.audioFilters ?? [],
     fps: partial.fps ?? 30,
-    hardwareDecoding: partial.hardwareDecoding ?? (options.config.codecSupport.ffmpegAtLeast(8) ? options.config.hardwareDecoding : false),
+    hardwareDecoding: partial.hardwareDecoding ?? options.config.hardwareDecoding,
     hardwareTranscoding: partial.hardwareTranscoding ?? options.config.hardwareTranscoding,
 
     // The default mirrors FFmpeg's own default probesize and is sufficient to discover the fMP4 stream's parameters before decoding begins.

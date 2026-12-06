@@ -33,7 +33,7 @@ const TARGETS: readonly TranscodeTarget[] = [
 ];
 
 // Options over a host with libx265 and libopus and no hardware, which the double reads its plan's support from.
-const OPTIONS = new FfmpegOptions({ codecSupport: makeCodecs({ encoders: { hevc: ["libx265"], opus: ["libopus"] }, ffmpegVersion: "8.0", hostSystem: "generic" }),
+const OPTIONS = new FfmpegOptions({ codecSupport: makeCodecs({ encoders: { hevc: ["libx265"], opus: ["libopus"] }, hostSystem: "generic" }),
   hardwareDecoding: false, hardwareTranscoding: false, log: silentLog(), name: (): string => "test-camera" });
 
 // The init a consumer would pass, with the signal it ends the process through.

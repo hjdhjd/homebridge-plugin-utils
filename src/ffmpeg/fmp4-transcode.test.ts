@@ -61,8 +61,7 @@ const SMALL: TranscodeTarget = { audio: null, video: { bitrate: 300, fps: 30, he
 const HALF: TranscodeTarget = { audio: null, video: { bitrate: 300, fps: 15, height: 180, idrInterval: 1, peakBitrate: 450, width: 320 } };
 
 // A host with libx265 and libopus and no hardware, whose FFmpeg is this Node binary, so a stand-in script handed in `args` runs where FFmpeg would.
-const STAND_IN_CODECS: CodecsInit = { encoders: { hevc: ["libx265"], opus: ["libopus"] }, ffmpegExec: process.execPath, ffmpegVersion: "8.0",
-  hostSystem: "generic" };
+const STAND_IN_CODECS: CodecsInit = { encoders: { hevc: ["libx265"], opus: ["libopus"] }, ffmpegExec: process.execPath, hostSystem: "generic" };
 
 // What a row varies of its options: the clock it drives, whether the hardware flags are on, and the log it reads.
 interface OptionsFlags {
@@ -208,7 +207,7 @@ describe("FfmpegTranscodeProcess - whole command lines (golden)", () => {
   test("a VideoToolbox pipeline, its decode ahead of the input and its frames on the GPU", async () => {
 
     const codecs: CodecsInit = { encoders: { h264: ["h264_videotoolbox"], hevc: [ "hevc_videotoolbox", "libx265" ], opus: ["libopus"] }, ffmpegExec: process.execPath,
-      ffmpegVersion: "8.0", hostSystem: "macOS.Apple", hwAccels: ["videotoolbox"] };
+      hostSystem: "macOS.Apple", hwAccels: ["videotoolbox"] };
 
     assert.deepEqual(await commandLine({ initSegment: H264_INIT, targets: [FULL] }, codecs, true), [
 

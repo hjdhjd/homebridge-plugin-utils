@@ -1,11 +1,11 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * ffmpeg/options.test.ts: Unit tests for the FfmpegOptions encoder / decoder arg builder. Pure-function coverage driven by an in-memory FfmpegCodecs stand-in so the
- * permutations of host system (macOS.Apple / macOS.Intel / raspbian / generic+QSV / plain generic), hardware decoding/transcoding flags, FFmpeg version (7.x vs 8.x
- * flows), and encoder options are exercised without spawning any processes.
+ * permutations of host system (macOS.Apple / macOS.Intel / raspbian / generic+QSV / plain generic), hardware decoding/transcoding flags, and encoder options are
+ * exercised without spawning any processes.
  *
- * The class under test only consumes a narrow slice of `FfmpegCodecs` - three capability predicates (`hasDecoder`, `hasEncoder`, `hasHwAccel`), the `ffmpegAtLeast`
- * version-comparison method, and three readonly scalars (`cpuGeneration`, `gpuMem`, `hostSystem`). Those are what the fixture builder supplies; the real probe / spawn
+ * The class under test only consumes a narrow slice of `FfmpegCodecs` - the capability predicates (`hasDecoder`, `hasEncoder`, `hasHwAccel`) and the readonly scalars
+ * (`cpuGeneration`, `gpuMem`, `hostSystem`). Those are what the fixture builder supplies; the real probe / spawn
  * infrastructure is out of scope for this file and covered separately by `codecs.test.ts` plus the integration suite at the bottom of this file, which auto-enables
  * when an FFmpeg binary is discoverable on PATH. See `integration.helpers.ts` for the full gate semantics.
  */
@@ -56,8 +56,8 @@ function makeOptions(codecsInit: CodecsInit, flags: MakeOptionsFlags = {}):
 }
 
 // Platform codec presets. Each captures the minimum codec / accelerator / host combination that makes the targeted FFmpeg hardware path live. Tests spread a preset and
-// override only what varies per case (ffmpegVersion, cpuGeneration, host variant for Intel Mac, extra decoders for AV1), so the test body surfaces its *variation*
-// rather than re-declaring the shared platform scaffold. Axes that shift between tests (cpuGeneration, ffmpegVersion) intentionally stay off the presets.
+// override only what varies per case (cpuGeneration, host variant for Intel Mac, extra decoders for AV1), so the test body surfaces its *variation* rather than
+// re-declaring the shared platform scaffold. The axis that shifts between tests, cpuGeneration, intentionally stays off the presets.
 
 // Intel QSV hardware acceleration. H.264 encode + H.264/HEVC decode are the baseline that makes configureHwAccel autopromote hardware decoding on a generic host.
 const QSV_CODECS: CodecsInit = {
@@ -336,7 +336,7 @@ describe("FfmpegOptions - videoDecoder", () => {
     // An unknown codec resolves hardware decoding off in the pipeline resolver, so the return is empty even on hosts that decode H.264 on hardware, and typos can never
     // leak into argv.
     for(const options of [ makeOptions({ hostSystem: "generic" }).options, makeOptions(QSV_CODECS, HW_TRANSCODE).options,
-      makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL).options ]) {
+      makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL).options ]) {
 
       assert.deepEqual(options.videoDecoder({ inputCodec: "vp9" }), []);
     }
@@ -350,11 +350,10 @@ describe("FfmpegOptions - videoDecoder", () => {
     assertHasArg(args, "-hwaccel", "videotoolbox");
   });
 
-  test("macOS FFmpeg 8.x keeps decoded frames on the GPU with -hwaccel_output_format videotoolbox_vld when a hardware encoder consumes them", () => {
+  test("macOS keeps decoded frames on the GPU with -hwaccel_output_format videotoolbox_vld when a hardware encoder consumes them", () => {
 
-    // The 8.x branch carries an extra pair of args for explicit output-format selection, emitted for a pipeline whose encoder runs on the GPU too. This test freezes that
-    // version-gated behavior.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    // The decoder carries an extra pair of args for explicit output-format selection, emitted for a pipeline whose encoder runs on the GPU too.
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const args = options.videoDecoder({ inputCodec: "h264" });
 
     assertHasArg(args, "-hwaccel_output_format", "videotoolbox_vld");
@@ -419,7 +418,7 @@ describe("FfmpegOptions - videoDecoder", () => {
 
     // The macOS branch in videoDecoder is codec-agnostic for h264 and hevc - both receive the same -hwaccel videotoolbox args. AV1 is gated separately (see the gate
     // tests below), so it's deliberately NOT asserted equal here.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const h264Args = options.videoDecoder({ inputCodec: "h264" });
     const hevcArgs = options.videoDecoder({ inputCodec: "hevc" });
 
@@ -428,22 +427,11 @@ describe("FfmpegOptions - videoDecoder", () => {
     assertHasArg(h264Args, "-hwaccel_output_format", "videotoolbox_vld");
   });
 
-  test("macOS pre-8.x videoDecoder omits -hwaccel_output_format for h264/hevc", () => {
+  test("macOS AV1 hardware decode is enabled on Apple Silicon M3+ (every condition met)", () => {
 
-    // The `-hwaccel_output_format videotoolbox_vld` arg only appears on FFmpeg 8.x. Pre-8.x emits just `-hwaccel videotoolbox`. Exercised on h264 (AV1 on pre-8.x is
-    // the gate-matrix concern, covered separately below).
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1" }, HW_DECODE);
-    const args = options.videoDecoder({ inputCodec: "h264" });
-
-    assertHasArg(args, "-hwaccel", "videotoolbox");
-    assert.equal(args.includes("-hwaccel_output_format"), false, "pre-8.x macOS must not emit -hwaccel_output_format");
-  });
-
-  test("macOS AV1 hardware decode is enabled on Apple Silicon M3+ + FFmpeg 8.x (all three conditions met)", () => {
-
-    // AV1 hardware decode via VideoToolbox requires: (a) Apple Silicon M3+ (cpuGeneration >= 3), (b) FFmpeg 8.0 or newer, (c) hostSystem macOS.Apple. All three must
-    // hold. cpuGeneration mirrors the M-series generation (M3 maps to 3, M4 maps to 4, ...).
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3, ffmpegVersion: "8.0" }, HW_FULL);
+    // AV1 hardware decode via VideoToolbox requires: (a) Apple Silicon M3+ (cpuGeneration >= 3), (b) hostSystem macOS.Apple. Each must hold. cpuGeneration mirrors
+    // the M-series generation (M3 maps to 3, M4 maps to 4, ...).
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3 }, HW_FULL);
     const args = options.videoDecoder({ inputCodec: "av1" });
 
     assertHasArg(args, "-hwaccel", "videotoolbox");
@@ -454,47 +442,24 @@ describe("FfmpegOptions - videoDecoder", () => {
 
     // M1 and M2 lack AV1 hardware decode. Emitting -hwaccel videotoolbox anyway would cause FFmpeg to either fall back to software or error. Returning [] makes the
     // fallback explicit and safe.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 2, ffmpegVersion: "8.0" }, HW_DECODE);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 2 }, HW_DECODE);
 
     assert.deepEqual(options.videoDecoder({ inputCodec: "av1" }), [], "AV1 on pre-M3 Apple Silicon must return [] so FFmpeg falls back to software decode");
   });
 
-  test("macOS AV1 hardware decode returns [] on M3+ Apple Silicon with FFmpeg 7.x (VT AV1 decoder absent pre-8.0)", () => {
+  test("macOS.Intel AV1 hardware decode returns [] (no Intel VT AV1 support ever)", () => {
 
-    // FFmpeg 8.0 was the first release to ship the VideoToolbox AV1 decoder. Emitting -hwaccel videotoolbox on an older FFmpeg build would cause a runtime failure
-    // even on otherwise-capable M3+ silicon. The gate must treat the FFmpeg version as a hard floor regardless of hardware generation.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3, ffmpegVersion: "7.1" }, HW_DECODE);
+    // Intel Macs never shipped AV1 hardware decode through VideoToolbox, so the gate returns [] - Intel Mac is a hard "no" for AV1.
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, HW_DECODE);
 
-    assert.deepEqual(options.videoDecoder({ inputCodec: "av1" }), [], "AV1 on FFmpeg 7.x must return [] - VideoToolbox AV1 decoder requires FFmpeg 8.0+");
-  });
-
-  test("macOS.Intel AV1 hardware decode returns [] regardless of FFmpeg version (no Intel VT AV1 support ever)", () => {
-
-    // Intel Macs never shipped AV1 hardware decode through VideoToolbox. The gate returns [] independent of ffmpegVersion - Intel Mac is a hard "no" for AV1.
-    const eightX = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0", hostSystem: "macOS.Intel" }, HW_DECODE);
-
-    assert.deepEqual(eightX.options.videoDecoder({ inputCodec: "av1" }), [], "AV1 on Intel Mac (FFmpeg 8.x) must return []");
-
-    const sevenX = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1", hostSystem: "macOS.Intel" }, HW_DECODE);
-
-    assert.deepEqual(sevenX.options.videoDecoder({ inputCodec: "av1" }), [], "AV1 on Intel Mac (FFmpeg 7.x) must return []");
+    assert.deepEqual(options.videoDecoder({ inputCodec: "av1" }), [], "AV1 on Intel Mac must return []");
   });
 
   test("macOS h264/hevc still emit args on pre-M3 Apple Silicon (the AV1 gate is AV1-specific)", () => {
 
     // Regression guard: the AV1 gate must not accidentally block h264 or hevc on older silicon. Without this test a future refactor could widen the gate and silently
     // break hardware decode for the common-case codecs on M1 / M2.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 2, ffmpegVersion: "8.0" }, HW_DECODE);
-
-    assertHasArg(options.videoDecoder({ inputCodec: "h264" }), "-hwaccel", "videotoolbox");
-    assertHasArg(options.videoDecoder({ inputCodec: "hevc" }), "-hwaccel", "videotoolbox");
-  });
-
-  test("macOS h264/hevc still emit args on FFmpeg 7.x (the AV1 gate's version check is AV1-specific)", () => {
-
-    // Companion regression guard: the FFmpeg-version component of the AV1 gate must not accidentally block h264 or hevc on pre-8.0 builds. VT h264 and hevc decoders
-    // have been available for many FFmpeg versions and must continue to emit args on 7.x.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3, ffmpegVersion: "7.1" }, HW_DECODE);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 2 }, HW_DECODE);
 
     assertHasArg(options.videoDecoder({ inputCodec: "h264" }), "-hwaccel", "videotoolbox");
     assertHasArg(options.videoDecoder({ inputCodec: "hevc" }), "-hwaccel", "videotoolbox");
@@ -503,7 +468,7 @@ describe("FfmpegOptions - videoDecoder", () => {
   test("macOS.Intel h264/hevc still emit args (the AV1 gate is AV1-specific)", () => {
 
     // Same regression guard for Intel Mac: the AV1 gate must not accidentally block h264 or hevc.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0", hostSystem: "macOS.Intel" }, HW_DECODE);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, HW_DECODE);
 
     assertHasArg(options.videoDecoder({ inputCodec: "h264" }), "-hwaccel", "videotoolbox");
     assertHasArg(options.videoDecoder({ inputCodec: "hevc" }), "-hwaccel", "videotoolbox");
@@ -527,9 +492,9 @@ describe("FfmpegOptions - decoded frame residency", () => {
       "so the software chain runs on the CPU from its first filter, with no download");
   });
 
-  test("a hardware decode feeding a software encode asks for no GPU output and downloads nothing on macOS FFmpeg 8.x", () => {
+  test("a hardware decode feeding a software encode asks for no GPU output and downloads nothing on macOS", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
 
     assert.deepEqual(options.videoDecoder({ ...softwareEncode, inputCodec: "h264" }), [ "-hwaccel", "videotoolbox" ],
       "the decoder hands its frames over in system memory");
@@ -540,7 +505,7 @@ describe("FfmpegOptions - decoded frame residency", () => {
   test("a configuration that decodes on hardware and encodes in software describes that pipeline when no state is passed", () => {
 
     // The class config is the default pipeline, so on a decode-only macOS configuration the decoder and the encoder both default to the software-encode pairing.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_DECODE);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_DECODE);
 
     assert.deepEqual(options.videoDecoder({ inputCodec: "h264" }), [ "-hwaccel", "videotoolbox" ], "the decoder hands its frames over in system memory");
     assert.equal(filterChain(options.streamEncoder(BASE_ENCODER_OPTIONS)).includes("hwdownload"), false, "and the software encode it feeds downloads nothing");
@@ -549,7 +514,7 @@ describe("FfmpegOptions - decoded frame residency", () => {
   test("a hardware decode feeding a hardware encode still keeps its frames on the GPU", () => {
 
     const qsv = makeOptions(QSV_CODECS, HW_TRANSCODE).options;
-    const macOS = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL).options;
+    const macOS = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL).options;
 
     for(const decoderArgs of [ qsv.videoDecoder({ inputCodec: "h264" }), qsv.videoDecoder({ ...BASE_ENCODER_OPTIONS, inputCodec: "h264" }) ]) {
 
@@ -568,7 +533,7 @@ describe("FfmpegOptions - decoded frame residency", () => {
   test("the decoder resolves the pipeline's flags exactly as the encoders do, so a flag can only be turned off", () => {
 
     // A decode-only class config: a per-call request for hardware encoding is clamped away, and a per-call opt-out of hardware decoding is honored.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_DECODE);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_DECODE);
 
     assert.deepEqual(options.videoDecoder({ hardwareTranscoding: true, inputCodec: "h264" }), [ "-hwaccel", "videotoolbox" ],
       "a hardware encode the class config has turned off cannot be requested per call");
@@ -582,11 +547,11 @@ describe("FfmpegOptions - decoded frame residency", () => {
     // feeds uploads the frames it receives in system memory, with the device that upload needs.
     const cases: { codec: string; host: CodecsInit; init: string; name: string; scaler: string; upload: string }[] = [
 
-      { codec: "av1", host: { ...VIDEOTOOLBOX_CODECS, cpuGeneration: 2, ffmpegVersion: "8.0" }, init: "videotoolbox=hw", name: "M2 with FFmpeg 8",
+      { codec: "av1", host: { ...VIDEOTOOLBOX_CODECS, cpuGeneration: 2 }, init: "videotoolbox=hw", name: "M2",
         scaler: "scale_vt=", upload: "format=nv12, hwupload, " },
-      { codec: "av1", host: { ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "9.0.1", hostSystem: "macOS.Intel" }, init: "videotoolbox=hw", name: "Intel Mac with FFmpeg 9",
+      { codec: "av1", host: { ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, init: "videotoolbox=hw", name: "Intel Mac",
         scaler: "scale_vt=", upload: "format=nv12, hwupload, " },
-      { codec: "vp9", host: { ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3, ffmpegVersion: "8.0" }, init: "videotoolbox=hw", name: "an unsupported codec on M3",
+      { codec: "vp9", host: { ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3 }, init: "videotoolbox=hw", name: "an unsupported codec on M3",
         scaler: "scale_vt=", upload: "format=nv12, hwupload, " },
       { codec: "av1", host: { ...QSV_CODECS, cpuGeneration: 10 }, init: "qsv=hw", name: "10th-generation Quick Sync", scaler: "vpp_qsv=", upload: "hwupload, " },
       { codec: "vp9", host: { ...QSV_CODECS, cpuGeneration: 12 }, init: "qsv=hw", name: "an unsupported codec on Quick Sync", scaler: "vpp_qsv=", upload: "hwupload, " }
@@ -607,12 +572,11 @@ describe("FfmpegOptions - decoded frame residency", () => {
 
   test("a source the host's hardware decoder can take keeps its frames on the GPU from decoder to encoder", () => {
 
-    // The counterpart rows: AV1 on Apple M3 with FFmpeg 8 and on 11th-generation Quick Sync decodes on hardware, so the decoder keeps its frames on the GPU and the chain
-    // neither uploads nor initializes a device of its own.
+    // The counterpart rows: AV1 on Apple M3 and on 11th-generation Quick Sync decodes on hardware, so the decoder keeps its frames on the GPU and the chain neither
+    // uploads nor initializes a device of its own.
     const cases: { decoder: string[]; host: CodecsInit; name: string }[] = [
 
-      { decoder: [ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" ], host: { ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3, ffmpegVersion: "8.0" },
-        name: "M3 with FFmpeg 8" },
+      { decoder: [ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" ], host: { ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3 }, name: "M3" },
       { decoder: [ "-hwaccel", "qsv", "-hwaccel_output_format", "qsv", "-codec:v", "av1_qsv" ], host: { ...QSV_CODECS, cpuGeneration: 11 },
         name: "11th-generation Quick Sync" }
     ];
@@ -637,18 +601,13 @@ describe("FfmpegOptions - decoded frame residency", () => {
 
     for(const host of [ "macOS.Apple", "macOS.Intel" ]) {
 
-      for(const ffmpegVersion of [ "8.0", "9.0.1" ]) {
+      const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem: host }, HW_FULL);
+      const gpuOutput = [ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" ];
 
-        const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion, hostSystem: host }, HW_FULL);
-        const label = host + " " + ffmpegVersion;
-        const gpuOutput = [ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" ];
-
-        assert.deepEqual(options.videoDecoder({ ...withFilters, inputCodec: "hevc" }), [ "-hwaccel", "videotoolbox" ],
-          label + ": frames reach the chain in system memory");
-        assert.deepEqual(options.videoDecoder({ ...withFilters, inputCodec: "hevc", videoFilters: [] }), gpuOutput,
-          label + ": an empty filter list keeps the frames on the GPU");
-        assert.deepEqual(options.videoDecoder({ inputCodec: "hevc" }), gpuOutput, label + ": omitting the pipeline describes one with no caller filters");
-      }
+      assert.deepEqual(options.videoDecoder({ ...withFilters, inputCodec: "hevc" }), [ "-hwaccel", "videotoolbox" ], host + ": frames reach the chain in system memory");
+      assert.deepEqual(options.videoDecoder({ ...withFilters, inputCodec: "hevc", videoFilters: [] }), gpuOutput,
+        host + ": an empty filter list keeps the frames on the GPU");
+      assert.deepEqual(options.videoDecoder({ inputCodec: "hevc" }), gpuOutput, host + ": omitting the pipeline describes one with no caller filters");
     }
 
     const qsv = makeOptions(QSV_CODECS, HW_TRANSCODE).options;
@@ -661,9 +620,9 @@ describe("FfmpegOptions - decoded frame residency", () => {
 describe("FfmpegOptions - hardware decoder refusal", () => {
 
   // A refusal is the host's hardware decoder declining the stream it was handed, which FfmpegProcess reads on FFmpeg's stderr and reports through
-  // markHardwareDecoderRefusal. These rows run on a macOS Apple host with FFmpeg 8 and hardware decoding and transcoding on, where an unmarked pipeline keeps its
-  // decoded frames on the GPU, and they hold a marked instance to the pipeline its caller would get by passing hardwareDecoding: false.
-  const host: CodecsInit = { ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" };
+  // markHardwareDecoderRefusal. These rows run on a macOS Apple host with hardware decoding and transcoding on, where an unmarked pipeline keeps its decoded frames
+  // on the GPU, and they hold a marked instance to the pipeline its caller would get by passing hardwareDecoding: false.
+  const host: CodecsInit = VIDEOTOOLBOX_CODECS;
   const pipeline: VideoEncoderOptions = { ...BASE_ENCODER_OPTIONS, inputCodec: "h264" };
   const softwareDecode: VideoEncoderOptions = { ...pipeline, hardwareDecoding: false };
 
@@ -780,9 +739,9 @@ describe("FfmpegOptions - hardware decoder refusal", () => {
 describe("FfmpegOptions - 10-bit sources", () => {
 
   // Every HomeKit stream is 8-bit H.264, so every pipeline has to turn a 10-bit source into 8-bit somewhere FFmpeg can do it. These rows lock in where each path does
-  // it: libx264 through its input format, Quick Sync in its GPU scaler, and VideoToolbox in the upload that closes a chain running on the CPU, in the encoder itself
-  // when its frames arrive on the GPU, or before FFmpeg 8 in FFmpeg's conversion into the only 8-bit formats the encoder takes from system memory. The integration
-  // suite at the bottom of this file runs the same argv against real 8-bit and 10-bit sources where the host allows.
+  // it: libx264 through its input format, Quick Sync in its GPU scaler, and VideoToolbox in the upload that closes a chain running on the CPU or in the encoder
+  // itself when its frames arrive on the GPU. The integration suite at the bottom of this file runs the same argv against real 8-bit and 10-bit sources where the
+  // host allows.
 
   test("every libx264 encode fixes its input to 8-bit yuv420p, whichever host and decoder feed it", () => {
 
@@ -796,10 +755,8 @@ describe("FfmpegOptions - 10-bit sources", () => {
         name: "plain software with caller filters" },
       { args: makeOptions(QSV_CODECS, HW_TRANSCODE).options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareTranscoding: false }),
         name: "Quick Sync decode feeding libx264" },
-      { args: makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_DECODE).options.streamEncoder(BASE_ENCODER_OPTIONS),
-        name: "VideoToolbox FFmpeg 8.x decode feeding libx264" },
-      { args: makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1" }, HW_DECODE).options.streamEncoder(BASE_ENCODER_OPTIONS),
-        name: "VideoToolbox FFmpeg 7.x decode feeding libx264" },
+      { args: makeOptions(VIDEOTOOLBOX_CODECS, HW_DECODE).options.streamEncoder(BASE_ENCODER_OPTIONS),
+        name: "VideoToolbox decode feeding libx264" },
       { args: makeOptions(RASPBIAN_CODECS, HW_FULL).options.recordEncoder(BASE_ENCODER_OPTIONS), name: "Raspberry Pi recording fallback" }
     ];
 
@@ -866,34 +823,30 @@ describe("FfmpegOptions - 10-bit sources", () => {
 
   test("no VideoToolbox chain downloads frames, because no download fixed to one format can carry a 10-bit source", () => {
 
-    // scale_vt keeps the format of the frames context it was handed, so a download after it could only ever serve one bit depth. Whatever the decode mode, FFmpeg
-    // version, crop, or caller filters, a VideoToolbox chain either stays on the GPU to the encoder or runs on the CPU and uploads at its tail.
+    // scale_vt keeps the format of the frames context it was handed, so a download after it could only ever serve one bit depth. Whatever the decode mode, crop, or
+    // caller filters, a VideoToolbox chain either stays on the GPU to the encoder or runs on the CPU and uploads at its tail.
     for(const hostSystem of [ "macOS.Apple", "macOS.Intel" ]) {
 
-      for(const ffmpegVersion of [ "7.1", "8.0", "9.0.1" ]) {
+      for(const crop of [ undefined, { height: 0.5, width: 0.5, x: 0.25, y: 0.25 } ]) {
 
-        for(const crop of [ undefined, { height: 0.5, width: 0.5, x: 0.25, y: 0.25 } ]) {
+        const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem }, { ...HW_FULL, ...(crop ? { crop } : {}) });
 
-          const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion, hostSystem }, { ...HW_FULL, ...(crop ? { crop } : {}) });
+        for(const hardwareDecoding of [ undefined, false ]) {
 
-          for(const hardwareDecoding of [ undefined, false ]) {
+          for(const videoFilters of [ undefined, CALLER_VIDEO_FILTERS ]) {
 
-            for(const videoFilters of [ undefined, CALLER_VIDEO_FILTERS ]) {
+            const pipeline: VideoEncoderOptions = { ...BASE_ENCODER_OPTIONS, ...((hardwareDecoding === undefined) ? {} : { hardwareDecoding }),
+              ...(videoFilters ? { videoFilters } : {}) };
+            const chain = filterChain(options.streamEncoder(pipeline));
+            const label = hostSystem + " " + JSON.stringify({ crop: Boolean(crop), hardwareDecoding, videoFilters: Boolean(videoFilters) }) + " - got " + chain;
 
-              const pipeline: VideoEncoderOptions = { ...BASE_ENCODER_OPTIONS, ...((hardwareDecoding === undefined) ? {} : { hardwareDecoding }),
-                ...(videoFilters ? { videoFilters } : {}) };
-              const chain = filterChain(options.streamEncoder(pipeline));
-              const label = hostSystem + " " + ffmpegVersion + " " + JSON.stringify({ crop: Boolean(crop), hardwareDecoding, videoFilters: Boolean(videoFilters) }) +
-                " - got " + chain;
+            assert.equal(chain.includes("hwdownload"), false, "no download: " + label);
 
-              assert.equal(chain.includes("hwdownload"), false, "no download: " + label);
+            // Wherever the chain uploads, the upload closes a CPU chain or opens a GPU one, and it always converts to the transfer format first.
+            if(chain.includes("hwupload")) {
 
-              // Wherever the chain uploads, the upload closes a CPU chain or opens a GPU one, and it always converts to the transfer format first.
-              if(chain.includes("hwupload")) {
-
-                assert.ok(chain.includes("format=nv12, hwupload"), "the upload converts to nv12 first: " + label);
-                assert.ok(chain.endsWith("hwupload") || chain.includes("hwupload, scale_vt="), "the upload closes the chain or feeds scale_vt: " + label);
-              }
+              assert.ok(chain.includes("format=nv12, hwupload"), "the upload converts to nv12 first: " + label);
+              assert.ok(chain.endsWith("hwupload") || chain.includes("hwupload, scale_vt="), "the upload closes the chain or feeds scale_vt: " + label);
             }
           }
         }
@@ -903,8 +856,8 @@ describe("FfmpegOptions - 10-bit sources", () => {
 
   test("the decoder, the upload, and the device init agree about where every pipeline's frames are", () => {
 
-    // One pipeline description decides each of them, so they can never disagree. Across every hardware host, FFmpeg version, source, crop, decode mode, and
-    // caller-filter choice: a decoder that keeps its frames on the GPU feeds a chain that neither uploads nor scales in software; a decoder that emits no hardware args
+    // One pipeline description decides each of them, so they can never disagree. Across every hardware host, source, crop, decode mode, and caller-filter choice: a
+    // decoder that keeps its frames on the GPU feeds a chain that neither uploads nor scales in software; a decoder that emits no hardware args
     // feeds a hardware encode that uploads wherever its platform uploads; a chain that uploads initializes the device its upload needs, and only such a chain does;
     // crop always opens the chain on frames in system memory; and caller filters always run in system memory, after any GPU stage has handed its frames back.
     const hosts: { codecs: CodecsInit; flags: MakeOptionsFlags; name: string }[] = [
@@ -920,56 +873,53 @@ describe("FfmpegOptions - 10-bit sources", () => {
 
     for(const { codecs, flags, name } of hosts) {
 
-      for(const ffmpegVersion of [ "7.1", "8.0" ]) {
+      // Whether this platform's hardware encode takes frames from system memory through an explicit upload.
+      const platformUploads = (name === "Quick Sync") || name.startsWith("macOS");
 
-        // Whether this platform's hardware encode takes frames from system memory through an explicit upload.
-        const platformUploads = (name === "Quick Sync") || (name.startsWith("macOS") && (ffmpegVersion === "8.0"));
+      for(const { cpuGeneration, inputCodec } of sources) {
 
-        for(const { cpuGeneration, inputCodec } of sources) {
+        for(const crop of [ undefined, { height: 0.5, width: 0.5, x: 0.25, y: 0.25 } ]) {
 
-          for(const crop of [ undefined, { height: 0.5, width: 0.5, x: 0.25, y: 0.25 } ]) {
+          const { options } = makeOptions({ ...codecs, cpuGeneration }, { ...flags, ...(crop ? { crop } : {}) });
 
-            const { options } = makeOptions({ ...codecs, cpuGeneration, ffmpegVersion }, { ...flags, ...(crop ? { crop } : {}) });
+          for(const hardwareDecoding of [ undefined, false ]) {
 
-            for(const hardwareDecoding of [ undefined, false ]) {
+            for(const videoFilters of [ undefined, CALLER_VIDEO_FILTERS ]) {
 
-              for(const videoFilters of [ undefined, CALLER_VIDEO_FILTERS ]) {
+              const pipeline: VideoEncoderOptions = { ...BASE_ENCODER_OPTIONS, ...((hardwareDecoding === undefined) ? {} : { hardwareDecoding }), inputCodec,
+                ...(videoFilters ? { videoFilters } : {}) };
+              const args = options.streamEncoder(pipeline);
+              const chain = filterChain(args);
+              const decoderArgs = options.videoDecoder(pipeline);
+              const framesOnGpu = decoderArgs.includes("-hwaccel_output_format");
+              const label = name + " " + JSON.stringify({ cpuGeneration, crop: Boolean(crop), hardwareDecoding, inputCodec, videoFilters: Boolean(videoFilters) }) +
+                " - got " + chain;
 
-                const pipeline: VideoEncoderOptions = { ...BASE_ENCODER_OPTIONS, ...((hardwareDecoding === undefined) ? {} : { hardwareDecoding }), inputCodec,
-                  ...(videoFilters ? { videoFilters } : {}) };
-                const args = options.streamEncoder(pipeline);
-                const chain = filterChain(args);
-                const decoderArgs = options.videoDecoder(pipeline);
-                const framesOnGpu = decoderArgs.includes("-hwaccel_output_format");
-                const label = name + " " + ffmpegVersion + " " + JSON.stringify({ cpuGeneration, crop: Boolean(crop), hardwareDecoding, inputCodec,
-                  videoFilters: Boolean(videoFilters) }) + " - got " + chain;
+              assert.equal(args.includes("-init_hw_device"), chain.includes("hwupload"), "the device is initialized exactly when the chain uploads: " + label);
 
-                assert.equal(args.includes("-init_hw_device"), chain.includes("hwupload"), "the device is initialized exactly when the chain uploads: " + label);
+              if(framesOnGpu) {
 
-                if(framesOnGpu) {
+                assert.equal(chain.includes("hwupload"), false, "GPU frames are not uploaded: " + label);
+                assert.equal(chain.includes("scale="), false, "GPU frames never reach the software scaler: " + label);
+              }
 
-                  assert.equal(chain.includes("hwupload"), false, "GPU frames are not uploaded: " + label);
-                  assert.equal(chain.includes("scale="), false, "GPU frames never reach the software scaler: " + label);
-                }
+              if(!decoderArgs.length && platformUploads) {
 
-                if(!decoderArgs.length && platformUploads) {
+                assert.ok(chain.includes("hwupload"), "frames decoded in software are uploaded to the hardware encoder: " + label);
+              }
 
-                  assert.ok(chain.includes("hwupload"), "frames decoded in software are uploaded to the hardware encoder: " + label);
-                }
+              if(crop) {
 
-                if(crop) {
+                assert.equal(framesOnGpu, false, "a crop keeps the decoded frames in system memory: " + label);
+                assert.ok(chain.startsWith("crop="), "crop opens the chain, ahead of every transfer: " + label);
+              }
 
-                  assert.equal(framesOnGpu, false, "a crop keeps the decoded frames in system memory: " + label);
-                  assert.ok(chain.startsWith("crop="), "crop opens the chain, ahead of every transfer: " + label);
-                }
+              if(videoFilters) {
 
-                if(videoFilters) {
+                const ahead = chain.slice(0, chain.indexOf(videoFilters[0] ?? ""));
 
-                  const ahead = chain.slice(0, chain.indexOf(videoFilters[0] ?? ""));
-
-                  assert.ok(ahead.lastIndexOf("hwdownload") >= ahead.lastIndexOf("hwupload"), "no upload stands between the caller filters and system memory: " + label);
-                  assert.ok(!framesOnGpu || ahead.includes("hwdownload"), "GPU frames are downloaded ahead of the caller filters: " + label);
-                }
+                assert.ok(ahead.lastIndexOf("hwdownload") >= ahead.lastIndexOf("hwupload"), "no upload stands between the caller filters and system memory: " + label);
+                assert.ok(!framesOnGpu || ahead.includes("hwdownload"), "GPU frames are downloaded ahead of the caller filters: " + label);
               }
             }
           }
@@ -1039,8 +989,8 @@ describe("FfmpegOptions - streamEncoder (software path)", () => {
   test("libx264 fed by a hardware decode runs its whole chain on the CPU with no hwdownload", () => {
 
     // A hardware decoder feeding a software encode hands its frames over in system memory, so the libx264 chain needs no download ahead of its scale. Exercised on
-    // macOS 8.x, whose decoder would otherwise keep frames on the GPU.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_DECODE);
+    // macOS, whose decoder would otherwise keep frames on the GPU.
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_DECODE);
     const args = options.streamEncoder(BASE_ENCODER_OPTIONS);
     const chain = filterChain(args);
 
@@ -1094,11 +1044,10 @@ describe("FfmpegOptions - streamEncoder (hardware paths)", () => {
     assert.equal(args.includes("-q:v"), false);
   });
 
-  test("macOS FFmpeg 8.x + hardware encoding only (software decoding) emits -init_hw_device videotoolbox=hw", () => {
+  test("macOS hardware encoding only (software decoding) emits -init_hw_device videotoolbox=hw", () => {
 
-    // When hardware transcoding is on but hardware decoding is off, the class initializes the hardware device explicitly. On FFmpeg 8.x this is a VideoToolbox device;
-    // pre-8.x macOS does not emit an init_hw_device arg at all.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    // When hardware transcoding is on but hardware decoding is off, the class initializes the hardware device explicitly. On macOS this is a VideoToolbox device.
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false });
 
     assertHasArg(args, "-init_hw_device", "videotoolbox=hw");
@@ -1195,22 +1144,11 @@ describe("FfmpegOptions - streamEncoder (hardware paths)", () => {
     assert.equal(smartFalse.includes("-global_quality"), false, "raspbian must never emit -global_quality regardless of smartQuality");
   });
 
-  test("macOS FFmpeg 7.x software-decode + hardware-transcode omits -init_hw_device (pre-8.x break)", () => {
-
-    // The pre-8.x macOS branch in getHardwareDeviceInit breaks without emitting init_hw_device. The hardware encoder still works (via the existing device context),
-    // but no explicit device initialization is emitted. This test locks the version-gated behavior so a future drop of the pre-8.x branch would be a visible change.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1" }, HW_FULL);
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false });
-
-    assert.equal(args.includes("-init_hw_device"), false, "pre-8.x macOS must not emit -init_hw_device");
-    assertHasArg(args, "-codec:v", "h264_videotoolbox");
-  });
-
   test("macOS hardware-decode + hardware-transcode omits -init_hw_device (decoder already set it up)", () => {
 
     // getHardwareDeviceInit only fires when the chain uploads. When both sides are hardware and the chain scales on the GPU, the frames stay on the decoder's device
     // context from end to end and a device of our own would be redundant. This test locks that contract.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const args = options.streamEncoder(BASE_ENCODER_OPTIONS);
 
     assert.equal(args.includes("-init_hw_device"), false, "HW-decode + HW-transcode must not re-init the hardware device");
@@ -1378,8 +1316,8 @@ describe("FfmpegOptions - cropFilter", () => {
   test("crop ordering (software path, HW-decode + SW-encode): [crop, scale] - the decoder hands frames over on the CPU, so crop leads", () => {
 
     // A hardware decoder feeding a software encode hands its frames over in system memory, so no transfer leads the chain and crop is its first filter. Exercised on
-    // macOS 8.x, whose decoder would otherwise keep frames on the GPU.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" },
+    // macOS, whose decoder would otherwise keep frames on the GPU.
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS,
       { ...HW_DECODE, crop: { height: 0.75, width: 0.75, x: 0.0, y: 0.0 } });
     const chain = filterChain(options.streamEncoder(BASE_ENCODER_OPTIONS));
 
@@ -1408,9 +1346,9 @@ describe("FfmpegOptions - cropFilter", () => {
 
   test("crop ordering (hardware path, SW-decode + HW-encode): [crop, hwupload, scaler]", () => {
 
-    // Transfer is an upload (CPU->GPU). Crop sits BEFORE upload so it sees CPU frames before they move to the GPU. Exercised on macOS 8.x where the upload filter is
+    // Transfer is an upload (CPU->GPU). Crop sits BEFORE upload so it sees CPU frames before they move to the GPU. Exercised on macOS, where the upload filter is
     // `hwupload` and the scaler is `scale_vt`.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" },
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS,
       { ...HW_FULL, crop: { height: 0.5, width: 0.5, x: 0.25, y: 0.25 } });
     const chain = filterChain(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false }));
 
@@ -1428,7 +1366,7 @@ describe("FfmpegOptions - cropFilter", () => {
     // On a GPU frame FFmpeg's crop only records the region in the frame's metadata, which scale_vt never reads, so a crop ahead of scale_vt on GPU frames is silently
     // lost. A configured crop therefore keeps the decoded frames in system memory: crop cuts the region itself, and the chain takes the shape a software decode takes -
     // the upload that converts to the transfer format, then the GPU scaler - with the device that upload needs initialized explicitly.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" },
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS,
       { ...HW_FULL, crop: { height: 0.5, width: 0.5, x: 0.25, y: 0.25 } });
     const args = options.streamEncoder(BASE_ENCODER_OPTIONS);
 
@@ -1461,25 +1399,15 @@ describe("FfmpegOptions - hardware transfer filter matrix (upload paths)", () =>
   // encoder options to an instance whose class-level hardwareTranscoding is true. The filter appears inside the streamEncoder's `-filter:v` chain via
   // hardwareFilterChain.
 
-  test("macOS FFmpeg 8.x emits hwupload for software-decode + hardware-transcode", () => {
+  test("macOS emits hwupload for software-decode + hardware-transcode", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const chain = filterChain(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false }));
     const pinIdx = chain.indexOf("format=nv12");
     const uploadIdx = chain.indexOf("hwupload");
 
-    assert.ok(uploadIdx >= 0, "macOS 8.x hardware-transcode-from-software-decode must splice in hwupload - got " + chain);
+    assert.ok(uploadIdx >= 0, "macOS hardware-transcode-from-software-decode must splice in hwupload - got " + chain);
     assert.ok((pinIdx >= 0) && (pinIdx < uploadIdx), "the nv12 marker must precede hwupload so the frames context carries nv12 - got " + chain);
-  });
-
-  test("macOS pre-8.x emits no upload filter for software-decode + hardware-transcode", () => {
-
-    // The macOS switch case on FFmpeg 7.x takes the `if` branch only on 8.x; otherwise it breaks without pushing. The filter chain still has the swScale, just no
-    // upload step.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1" }, HW_FULL);
-    const chain = filterChain(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false }));
-
-    assert.equal(chain.includes("hwupload"), false, "pre-8.x macOS must not emit hwupload - got " + chain);
   });
 
   test("raspbian emits format=yuv420p for software-decode + hardware-transcode", () => {
@@ -1504,33 +1432,24 @@ describe("FfmpegOptions - hardware transfer filter matrix (upload paths)", () =>
 
 describe("FfmpegOptions - scale filter per platform", () => {
 
-  // `hardwareFilterChain` is called from `streamEncoder`'s hardware branch only. Each platform has its own scaler - macOS 8.x uses the hardware VideoToolbox scaler
-  // (scale_vt), pre-8.x falls back to software, raspbian always uses software scaling, generic with QSV uses the QSV post-processor (vpp_qsv). We observe the chosen
-  // scaler by inspecting the streamEncoder filter chain on each platform.
+  // `hardwareFilterChain` is called from `streamEncoder`'s hardware branch only. Each platform has its own scaler - macOS uses the hardware VideoToolbox scaler
+  // (scale_vt), raspbian always uses software scaling, generic with QSV uses the QSV post-processor (vpp_qsv). We observe the chosen scaler by inspecting the
+  // streamEncoder filter chain on each platform.
 
-  test("macOS.Apple FFmpeg 8.x hardware-transcode uses scale_vt", () => {
+  test("macOS.Apple hardware-transcode uses scale_vt", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const chain = filterChain(options.streamEncoder(BASE_ENCODER_OPTIONS));
 
-    assert.ok(chain.includes(SCALE_VT_1080P), "macOS 8.x hardware path must use scale_vt - got " + chain);
+    assert.ok(chain.includes(SCALE_VT_1080P), "macOS hardware path must use scale_vt - got " + chain);
   });
 
-  test("macOS.Apple pre-8.x hardware-transcode falls back to software scale", () => {
+  test("macOS.Intel hardware-transcode uses scale_vt (same branch as Apple)", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1" }, HW_FULL);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, HW_FULL);
     const chain = filterChain(options.streamEncoder(BASE_ENCODER_OPTIONS));
 
-    assert.equal(chain.includes("scale_vt="), false, "pre-8.x macOS must not use scale_vt - got " + chain);
-    assert.ok(chain.includes(SCALE_1080P), "pre-8.x macOS must fall back to software scale - got " + chain);
-  });
-
-  test("macOS.Intel FFmpeg 8.x hardware-transcode uses scale_vt (same branch as Apple)", () => {
-
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0", hostSystem: "macOS.Intel" }, HW_FULL);
-    const chain = filterChain(options.streamEncoder(BASE_ENCODER_OPTIONS));
-
-    assert.ok(chain.includes(SCALE_VT_1080P), "Intel Mac 8.x must share the scale_vt branch with Apple Silicon - got " + chain);
+    assert.ok(chain.includes(SCALE_VT_1080P), "Intel Mac must share the scale_vt branch with Apple Silicon - got " + chain);
   });
 
   test("raspbian hardware-transcode uses software scale (v4l2m2m does not have a hardware scaler)", () => {
@@ -1580,12 +1499,9 @@ describe("FfmpegOptions - the fit rule (fitFilter and every chain's scaler)", ()
   const chains: { args: () => string[]; name: string; scaler: string }[] = [
 
     { args: () => makeOptions({ hostSystem: "generic" }).options.streamEncoder(request), name: "the generic software chain", scaler: "scale=" },
-    { args: () => makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL).options.streamEncoder(request), name: "FFmpeg 8.x hardware on macOS",
-      scaler: "scale_vt=" },
-    { args: () => makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1" }, HW_FULL).options.streamEncoder(request), name: "FFmpeg 7.1 hardware on macOS",
-      scaler: "scale=" },
-    { args: () => makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL).options.streamEncoder({ ...request, videoFilters: CALLER_VIDEO_FILTERS }),
-      name: "FFmpeg 8.x hardware on macOS with caller filters", scaler: "scale=" },
+    { args: () => makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL).options.streamEncoder(request), name: "macOS hardware", scaler: "scale_vt=" },
+    { args: () => makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL).options.streamEncoder({ ...request, videoFilters: CALLER_VIDEO_FILTERS }),
+      name: "macOS hardware with caller filters", scaler: "scale=" },
     { args: () => makeOptions(RASPBIAN_CODECS, HW_FULL).options.streamEncoder(request), name: "Raspberry Pi hardware", scaler: "scale=" },
     { args: () => makeOptions(QSV_CODECS, HW_TRANSCODE).options.streamEncoder(request), name: "Quick Sync hardware", scaler: "vpp_qsv=" },
     { args: () => makeOptions(RASPBIAN_CODECS, HW_FULL).options.recordEncoder(request), name: "recordEncoder on the Raspberry Pi", scaler: "scale=" },
@@ -1848,9 +1764,9 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
     ]);
   });
 
-  test("libx264 software encoder with HW decode + SW transcode (no download on macOS 8.x - the decoder hands frames over on the CPU)", () => {
+  test("libx264 software encoder with HW decode + SW transcode (no download on macOS - the decoder hands frames over on the CPU)", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_DECODE);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_DECODE);
 
     assert.deepEqual(options.streamEncoder(BASE_ENCODER_OPTIONS), [
 
@@ -1869,9 +1785,9 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
     ]);
   });
 
-  test("macOS.Apple VideoToolbox 8.x full HW with HomeKit defaults", () => {
+  test("macOS.Apple VideoToolbox full HW with HomeKit defaults", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
 
     assert.deepEqual(options.streamEncoder(BASE_ENCODER_OPTIONS), [
 
@@ -1890,9 +1806,9 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
     ]);
   });
 
-  test("macOS.Apple VideoToolbox 8.x SW decode + HW transcode (init_hw_device + hwupload)", () => {
+  test("macOS.Apple VideoToolbox SW decode + HW transcode (init_hw_device + hwupload)", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
 
     assert.deepEqual(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false }), [
 
@@ -1913,56 +1829,11 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
     ]);
   });
 
-  test("macOS.Apple VideoToolbox 7.x full HW (swScale fallback, no init)", () => {
+  test("macOS.Intel VideoToolbox SW decode + HW transcode (init_hw_device + hwupload, Intel case)", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1" }, HW_FULL);
-
-    assert.deepEqual(options.streamEncoder(BASE_ENCODER_OPTIONS), [
-
-      "-codec:v", "h264_videotoolbox",
-      "-allow_sw", "1",
-      "-realtime", "1",
-      "-profile:v", "high",
-      "-level:v", "0",
-      "-bf", "0",
-      "-noautoscale",
-      "-filter:v", SCALE_1080P,
-      "-g:v", "60",
-      "-bufsize", "6000k",
-      "-maxrate", "3064k",
-      "-q:v", "90"
-    ]);
-  });
-
-  test("macOS.Apple VideoToolbox 7.x SW decode + HW transcode (no init, no hwupload, swScale)", () => {
-
-    // Pre-8.x macOS emits no `-init_hw_device` (the break in getHardwareDeviceInit) and no `hwupload` in the filter chain (the break in getHardwareTransferFilters).
-    // The scaler falls back to swScale on pre-8.x. This snapshot locks in the complete shape so a refactor that accidentally merges the 8.x and 7.x branches fails
-    // visibly.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "7.1" }, HW_FULL);
-
-    assert.deepEqual(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false }), [
-
-      "-codec:v", "h264_videotoolbox",
-      "-allow_sw", "1",
-      "-realtime", "1",
-      "-profile:v", "high",
-      "-level:v", "0",
-      "-bf", "0",
-      "-noautoscale",
-      "-filter:v", SCALE_1080P,
-      "-g:v", "60",
-      "-bufsize", "6000k",
-      "-maxrate", "3064k",
-      "-q:v", "90"
-    ]);
-  });
-
-  test("macOS.Intel VideoToolbox 8.x SW decode + HW transcode (init_hw_device + hwupload, Intel case)", () => {
-
-    // macOS.Intel shares getHardwareDeviceInit and hardwareFilterChain branches with macOS.Apple on FFmpeg 8.x. This snapshot locks the grouping so a future refactor
-    // that accidentally splits the Intel case from Apple (e.g., separate Intel-specific init args) fails. Intel uses -b:v always, no -q:v.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0", hostSystem: "macOS.Intel" }, HW_FULL);
+    // macOS.Intel shares getHardwareDeviceInit and hardwareFilterChain branches with macOS.Apple. This snapshot locks the grouping so a future refactor that
+    // accidentally splits the Intel case from Apple (e.g., separate Intel-specific init args) fails. Intel uses -b:v always, no -q:v.
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, HW_FULL);
 
     assert.deepEqual(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false }), [
 
@@ -1983,9 +1854,9 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
     ]);
   });
 
-  test("macOS.Intel VideoToolbox 8.x full HW (b:v not q:v)", () => {
+  test("macOS.Intel VideoToolbox full HW (b:v not q:v)", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0", hostSystem: "macOS.Intel" }, HW_FULL);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, HW_FULL);
 
     assert.deepEqual(options.streamEncoder(BASE_ENCODER_OPTIONS), [
 
@@ -2061,9 +1932,9 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
     ]);
   });
 
-  test("videoDecoder: AV1 on M3+ Apple Silicon FFmpeg 8.x emits VideoToolbox args", () => {
+  test("videoDecoder: AV1 on M3+ Apple Silicon emits VideoToolbox args", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3 }, HW_FULL);
 
     assert.deepEqual(options.videoDecoder({ inputCodec: "av1" }), [
 
@@ -2074,21 +1945,14 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
 
   test("videoDecoder: AV1 on pre-M3 Apple Silicon returns []", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 2, ffmpegVersion: "8.0" }, HW_DECODE);
-
-    assert.deepEqual(options.videoDecoder({ inputCodec: "av1" }), []);
-  });
-
-  test("videoDecoder: AV1 on M3+ Apple Silicon FFmpeg 7.x returns [] (VT AV1 decoder requires FFmpeg 8.0+)", () => {
-
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 3, ffmpegVersion: "7.1" }, HW_DECODE);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, cpuGeneration: 2 }, HW_DECODE);
 
     assert.deepEqual(options.videoDecoder({ inputCodec: "av1" }), []);
   });
 
   test("videoDecoder: AV1 on Intel Mac returns [] (no VideoToolbox AV1 support ever)", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0", hostSystem: "macOS.Intel" }, HW_DECODE);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, HW_DECODE);
 
     assert.deepEqual(options.videoDecoder({ inputCodec: "av1" }), []);
   });
@@ -2160,7 +2024,7 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
   test("software path with hardware decoding needs no download, and the caller filters sit at the tail", () => {
 
     // A hardware decoder feeding a software encode hands its frames over in system memory, so the chain opens with scale and the caller filters go at the very tail.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_DECODE);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_DECODE);
 
     assert.deepEqual(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, videoFilters: CALLER_VIDEO_FILTERS }), [
 
@@ -2179,12 +2043,12 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
     ]);
   });
 
-  test("macOS VideoToolbox 8.x runs a chain with caller filters on the CPU and uploads at its tail", () => {
+  test("macOS VideoToolbox runs a chain with caller filters on the CPU and uploads at its tail", () => {
 
     // scale_vt cannot choose its output format, so a 10-bit source decoded on the GPU would reach a download as p010, which no download fixed to one format can emit.
     // With caller filters the decoder hands its frames over in system memory instead, the software scaler and the caller's filters run there, and the chain closes
     // by converting to the transfer format and uploading, with the device that upload needs initialized explicitly.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const pipeline: VideoEncoderOptions = { ...BASE_ENCODER_OPTIONS, videoFilters: CALLER_VIDEO_FILTERS };
 
     assert.deepEqual(options.videoDecoder({ ...pipeline, inputCodec: "hevc" }), [ "-hwaccel", "videotoolbox" ], "the decoder hands its frames over in system memory");
@@ -2207,32 +2071,10 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
     ]);
   });
 
-  test("macOS VideoToolbox on FFmpeg 6.1.1 falls back to software scale and appends the caller filters with no bridge", () => {
+  test("generic QSV bridges a download after vpp_qsv ahead of the caller filters", () => {
 
-    // Below FFmpeg 8, macOS uses the software scaler, which is CPU-resident, so the caller filters attach directly with no download transfer.
-    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
-
-    assert.deepEqual(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, videoFilters: CALLER_VIDEO_FILTERS }), [
-
-      "-codec:v", "h264_videotoolbox",
-      "-allow_sw", "1",
-      "-realtime", "1",
-      "-profile:v", "high",
-      "-level:v", "0",
-      "-bf", "0",
-      "-noautoscale",
-      "-filter:v", SCALE_1080P + callerTail,
-      "-g:v", "60",
-      "-bufsize", "6000k",
-      "-maxrate", "3064k",
-      "-q:v", "90"
-    ]);
-  });
-
-  test("generic QSV on FFmpeg 6.1.1 bridges a download after vpp_qsv regardless of version", () => {
-
-    // vpp_qsv runs on the GPU with no FFmpeg-version gate, so the caller filters must be preceded by a download even on 6.1.1 - the row that fails against any
-    // version-gated or platform-blind bridge. The scaler hands its output over in nv12 and the download names nv12, so the two agree for 8-bit and 10-bit sources.
+    // vpp_qsv runs on the GPU, so the caller filters must be preceded by a download - the row that fails against a platform-blind bridge. The scaler hands its output
+    // over in nv12 and the download names nv12, so the two agree for 8-bit and 10-bit sources.
     const { options } = makeOptions(QSV_CODECS, HW_TRANSCODE);
 
     assert.deepEqual(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, videoFilters: CALLER_VIDEO_FILTERS }), [
@@ -2271,11 +2113,11 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
     ]);
   });
 
-  test("a SW-decode + HW-transcode macOS 8.x chain with caller filters also runs on the CPU and uploads once, at its tail", () => {
+  test("a SW-decode + HW-transcode macOS chain with caller filters also runs on the CPU and uploads once, at its tail", () => {
 
     // Software decode paired with hardware transcode already hands the chain its frames in system memory, so caller filters take the same CPU chain as a hardware
     // decode does: software scale, the caller's filters, then the one upload - rather than an upload into the GPU scaler and a download back out for the filters.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
 
     assert.deepEqual(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false, videoFilters: CALLER_VIDEO_FILTERS }), [
 
@@ -2296,13 +2138,13 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
     ]);
   });
 
-  test("a software chain adds no transfer token for the caller filters even with hardware available and FFmpeg 8.x", () => {
+  test("a software chain adds no transfer token for the caller filters even with hardware available", () => {
 
     // The resolved shape is hardwareDecoding false with a per-call hardwareTranscoding: false override, so the call runs the software chain despite the class having
-    // hardware available on FFmpeg 8.x. The hardwareDecoding assertion matters: a decode-true construction would legitimately emit the pre-existing decode-side
+    // hardware available. The hardwareDecoding assertion matters: a decode-true construction would legitimately emit the pre-existing decode-side
     // download. This row isolates the fact that the caller-filter mechanism adds nothing to a software chain - the outcome that replaces the consumer's
     // hand-written raw-hint bridge.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
 
     assert.deepEqual(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false, hardwareTranscoding: false, videoFilters: CALLER_VIDEO_FILTERS }), [
 
@@ -2321,11 +2163,11 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
     ]);
   });
 
-  test("macOS 8.x hardware argv is byte-identical to the baseline when videoFilters is omitted or empty", () => {
+  test("macOS hardware argv is byte-identical to the baseline when videoFilters is omitted or empty", () => {
 
-    // The GPU-resident macOS 8.x chain must not gain a download bridge or a trailing separator when there are no caller filters. Both the omitted field and an explicit
+    // The GPU-resident macOS chain must not gain a download bridge or a trailing separator when there are no caller filters. Both the omitted field and an explicit
     // empty array reproduce the baseline argv exactly.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const baseline = [
 
       "-codec:v", "h264_videotoolbox",
@@ -2394,7 +2236,7 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
 
     // recordEncoder overrides smartQuality and delegates to streamEncoder; the videoFilters are carried by the full options object with no explicit threading.
     // The emitted -filter:v value is asserted exactly to prove the filters survive the delegation.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
     const chain = filterChain(options.recordEncoder({ ...BASE_ENCODER_OPTIONS, videoFilters: CALLER_VIDEO_FILTERS }));
 
     assert.equal(chain, vtCpuChain);
@@ -2409,7 +2251,7 @@ describe("FfmpegOptions - recordEncoder equivalence with streamEncoder", () => {
   const equivalenceCases: { codecs: CodecsInit; flags: MakeOptionsFlags; name: string }[] = [
 
     { codecs: { hostSystem: "generic" }, flags: HW_FULL, name: "software libx264 (no HW)" },
-    { codecs: { ...VIDEOTOOLBOX_CODECS, ffmpegVersion: "8.0" }, flags: HW_FULL, name: "macOS.Apple VideoToolbox full HW" },
+    { codecs: VIDEOTOOLBOX_CODECS, flags: HW_FULL, name: "macOS.Apple VideoToolbox full HW" },
     { codecs: { ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, flags: HW_FULL, name: "macOS.Intel VideoToolbox full HW" },
     { codecs: QSV_CODECS, flags: HW_TRANSCODE, name: "generic QSV full HW" }
   ];
@@ -2569,30 +2411,30 @@ describe("FfmpegOptions - hevcPipeline (golden)", () => {
     retimed: [ false, true ]
   };
 
-  test("VideoToolbox on FFmpeg 8 with the frames on the GPU from its decoder through the split and scale_vt to hevc_videotoolbox", () => {
+  test("VideoToolbox with the frames on the GPU from its decoder through the split and scale_vt to hevc_videotoolbox", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_HEVC_CODECS, HW_FULL);
 
     assert.deepEqual(options.hevcPipeline(PIPELINE), VIDEOTOOLBOX_ON_GPU);
   });
 
-  test("Apple silicon on FFmpeg 8 with a software decode uploads once ahead of the split for every hardware encode", () => {
+  test("Apple silicon with a software decode uploads once ahead of the split for every hardware encode", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_HEVC_CODECS, HW_FULL);
 
     assert.deepEqual(options.hevcPipeline({ ...PIPELINE, hardwareDecoding: false }), VIDEOTOOLBOX_FROM_SOFTWARE_DECODE);
   });
 
-  test("Apple silicon on FFmpeg 8 with a hardware decode and a software encode hands libx265 its frames in system memory", () => {
+  test("Apple silicon with a hardware decode and a software encode hands libx265 its frames in system memory", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_HEVC_CODECS, HW_FULL);
 
     assert.deepEqual(options.hevcPipeline({ ...PIPELINE, hardwareTranscoding: false }), { ...X265_FROM_SOFTWARE_DECODE, decoderArgs: [ "-hwaccel", "videotoolbox" ] });
   });
 
   test("an Intel Mac takes the same VideoToolbox answer as Apple silicon", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0", hostSystem: "macOS.Intel" }, HW_FULL);
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, hostSystem: "macOS.Intel" }, HW_FULL);
 
     assert.deepEqual(options.hevcPipeline(PIPELINE), VIDEOTOOLBOX_ON_GPU);
   });
@@ -2640,14 +2482,14 @@ describe("FfmpegOptions - hevcPipeline (golden)", () => {
 
   test("a caller that turns hardware off on Apple silicon gets a software decode and libx265", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_HEVC_CODECS, HW_FULL);
 
     assert.deepEqual(options.hevcPipeline({ ...PIPELINE, hardwareDecoding: false, hardwareTranscoding: false }), X265_FROM_SOFTWARE_DECODE);
   });
 
   test("a hardware decoder refusal the instance has recorded decodes in software and uploads for the hardware encodes", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_HEVC_CODECS, HW_FULL);
 
     options.markHardwareDecoderRefusal();
 
@@ -2658,7 +2500,7 @@ describe("FfmpegOptions - hevcPipeline (golden)", () => {
 
     // The H.264 decoder of the cropped instance hands its frames over in system memory, which shows the crop is live on that instance, while the HEVC pipeline
     // applies no crop and so keeps its frames on the GPU.
-    const codecs = { ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" };
+    const codecs = VIDEOTOOLBOX_HEVC_CODECS;
     const { options: cropped } = makeOptions(codecs, { ...HW_FULL, crop: { height: 0.5, width: 0.5, x: 0.25, y: 0.25 } });
     const { options: uncropped } = makeOptions(codecs, HW_FULL);
 
@@ -2669,7 +2511,7 @@ describe("FfmpegOptions - hevcPipeline (golden)", () => {
 
   test("one target is the same graph without a split, from frames on the GPU and from a software decode", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_HEVC_CODECS, HW_FULL);
 
     assert.deepEqual(options.hevcPipeline({ ...PIPELINE, targets: [FULL] }), {
 
@@ -2691,7 +2533,7 @@ describe("FfmpegOptions - hevcPipeline (golden)", () => {
   test("a target above the input's rate carries no rate filter and encodes at the input's rate", () => {
 
     // The target above the input's rate encodes at the input's, so its keyframe interval in frames is the full target's.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_HEVC_CODECS, HW_FULL);
 
     assert.deepEqual(options.hevcPipeline({ ...PIPELINE, targets: [{ ...FULL, fps: 60 }] }), {
 
@@ -2704,7 +2546,7 @@ describe("FfmpegOptions - hevcPipeline (golden)", () => {
 
   test("targets below the input's rate, at a rate that divides it and at one that does not, each go through the fps filter", () => {
 
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+    const { options } = makeOptions(VIDEOTOOLBOX_HEVC_CODECS, HW_FULL);
 
     assert.deepEqual(options.hevcPipeline({ ...PIPELINE, targets: [ HALF, { ...HALF, fps: 20 } ] }), {
 
@@ -2770,7 +2612,7 @@ describe("FfmpegOptions - transcodingSupport", () => {
 
     for(const [ codecs, flags ] of hosts) {
 
-      const { options } = makeOptions({ ...codecs, ffmpegVersion: "8.0" }, flags);
+      const { options } = makeOptions(codecs, flags);
       const [args] = options.hevcPipeline({ inputCodec: "h264", inputFps: 30, targets: [{ bitrate: 500, fps: 30, height: 360, idrInterval: 4, peakBitrate: 750,
         width: 640 }] }).outputArgs;
 
@@ -2787,7 +2629,7 @@ describe("FfmpegOptions - HEVC and Opus leave the configuration alone", () => {
     // hardware.
     const hosts: [ CodecsInit, MakeOptionsFlags ][] = [
 
-      [ { ...VIDEOTOOLBOX_CODECS, encoders: { ...VIDEOTOOLBOX_CODECS.encoders, hevc: ["libx265"] }, ffmpegVersion: "8.0" }, HW_FULL ],
+      [ { ...VIDEOTOOLBOX_CODECS, encoders: { ...VIDEOTOOLBOX_CODECS.encoders, hevc: ["libx265"] } }, HW_FULL ],
       [ QSV_HEVC_CODECS, HW_TRANSCODE ]
     ];
 
@@ -2837,7 +2679,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
     realCodecs = probed;
   });
 
-  // Construct FfmpegOptions against the real FfmpegCodecs probe so the encoder path selection reflects the actual host's capabilities, ffmpegVersion, and cpuGeneration.
+  // Construct FfmpegOptions against the real FfmpegCodecs probe so the encoder path selection reflects the actual host's capabilities and cpuGeneration.
   // The hardware flags are the caller's intent - `configureHwAccel` runs in the constructor and resolves them against real capabilities just as it would in production.
   const buildOptions = (flags: { crop?: FfmpegOptionsConfig["crop"]; hardwareDecoding: boolean; hardwareTranscoding: boolean }): FfmpegOptions => {
 
@@ -3248,12 +3090,12 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
         /* A pre-M3 Mac's capabilities, pointed at this host's FFmpeg binary: the library emits exactly the argv such a Mac receives - software AV1 decode feeding an
          * upload into scale_vt - and that argv runs here whatever this host's own silicon. The second pass takes this host's own capabilities, so on an M3 or newer
-         * with FFmpeg 8 it exercises AV1 decoding on the GPU, and elsewhere the same software shape again.
+         * it exercises AV1 decoding on the GPU, and elsewhere the same software shape again.
          */
         const preM3 = new FfmpegOptions({
 
           codecSupport: makeCodecs({ cpuGeneration: 2, encoders: { h264: ["h264_videotoolbox"] }, ffmpegExec: realCodecs.ffmpegExec,
-            ffmpegVersion: realCodecs.ffmpegVersion, hostSystem: "macOS.Apple", hwAccels: ["videotoolbox"] }),
+            hostSystem: "macOS.Apple", hwAccels: ["videotoolbox"] }),
           hardwareDecoding: true,
           hardwareTranscoding: true,
           log: silentLog(),
@@ -3440,7 +3282,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
       const intelMac = new FfmpegOptions({
 
         codecSupport: makeCodecs({ encoders: { h264: ["h264_videotoolbox"], hevc: [ "hevc_videotoolbox", "libx265" ], opus: ["libopus"] },
-          ffmpegExec: realCodecs.ffmpegExec, ffmpegVersion: realCodecs.ffmpegVersion, hostSystem: "macOS.Intel", hwAccels: ["videotoolbox"] }),
+          ffmpegExec: realCodecs.ffmpegExec, hostSystem: "macOS.Intel", hwAccels: ["videotoolbox"] }),
         hardwareDecoding: true,
         hardwareTranscoding: true,
         log: silentLog(),

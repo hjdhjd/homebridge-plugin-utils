@@ -16,8 +16,8 @@ describe("makeCodecs - defaults", () => {
     const codecs = makeCodecs();
 
     // Every documented default per the JSDoc must be present and observable through the public surface.
-    assert.equal(codecs.ffmpegVersion, "6.1.1", "default ffmpegVersion must be 6.1.1");
-    assert.equal(codecs.ffmpegMajorVersion, 6, "default ffmpegMajorVersion must derive from the version string");
+    assert.equal(codecs.ffmpegVersion, "8.0", "default ffmpegVersion must be 8.0");
+    assert.equal(codecs.ffmpegMajorVersion, 8, "default ffmpegMajorVersion must derive from the version string");
     assert.equal(codecs.ffmpegExec, "ffmpeg", "default ffmpegExec must be \"ffmpeg\"");
     assert.equal(codecs.cpuGeneration, 0, "default cpuGeneration must be 0 (unknown)");
     assert.equal(codecs.gpuMem, 0, "default gpuMem must be 0 (non-RPi)");

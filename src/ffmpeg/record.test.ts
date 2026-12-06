@@ -38,7 +38,7 @@ function makeOptions(logger: CapturingLog = capturingLog(), clock?: Clock): Ffmp
     clock,
     config: {
 
-      codecSupport: makeCodecs({ ffmpegExec: process.execPath, ffmpegVersion: "7.0" }),
+      codecSupport: makeCodecs({ ffmpegExec: process.execPath }),
       hardwareDecoding: false,
       hardwareTranscoding: false
     },
@@ -431,7 +431,7 @@ describe("FfmpegRecordingProcess - a plugin's ending callbacks ahead of the reco
     await proc.exited;
 
     assert.deepEqual(linesAt(logger.entries, "error"), [ "test-camera: FFmpeg process ended unexpectedly. Reason: exit code 2.",
-      "FFmpeg (7.0) command that errored out was: " + process.execPath + " " + args.join(" ") + ".", "ready", "an invented unmatched failure" ],
+      "FFmpeg (8.0) command that errored out was: " + process.execPath + " " + args.join(" ") + ".", "ready", "an invented unmatched failure" ],
     "the recording's own answer is default for a failure it does not recognize, so the base's report runs");
   });
 
@@ -1190,7 +1190,7 @@ describe("FfmpegRecordingProcess - caller video filters join the encoder chain",
 
     const options = new FfmpegOptions({
 
-      codecSupport: makeCodecs({ ffmpegExec: process.execPath, ffmpegVersion: "7.0" }),
+      codecSupport: makeCodecs({ ffmpegExec: process.execPath }),
       hardwareDecoding: false,
       hardwareTranscoding: false,
       log: logger,
@@ -1223,9 +1223,9 @@ describe("FfmpegRecordingProcess - caller video filters join the encoder chain",
 describe("FfmpegRecordingProcess and FfmpegLivestreamProcess - whole command lines (golden)", () => {
 
   /* Each row compares the complete, ordered vector a process reads back through `commandLine`, so a dropped, added or reordered argument fails here even
-   * where the substring rows in this file still pass. The options are a real FfmpegOptions on an Apple Silicon host with FFmpeg 8 and hardware decoding and
-   * transcoding on, advertising the VideoToolbox accelerator, its H.264 encoder and aac_at, so the decoder, the video encoder and the audio encoder each answer a
-   * non-empty vector wherever a mode emits one. ffmpegExec is the Node binary, which exits on seeing FFmpeg's arguments, so a row reads the vector and never a
+   * where the substring rows in this file still pass. The options are a real FfmpegOptions on an Apple Silicon host with hardware decoding and transcoding on,
+   * advertising the VideoToolbox accelerator, its H.264 encoder and aac_at, so the decoder, the video encoder and the audio encoder each answer a non-empty vector
+   * wherever a mode emits one. ffmpegExec is the Node binary, which exits on seeing FFmpeg's arguments, so a row reads the vector and never a
    * media pipeline.
    */
 
@@ -1240,7 +1240,6 @@ describe("FfmpegRecordingProcess and FfmpegLivestreamProcess - whole command lin
 
         encoders: { aac: ["aac_at"], h264: ["h264_videotoolbox"] },
         ffmpegExec: process.execPath,
-        ffmpegVersion: "8.0",
         hostSystem: "macOS.Apple",
         hwAccels: ["videotoolbox"]
       }),
@@ -1638,15 +1637,14 @@ describe("FfmpegRecordingProcess and FfmpegLivestreamProcess - whole command lin
   });
 });
 
-describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gate", () => {
+describe("FfmpegRecordingProcess - resolveRecordingOptions defaults and the pipeline object", () => {
 
-  // Build an FfmpegOptions stand-in whose FFmpeg version is configurable, plus a live capture of every `recordEncoder` invocation's arguments and of the pipeline state
-  // every `videoDecoder` invocation receives. `resolveRecordingOptions` uses `options.config.codecSupport.ffmpegAtLeast(8)` to gate the default hardware-decoding value,
-  // so this helper is the single point where FFmpeg version and hardware flags flow into record.ts's defaulting logic. The captures are live arrays the tests read after
-  // each process construction has completed - the spies push into them in place, so callers always see every invocation.
+  // Build an FfmpegOptions stand-in with the hardware flags a row configures, plus a live capture of every `recordEncoder` invocation's arguments and of the pipeline
+  // state every `videoDecoder` invocation receives. This helper is the single point where the hardware flags flow into record.ts's defaulting logic. The captures are
+  // live arrays the tests read after each process construction has completed - the spies push into them in place, so callers always see every invocation.
   type SpyRecordEncoderOptions = Pick<VideoEncoderOptions, "hardwareDecoding" | "hardwareTranscoding" | "inputCodec" | "videoFilters">;
 
-  function makeSpyingOptions(ffmpegVersion: string, hardwareDecoding: boolean,
+  function makeSpyingOptions(hardwareDecoding: boolean,
     hardwareTranscoding = false): { captures: SpyRecordEncoderOptions[]; decoderCaptures: (SpyRecordEncoderOptions | undefined)[]; options: FfmpegOptions } {
 
     const captures: SpyRecordEncoderOptions[] = [];
@@ -1657,7 +1655,7 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
       audioEncoder: (): string[] => [ "-codec:a", "aac" ],
       config: {
 
-        codecSupport: makeCodecs({ ffmpegExec: process.execPath, ffmpegVersion }),
+        codecSupport: makeCodecs({ ffmpegExec: process.execPath }),
         hardwareDecoding,
         hardwareTranscoding
       },
@@ -1690,36 +1688,22 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
     return captures[0] ?? {};
   }
 
-  test("FFmpeg 7.x clamps a caller-requested hardwareDecoding=true back to false", async () => {
+  test("a configured hardwareDecoding=true passes through unchanged", async () => {
 
-    // Regression guard for the 7.x hardware-decoding workaround. `resolveRecordingOptions` returns `ffmpegAtLeast(8) ? hardwareDecoding : false` when the caller omits
-    // `recording.hardwareDecoding`. A 7.x FFmpeg must resolve to false regardless of what the options config requested.
-    const spy = makeSpyingOptions("7.0", true);
-
-    await using proc = new FfmpegRecordingProcess(spy.options, { recordingConfig: makeRecordingConfig() });
-
-    await proc.exited.catch(() => { /* Stand-in binary exits immediately. */ });
-
-    assert.equal(firstCapture(spy.captures).hardwareDecoding, false,
-      "FFmpeg 7.x must gate hardware decoding off even when the options config requested it");
-  });
-
-  test("FFmpeg 8.x passes a caller-requested hardwareDecoding=true through unchanged", async () => {
-
-    const spy = makeSpyingOptions("8.0", true);
+    const spy = makeSpyingOptions(true);
 
     await using proc = new FfmpegRecordingProcess(spy.options, { recordingConfig: makeRecordingConfig() });
 
     await proc.exited.catch(() => { /* ignore. */ });
 
     assert.equal(firstCapture(spy.captures).hardwareDecoding, true,
-      "FFmpeg 8.x must honor the options config's hardwareDecoding request");
+      "the recording must honor the options config's hardwareDecoding request");
   });
 
-  test("FFmpeg 8.x with hardwareDecoding=false still resolves to false", async () => {
+  test("a configured hardwareDecoding=false still resolves to false", async () => {
 
-    // Identity sanity check: the gate must not turn off-into-on. When the config opted out, the resolution stays off regardless of FFmpeg version.
-    const spy = makeSpyingOptions("8.0", false);
+    // Identity sanity check: the default must not turn off-into-on. When the config opted out, the resolution stays off.
+    const spy = makeSpyingOptions(false);
 
     await using proc = new FfmpegRecordingProcess(spy.options, { recordingConfig: makeRecordingConfig() });
 
@@ -1730,11 +1714,12 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
 
   test("the recording hands its decoder the very pipeline object it hands its encoder", async () => {
 
-    // One description per pipeline: the decoder decides where its frames live from the same resolved hardware state the encoder reads. On FFmpeg 7.x the recording's
-    // own default turns hardware decoding off, and the decoder is told so through that shared object rather than reading the class config, which asks for it.
-    const spy = makeSpyingOptions("7.0", true, true);
+    // One description per pipeline: the decoder decides where its frames live from the same resolved hardware state the encoder reads. The recording's own
+    // hardwareDecoding: false turns hardware decoding off, and the decoder is told so through that shared object rather than reading the class config, which asks
+    // for it.
+    const spy = makeSpyingOptions(true, true);
 
-    await using proc = new FfmpegRecordingProcess(spy.options, { recordingConfig: makeRecordingConfig() });
+    await using proc = new FfmpegRecordingProcess(spy.options, { recording: { hardwareDecoding: false }, recordingConfig: makeRecordingConfig() });
 
     await proc.exited.catch(() => { /* ignore. */ });
 
@@ -1747,7 +1732,7 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
 
     // Whether the decoder can run on hardware depends on the source's codec, and the encoder has to know the answer to place its upload, so the codec travels in the
     // shared pipeline object rather than as a separate decoder argument. The default codec reaches it too.
-    const withCodec = makeSpyingOptions("8.0", true, true);
+    const withCodec = makeSpyingOptions(true, true);
 
     await using av1 = new FfmpegRecordingProcess(withCodec.options, { recording: { codec: "av1" }, recordingConfig: makeRecordingConfig() });
 
@@ -1756,7 +1741,7 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
     assert.equal(withCodec.decoderCaptures[0], firstCapture(withCodec.captures), "the decoder and the encoder receive one object");
     assert.equal(firstCapture(withCodec.captures).inputCodec, "av1", "which carries the recording's source codec");
 
-    const withDefault = makeSpyingOptions("8.0", true, true);
+    const withDefault = makeSpyingOptions(true, true);
 
     await using h264 = new FfmpegRecordingProcess(withDefault.options, { recordingConfig: makeRecordingConfig() });
 
@@ -1765,12 +1750,12 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
     assert.equal(firstCapture(withDefault.captures).inputCodec, "h264", "an omitted codec reaches the pipeline as the recording's H.264 default");
   });
 
-  test("explicit init.recording.hardwareDecoding overrides the version gate", async () => {
+  test("explicit init.recording.hardwareDecoding overrides the configured value", async () => {
 
-    // When the caller explicitly provides `recording.hardwareDecoding`, the defaulting logic is skipped entirely - the gate only sets the default. This test locks
-    // in the rule that explicit caller input wins over version-based defaulting, so a plugin that knows better (e.g., has validated its own decoder availability)
-    // can opt in on a 7.x host if it wants to.
-    const spy = makeSpyingOptions("7.0", false);
+    // When the caller explicitly provides `recording.hardwareDecoding`, the defaulting logic is skipped entirely - the configuration only sets the default. This test
+    // locks in the rule that explicit caller input wins over the configured default, so a plugin that knows better (e.g., has validated its own decoder
+    // availability) can opt in where its configuration does not.
+    const spy = makeSpyingOptions(false);
 
     await using proc = new FfmpegRecordingProcess(spy.options, {
 
@@ -1780,14 +1765,14 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
 
     await proc.exited.catch(() => { /* ignore. */ });
 
-    assert.equal(firstCapture(spy.captures).hardwareDecoding, true, "caller-supplied recording.hardwareDecoding must win over the FFmpeg 7.x default gate");
+    assert.equal(firstCapture(spy.captures).hardwareDecoding, true, "caller-supplied recording.hardwareDecoding must win over the configured default");
   });
 
   test("caller video filters reach the encoder, and an omitted list resolves to empty", async () => {
 
     // The recording assembler is the in-repo caller of the encoder's `videoFilters` input, so this locks in the hand-off itself rather than the composed chain the
     // encoder builds from it.
-    const withFilters = makeSpyingOptions("8.0", false);
+    const withFilters = makeSpyingOptions(false);
 
     await using filtered = new FfmpegRecordingProcess(withFilters.options, {
 
@@ -1799,7 +1784,7 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
 
     assert.deepEqual(firstCapture(withFilters.captures).videoFilters, ["hflip"], "the recording's caller filters must reach the encoder verbatim");
 
-    const withoutFilters = makeSpyingOptions("8.0", false);
+    const withoutFilters = makeSpyingOptions(false);
 
     await using bare = new FfmpegRecordingProcess(withoutFilters.options, { recordingConfig: makeRecordingConfig() });
 
@@ -1812,7 +1797,7 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
 
     // The resolver defaults `hardwareTranscoding` from the options configuration and the assembler hands whatever it resolved to the encoder. The configured-true half
     // is what tells that pass-through apart from a hardcoded false, which an override-only assertion would accept either way.
-    const overridden = makeSpyingOptions("8.0", false, false);
+    const overridden = makeSpyingOptions(false, false);
 
     await using explicit = new FfmpegRecordingProcess(overridden.options, {
 
@@ -1824,7 +1809,7 @@ describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gat
 
     assert.equal(firstCapture(overridden.captures).hardwareTranscoding, true, "caller-supplied recording.hardwareTranscoding must win over the options configuration");
 
-    const configured = makeSpyingOptions("8.0", false, true);
+    const configured = makeSpyingOptions(false, true);
 
     await using inherited = new FfmpegRecordingProcess(configured.options, { recordingConfig: makeRecordingConfig() });
 

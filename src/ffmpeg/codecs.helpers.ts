@@ -47,8 +47,8 @@ export interface CodecsInit {
  * compare logic that could drift from production.
  *
  * @param init - Optional overrides for individual fields. Defaults: empty decoder / encoder sets, no hardware accelerators, `hostSystem: "generic"`, FFmpeg version
- *               `"6.1.1"` (an FFmpeg 6 release, so `ffmpegAtLeast(7)` and `ffmpegAtLeast(8)` read false against the default unless a test overrides the version), CPU
- *               generation / GPU memory zero, `ffmpegExec: "ffmpeg"`, `verbose: false`.
+ *               `"8.0"` (the oldest release the encoding options assume, so a test sets a version only where the version is what it tests), CPU generation / GPU
+ *               memory zero, `ffmpegExec: "ffmpeg"`, `verbose: false`.
  *
  * @returns An `FfmpegCodecs`-typed stand-in safe to pass to any module that accepts one.
  *
@@ -59,7 +59,6 @@ export interface CodecsInit {
  *
  * const codecs = makeCodecs({
  *
- *   ffmpegVersion: "8.0",
  *   hostSystem: "macOS.Apple",
  *   hwAccels: [ "videotoolbox" ],
  *   encoders: { h264: [ "h264_videotoolbox" ] }
@@ -85,7 +84,7 @@ export function makeCodecs(init: CodecsInit = {}): FfmpegCodecs {
     entryFor(codec).encoders = new Set(encoders.map((e) => e.toLowerCase()));
   }
 
-  const ffmpegVersion = init.ffmpegVersion ?? "6.1.1";
+  const ffmpegVersion = init.ffmpegVersion ?? "8.0";
 
   return FfmpegCodecs.fromState({
 

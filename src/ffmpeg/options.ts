@@ -157,8 +157,8 @@ export interface AudioEncoderOptions {
  * @property idrInterval         - Interval (in seconds) between keyframes (IDR frames).
  * @property inputCodec          - Optional. Codec of the source stream the pipeline decodes: `"av1"`, `"h264"`, or `"hevc"` (`"h265"` is accepted as an alias for
  *                                 `"hevc"`, and matching is case-insensitive). The host's hardware decoder takes only some codecs - AV1 needs Apple Silicon M3 or newer
- *                                 with FFmpeg 8, or 11th-generation Intel silicon - and a source it cannot take, or a codec outside that list, decodes in software, so
- *                                 the encoder side needs the codec to know where the frames arrive. Defaults to `"h264"`.
+ *                                 or 11th-generation Intel silicon - and a source it cannot take, or a codec outside that list, decodes in software, so the encoder
+ *                                 side needs the codec to know where the frames arrive. Defaults to `"h264"`.
  * @property inputFps            - Input (source) frames per second.
  * @property level               - H.264 profile level for output.
  * @property profile             - H.264 profile for output.
@@ -392,9 +392,9 @@ function maxrateArg(options: VideoEncoderOptions): string {
   return (options.bitrate + (options.smartQuality ? HOMEKIT_STREAMING_HEADROOM : 0)).toString() + "k";
 }
 
-// `-b:v` value, in kbps. Emitted on the libx264 / macOS.Intel / raspbian / pre-FFmpeg-8.x fallback paths, on the smartQuality-off branches of every encoder that
-// has a quality-constrained mode, and on every HEVC target, which formats its peak bitrate through it too. Extracted here so every `-b:v` emission across the class
-// flows through a single formatter, matching the gop/bufsize/maxrate pattern.
+// `-b:v` value, in kbps. Emitted on the libx264 / macOS.Intel / raspbian paths, on the smartQuality-off branches of every encoder that has a quality-constrained
+// mode, and on every HEVC target, which formats its peak bitrate through it too. Extracted here so every `-b:v` emission across the class flows through a single
+// formatter, matching the gop/bufsize/maxrate pattern.
 function bitrateArg(options: Pick<VideoEncoderOptions, "bitrate">): string {
 
   return options.bitrate.toString() + "k";
@@ -852,9 +852,9 @@ export class FfmpegOptions {
    *
    * H.264 and HEVC decode on every supported hardware platform. AV1 needs one of:
    *
-   *   1. **Apple Silicon M3 or newer** (`cpuGeneration >= 3`) with **FFmpeg 8.0 or newer**. M3 is the first Apple silicon generation to ship AV1 hardware decode, Intel
-   *      Macs never had it, and FFmpeg added the VideoToolbox AV1 decoder in its 8.0 release. macOS Sonoma 14.4 or newer is also required at the OS level; it is not
-   *      represented in our capability model and is assumed whenever the silicon and FFmpeg requirements hold.
+   *   1. **Apple Silicon M3 or newer** (`cpuGeneration >= 3`). M3 is the first Apple silicon generation to ship AV1 hardware decode, and Intel Macs never had it.
+   *      macOS Sonoma 14.4 or newer is also required at the OS level; it is not represented in our capability model and is assumed whenever the silicon requirement
+   *      holds.
    *   2. **Intel 11th-generation silicon or newer** (`cpuGeneration >= 11`) on Quick Sync.
    *
    * A codec outside the supported set never decodes on hardware.
@@ -880,7 +880,7 @@ export class FfmpegOptions {
 
       case "macOS.Apple":
 
-        return (this.#codecSupport.cpuGeneration >= 3) && this.#codecSupport.ffmpegAtLeast(8);
+        return this.#codecSupport.cpuGeneration >= 3;
 
       case "macOS.Intel":
       case "raspbian":
@@ -961,11 +961,11 @@ export class FfmpegOptions {
    * Whether a hardware encode's chain scales on the GPU.
    *
    * Quick Sync's scaler always does: it takes an output format, so it hands its frames on in the transfer format, which both the encoder and a download ahead of caller
-   * filters can take whatever the source's bit depth. VideoToolbox's scaler does on FFmpeg 8 and newer unless caller filters follow it. scale_vt takes no output-format
-   * option, so its output keeps the format of the frames context it was handed, which is p010 for a 10-bit source decoded on the GPU. The VideoToolbox encoder takes
-   * those frames and encodes them to 8-bit H.264 itself, but no download fixed to one format can bring them back to system memory. A chain with caller filters
-   * therefore runs on the CPU instead, from the decoder's handover through the software scaler and the caller's filters to the upload that closes it, which serves
-   * every bit depth. Before FFmpeg 8, VideoToolbox chains always scale in software, and Raspberry Pi has no GPU scaler.
+   * filters can take whatever the source's bit depth. VideoToolbox's scaler does unless caller filters follow it. scale_vt takes no output-format option, so its
+   * output keeps the format of the frames context it was handed, which is p010 for a 10-bit source decoded on the GPU. The VideoToolbox encoder takes those frames
+   * and encodes them to 8-bit H.264 itself, but no download fixed to one format can bring them back to system memory. A chain with caller filters therefore runs on
+   * the CPU instead, from the decoder's handover through the software scaler and the caller's filters to the upload that closes it, which serves every bit depth.
+   * Raspberry Pi has no GPU scaler.
    *
    * @param state - The pipeline's resolved state.
    * @returns `true` when the chain's scaler runs on the GPU, `false` when it runs on the CPU.
@@ -977,7 +977,7 @@ export class FfmpegOptions {
       case "macOS.Apple":
       case "macOS.Intel":
 
-        return this.#codecSupport.ffmpegAtLeast(8) && !state.videoFilters.length;
+        return !state.videoFilters.length;
 
       case "raspbian":
 
@@ -1013,10 +1013,10 @@ export class FfmpegOptions {
       case "macOS.Apple":
       case "macOS.Intel":
 
-        // FFmpeg 8.x on macOS requires explicit upload when moving frames from system memory to VideoToolbox encoding. We convert to the transfer format before
+        // FFmpeg on macOS requires an explicit upload when moving frames from system memory to VideoToolbox encoding. We convert to the transfer format before
         // uploading, so the frames context carries it rather than whatever format the frames arrived in - yuv420p from a software decoder, or a 10-bit format from a
         // 10-bit source, which becomes 8-bit here. nv12 is VideoToolbox's native layout, so the upload itself costs no extra conversion.
-        return this.#codecSupport.ffmpegAtLeast(8) ? [ "format=" + GPU_TRANSFER_PIXEL_FORMAT, "hwupload" ] : [];
+        return [ "format=" + GPU_TRANSFER_PIXEL_FORMAT, "hwupload" ];
 
       case "raspbian":
 
@@ -1049,12 +1049,6 @@ export class FfmpegOptions {
 
         case "macOS.Apple":
         case "macOS.Intel":
-
-          // Unfortunately, versions of FFmpeg prior to 8.0 don't properly support VideoToolbox use cases like this.
-          if(!this.#codecSupport.ffmpegAtLeast(8)) {
-
-            break;
-          }
 
           // Initialize VideoToolbox hardware context and assign it a name for use in filter chains.
           //
@@ -1305,8 +1299,7 @@ export class FfmpegOptions {
 
     // -hwaccel videotoolbox           Select VideoToolbox for hardware-accelerated decoding on macOS.
     // -hwaccel_output_format ...      Keep the decoded frames on the GPU, emitted only when the pipeline's encoder runs there too, its chain crops nothing, and the chain
-    //                                 scales on the GPU, which also confines it to FFmpeg 8.x. Without it, the decoder hands frames over in system memory in the stream's
-    //                                 own format.
+    //                                 scales on the GPU. Without it, the decoder hands frames over in system memory in the stream's own format.
     return [
 
       "-hwaccel", "videotoolbox",
@@ -1413,8 +1406,8 @@ export class FfmpegOptions {
    * closes it. The caller's filters therefore need no bridge of their own.
    *
    * Every HomeKit stream is 8-bit H.264, so each chain also decides where a 10-bit source becomes 8-bit. The Quick Sync scaler and the VideoToolbox upload fix the
-   * transfer format, and Raspberry Pi's conversion fixes yuv420p. A chain that hands VideoToolbox its frames without fixing a format relies on the encoder, which
-   * converts GPU frames of any depth itself and takes only 8-bit formats from system memory, so FFmpeg converts those on the way in.
+   * transfer format, and Raspberry Pi's conversion fixes yuv420p. A VideoToolbox chain whose frames stay on the GPU from the decoder fixes no format, and relies on
+   * the encoder, which converts GPU frames of any depth itself.
    */
   #hardwareFilterChain(options: ResolvedVideoEncoderOptions): string[] {
 
@@ -1434,14 +1427,14 @@ export class FfmpegOptions {
 
         if(this.#scalesOnGpu(options)) {
 
-          // On macOS with FFmpeg 8.x, we can use the VideoToolbox scaler (scale_vt) which provides hardware-accelerated scaling. This is significantly more efficient
-          // than software scaling and can handle higher throughput with lower CPU usage. Prior to FFmpeg 8.0, this would break under a variety of scenarios and was
-          // unreliable. scale_vt runs on the GPU, fits the frame by the same rule as the software scaler, and hands its output straight to the encoder.
+          // On macOS we use the VideoToolbox scaler (scale_vt), which provides hardware-accelerated scaling. This is significantly more efficient than software
+          // scaling and can handle higher throughput with lower CPU usage. scale_vt runs on the GPU, fits the frame by the same rule as the software scaler, and hands
+          // its output straight to the encoder.
           return [ ...this.#cropFilterSegment, ...upload, fitScaler({ height: options.height, scaler: "scale_vt", width: options.width }) ];
         }
 
-        // The chain runs on the CPU. The decoder hands its frames over in system memory, we scale in software, the caller's filters follow, and on FFmpeg 8.x the
-        // upload closes the chain.
+        // The chain runs on the CPU. The decoder hands its frames over in system memory, we scale in software, the caller's filters follow, and the upload closes the
+        // chain.
         return [ ...this.#cropFilterSegment, swScale, ...options.videoFilters, ...upload ];
 
       case "raspbian":
@@ -1702,8 +1695,8 @@ export class FfmpegOptions {
    * - `filterChain` is the comma-joined `-filter:v` value: crop first when configured (CPU-side filter), then the platform's scaler with whatever transfers put the
    *   frames where each step needs them, and the caller's `videoFilters` after the scaler; see `hardwareFilterChain`.
    * - `frameRateArg` materializes the `...(fps !== inputFps ? ["-r", fps] : [])` conditional once so every handler can splat it directly.
-   * - `init` is the platform-specific hardware-device init args (`-init_hw_device` / `-filter_hw_device`, emitted whenever the chain uploads on FFmpeg 8.x macOS or on
-   *   generic QSV hosts). Prepended by the dispatcher before the handler's output.
+   * - `init` is the platform-specific hardware-device init args (`-init_hw_device` / `-filter_hw_device`, emitted whenever the chain uploads on macOS or on generic
+   *   QSV hosts). Prepended by the dispatcher before the handler's output.
    */
   #hardwareStreamContext(options: ResolvedVideoEncoderOptions): HardwareStreamContext {
 

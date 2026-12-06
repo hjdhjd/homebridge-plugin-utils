@@ -365,7 +365,7 @@ describe("FfmpegCodecs - scalar getter surface", () => {
     assert.equal(codecs.gpuMem, 0);
     assert.equal(codecs.ffmpegExec, "ffmpeg");
     assert.equal(codecs.verbose, false);
-    assert.equal(codecs.ffmpegVersion, "6.1.1");
+    assert.equal(codecs.ffmpegVersion, "8.0");
   });
 
   test("fromState directly constructs a class instance that carries the input snapshot", () => {

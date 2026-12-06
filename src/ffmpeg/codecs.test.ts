@@ -398,7 +398,7 @@ describe("FfmpegCodecs.probe - the per-command deadline", () => {
   // The prefix the folder holding each row's stand-in FFmpeg script is named with, so a folder a killed run leaves behind names this suite.
   const SCRATCH_PREFIX = "hbpu-codec-probe-";
 
-  test("arms every probe deadline on the injected clock, so a command that never answers is cut off on virtual time", async () => {
+  test("arms every probe deadline on the injected clock, so a command that never answers is cut off on virtual time", async (t) => {
 
     // A script that ignores its arguments and never exits stands in for a hung FFmpeg binary. It `exec`s `sleep`, so the shell is replaced by the sleeper and the
     // abort's kill lands on the process the probe actually spawned - no orphan outlives the row.
@@ -409,7 +409,7 @@ describe("FfmpegCodecs.probe - the per-command deadline", () => {
     await writeFile(script, "#!/bin/sh\nexec sleep 600\n", { mode: 0o755 });
 
     const clock = new TestClock();
-    const probing = FfmpegCodecs.probe({ clock, ffmpegExec: script, log: capturingLog() });
+    const probing = FfmpegCodecs.probe({ clock, ffmpegExec: script, log: capturingLog() }, { signal: t.signal });
 
     // The deadline is armed synchronously, before the probe's first suspension, so this yield is margin against a future earlier await rather than a need.
     await settle();
@@ -456,9 +456,9 @@ describe("FfmpegCodecs.probe - the per-command deadline", () => {
 
 describe("FfmpegCodecs integration (real ffmpeg binary)", { skip: !ffmpegIntegrationEnabled }, () => {
 
-  test("probe() against a real ffmpeg binary populates the codec index", async () => {
+  test("probe() against a real ffmpeg binary populates the codec index", async (t) => {
 
-    const codecs = await FfmpegCodecs.probe({ log: silentLog() });
+    const codecs = await FfmpegCodecs.probe({ log: silentLog() }, { signal: t.signal });
 
     assert.notEqual(codecs, null);
     assert.notEqual(codecs?.ffmpegVersion, "");

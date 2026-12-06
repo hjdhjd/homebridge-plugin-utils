@@ -1713,9 +1713,9 @@ describe("FfmpegTranscodeProcess - end to end over a real FFmpeg", { skip: !ffmp
   let codecs: FfmpegCodecs;
   let options: FfmpegOptions;
 
-  before(async () => {
+  before(async (t) => {
 
-    const probed = await FfmpegCodecs.probe({ log: silentLog() });
+    const probed = await FfmpegCodecs.probe({ log: silentLog() }, { signal: t.signal });
 
     assert.ok(probed, "FfmpegCodecs.probe() must succeed for the end-to-end suite to run");
 

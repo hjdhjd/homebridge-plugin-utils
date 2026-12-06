@@ -2668,11 +2668,11 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
   let realCodecs: FfmpegCodecs;
 
-  before(async () => {
+  before(async (t) => {
 
     // Probe factory returns either a populated instance or `null` on failure. If probing fails here the integration suite has no useful work to do, so we assert the
     // non-null before threading `realCodecs` into the per-test config below.
-    const probed = await FfmpegCodecs.probe({ log: silentLog() });
+    const probed = await FfmpegCodecs.probe({ log: silentLog() }, { signal: t.signal });
 
     assert.ok(probed, "FfmpegCodecs.probe() must succeed for the integration suite to run");
 
@@ -2699,11 +2699,11 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
   // Run the host's FFmpeg with the composed arg list and return the exit code + stderr. Uses execFile so no shell interpolation is possible. A non-zero exit is not a
   // test failure here - callers inspect stderr and the exit code themselves so tests can verify both "FFmpeg accepted the args" and "FFmpeg rejected them with the
   // expected diagnostic."
-  const runFfmpeg = async (encoderArgs: readonly string[]): Promise<{ exitCode: number; stderr: string }> => {
+  const runFfmpeg = async (row: AbortSignal, encoderArgs: readonly string[]): Promise<{ exitCode: number; stderr: string }> => {
 
     try {
 
-      const { stderr } = await execFileAsync(realCodecs.ffmpegExec, [ ...INPUT_ARGS, ...encoderArgs, ...OUTPUT_ARGS ]);
+      const { stderr } = await execFileAsync(realCodecs.ffmpegExec, [ ...INPUT_ARGS, ...encoderArgs, ...OUTPUT_ARGS ], { signal: row });
 
       return { exitCode: 0, stderr };
     } catch(error) {
@@ -2716,22 +2716,22 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
     }
   };
 
-  test("libx264 software encoder args run cleanly against real FFmpeg", async () => {
+  test("libx264 software encoder args run cleanly against real FFmpeg", async (t) => {
 
     // Software-only path is universally available and has no platform gate. We explicitly request no HW to force the libx264 fallback regardless of what the host
     // actually supports.
     const options = buildOptions({ hardwareDecoding: false, hardwareTranscoding: false });
     const args = options.streamEncoder(BASE_ENCODER_OPTIONS);
-    const result = await runFfmpeg(args);
+    const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "libx264 encoder args must be accepted by FFmpeg; stderr: " + result.stderr);
   });
 
-  test("libx264 software encoder with smartQuality=false runs cleanly", async () => {
+  test("libx264 software encoder with smartQuality=false runs cleanly", async (t) => {
 
     const options = buildOptions({ hardwareDecoding: false, hardwareTranscoding: false });
     const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, smartQuality: false });
-    const result = await runFfmpeg(args);
+    const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "libx264 no-smartQuality args must be accepted; stderr: " + result.stderr);
   });
@@ -2753,7 +2753,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
     const options = buildOptions({ hardwareDecoding: true, hardwareTranscoding: true });
     const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false });
-    const result = await runFfmpeg(args);
+    const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "h264_videotoolbox (SW decode + HW transcode) args must be accepted; stderr: " + result.stderr);
   });
@@ -2769,7 +2769,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
     const options = buildOptions({ hardwareDecoding: true, hardwareTranscoding: true });
     const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false });
-    const result = await runFfmpeg(args);
+    const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "h264_qsv (SW decode + HW transcode) args must be accepted; stderr: " + result.stderr);
   });
@@ -2786,22 +2786,22 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
     // RPi's configureHwAccel force-disables hardwareDecoding, so the emitted chain already includes `format=yuv420p` upload. No further encoder-options override needed.
     const options = buildOptions({ hardwareDecoding: true, hardwareTranscoding: true });
     const args = options.streamEncoder(BASE_ENCODER_OPTIONS);
-    const result = await runFfmpeg(args);
+    const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "h264_v4l2m2m encoder args must be accepted; stderr: " + result.stderr);
   });
 
-  test("recordEncoder args (smartQuality forced off) run cleanly", async () => {
+  test("recordEncoder args (smartQuality forced off) run cleanly", async (t) => {
 
     // recordEncoder's delegation to streamEncoder with smartQuality=false is the production HKSV path. Validates the full HKSV-shaped arg list parses.
     const options = buildOptions({ hardwareDecoding: false, hardwareTranscoding: false });
     const args = options.recordEncoder(BASE_ENCODER_OPTIONS);
-    const result = await runFfmpeg(args);
+    const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "recordEncoder args must be accepted by FFmpeg; stderr: " + result.stderr);
   });
 
-  test("streamEncoder args with crop filter run cleanly", async () => {
+  test("streamEncoder args with crop filter run cleanly", async (t) => {
 
     // Regression guard for the crop fix: the software path must produce a filter chain FFmpeg actually parses.
     const config: FfmpegOptionsConfig = {
@@ -2815,7 +2815,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
     };
     const options = new FfmpegOptions(config);
     const args = options.streamEncoder(BASE_ENCODER_OPTIONS);
-    const result = await runFfmpeg(args);
+    const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "streamEncoder + crop args must be accepted by FFmpeg; stderr: " + result.stderr);
   });
@@ -2835,7 +2835,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
      */
     const options = buildOptions({ hardwareDecoding: true, hardwareTranscoding: true });
     const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false, videoFilters: CALLER_VIDEO_FILTERS });
-    const result = await runFfmpeg(args);
+    const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "VideoToolbox + caller videoFilters args must be accepted by FFmpeg; stderr: " + result.stderr);
   });
@@ -2873,7 +2873,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
         // eslint-disable-next-line no-await-in-loop
         await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-t", "1",
-          "-c:v", encoder, ...source, file ]);
+          "-c:v", encoder, ...source, file ], { signal: t.signal });
 
         const decoderArgs = options.videoDecoder({ hardwareTranscoding: false, inputCodec: codec });
 
@@ -2884,7 +2884,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
         // eslint-disable-next-line no-await-in-loop
         const { stdout } = await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-nostats", "-loglevel", "error", ...decoderArgs, "-i", file,
           "-fps_mode", "vfr", "-frames:v", "1", "-q:v", "2", "-filter:v", options.fitFilter({ height: 180, width: 320 }), "-f", "image2pipe", "-c:v", "mjpeg",
-          "pipe:1" ], { encoding: "buffer" });
+          "pipe:1" ], { encoding: "buffer", signal: t.signal });
 
         assert.ok(stdout.length > 0, label + ": the snapshot must produce output");
         assert.deepEqual([ stdout[0], stdout[1] ], [ 0xFF, 0xD8 ], label + ": the output must open with the JPEG start-of-image marker");
@@ -2916,7 +2916,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
     // The folder the sources are synthesized into. Every row reads it, so it outlives each of them: the suite's before hook makes it and its after hook disposes it.
     let scratch: AsyncDisposable & { readonly path: string };
 
-    before(async () => {
+    before(async (t) => {
 
       scratch = await makeScratchRoot("hbpu-bit-depth-");
 
@@ -2926,7 +2926,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
           // eslint-disable-next-line no-await-in-loop
           await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-t", "1",
-            "-c:v", encoder, ...source, join(scratch.path, file) ]);
+            "-c:v", encoder, ...source, join(scratch.path, file) ], { signal: t.signal });
         }
       }
     });
@@ -2959,10 +2959,11 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
         // eslint-disable-next-line no-await-in-loop
         await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-nostats", "-loglevel", "error", "-y", ...options.videoDecoder(sourcePipeline), "-i",
-          join(scratch.path, file), ...options.streamEncoder(sourcePipeline), "-an", "-frames:v", "15", "-f", "mp4", output ]);
+          join(scratch.path, file), ...options.streamEncoder(sourcePipeline), "-an", "-frames:v", "15", "-f", "mp4", output ], { signal: t.signal });
 
         // eslint-disable-next-line no-await-in-loop
-        const { stderr } = await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-i", output ]).catch((error: unknown) => error as { stderr: string });
+        const { stderr } = await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-i", output ], { signal: t.signal })
+          .catch((error: unknown) => error as { stderr: string });
         const stream = stderr.split("\n").find((line) => line.includes("Video:")) ?? "";
 
         assert.ok(stream.includes("Video: h264"), label + ": the output must be H.264 - got " + stream);
@@ -3135,7 +3136,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
     // The folder the sources are synthesized into. Every row reads it, so it outlives each of them: the suite's before hook makes it and its after hook disposes it.
     let scratch: AsyncDisposable & { readonly path: string };
 
-    before(async () => {
+    before(async (t) => {
 
       scratch = await makeScratchRoot("hbpu-hevc-opus-");
 
@@ -3146,7 +3147,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
           // eslint-disable-next-line no-await-in-loop
           await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-f", "lavfi",
             "-i", "sine=frequency=440:sample_rate=48000", "-t", "1", "-c:v", encoder, ...source, "-video_track_timescale", "90000", "-c:a", "aac",
-            join(scratch.path, file) ]);
+            join(scratch.path, file) ], { signal: t.signal });
         }
       }
     });
@@ -3158,9 +3159,10 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
     // Read a file's video and audio stream lines back. With an input and no output, FFmpeg prints the input's stream layout and exits non-zero, which is all the
     // read-back needs, so the rejection is where the layout comes from.
-    const readStreams = async (file: string): Promise<{ audio: string; video: string }> => {
+    const readStreams = async (row: AbortSignal, file: string): Promise<{ audio: string; video: string }> => {
 
-      const { stderr } = await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-i", file ]).catch((error: unknown) => error as { stderr: string });
+      const { stderr } = await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-i", file ], { signal: row })
+        .catch((error: unknown) => error as { stderr: string });
       const lines = stderr.split("\n");
 
       return { audio: lines.find((line) => line.includes("Audio:")) ?? "", video: lines.find((line) => line.includes("Video:")) ?? "" };
@@ -3198,10 +3200,10 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
         // eslint-disable-next-line no-await-in-loop
         await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-nostats", "-loglevel", "error", "-y", ...pipeline.decoderArgs, "-i", input, ...pipeline.graphArgs,
           ...outputs.flatMap((output, index) => [ ...(pipeline.outputArgs[index] ?? []), "-map", "0:a:0", ...options.opusEncoder({ bitrate: 32 }), "-f", "mp4",
-            output ]) ]);
+            output ]) ], { signal: t.signal });
 
         // eslint-disable-next-line no-await-in-loop
-        const source = await readStreams(input);
+        const source = await readStreams(t.signal, input);
 
         assert.ok(source.video.includes(", 90k tbn"), label + ": the source must carry a 90 kHz video timescale - got " + source.video);
 
@@ -3210,7 +3212,7 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
           const expected = TARGETS[index]?.expected;
 
           // eslint-disable-next-line no-await-in-loop
-          const { audio, video } = await readStreams(output);
+          const { audio, video } = await readStreams(t.signal, output);
 
           assert.ok(video.includes("Video: hevc (Main) (hvc1 / "), label + ": the output must be HEVC Main under hvc1 - got " + video);
           assert.match(video, /, yuv420p[(,]/, label + ": the output must be 8-bit 4:2:0 - got " + video);

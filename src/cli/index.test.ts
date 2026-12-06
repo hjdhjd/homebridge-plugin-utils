@@ -2782,7 +2782,7 @@ describe("runCli - the check mode", () => {
 
 describe("CLI entry point (invoked through a symlink)", () => {
 
-  test("runs and writes the manifest when reached through a symlink, not just by direct path", async () => {
+  test("runs and writes the manifest when reached through a symlink, not just by direct path", async (t) => {
 
     await using scratch = await makeScratchRoot(SCRATCH_PREFIX);
 
@@ -2821,9 +2821,10 @@ describe("CLI entry point (invoked through a symlink)", () => {
     const result = await new Promise<{ code: number | null; stderr: string }>((resolveResult) => {
 
       const stderrChunks: Buffer[] = [];
-      const child = spawn(process.execPath, childArgs, { stdio: [ "ignore", "ignore", "pipe" ] });
+      const child = spawn(process.execPath, childArgs, { signal: t.signal, stdio: [ "ignore", "ignore", "pipe" ] });
 
       child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+      child.on("error", (error: Error) => resolveResult({ code: null, stderr: error.message }));
       child.on("close", (code) => resolveResult({ code, stderr: Buffer.concat(stderrChunks).toString("utf8") }));
     });
 

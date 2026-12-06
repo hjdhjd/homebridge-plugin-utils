@@ -9,6 +9,7 @@ import { AudioRecordingCodecType, AudioRecordingSamplerate, H264Level, H264Profi
 import type { FMp4RecordingOptions, FfmpegLivestreamInit, FfmpegRecordingInit, LivestreamProcess } from "./record.ts";
 import type { FfmpegEnding, FfmpegEndingVerdict, FfmpegProcessInit } from "./process.ts";
 import { FfmpegFMp4Process, FfmpegLivestreamProcess, FfmpegRecordingProcess, livestreamProcessFactory } from "./record.ts";
+import { HbpuAbortError, composeSignals } from "../util.ts";
 import type { Mp4Segment, Mp4SegmentAssembler } from "./mp4-assembler.ts";
 import { TestLivestreamProcessFactory, capturingLog, expectAt, hardwareDecoderRefusalLine, linesAt, present, settle, waitUntil } from "../testing/index.ts";
 import { assertEachSubject, captureUnhandledRejections, lifetimeState, reasonName } from "./process-parity.helpers.ts";
@@ -18,7 +19,6 @@ import type { CapturingLog } from "../testing/index.ts";
 import type { Clock } from "../clock.ts";
 import { FfmpegOptions } from "./options.ts";
 import { HKSV_TIMEOUT } from "./settings.ts";
-import { HbpuAbortError } from "../util.ts";
 import { Mp4BoxParser } from "./mp4-parser.ts";
 import type { Readable } from "node:stream";
 import { TestClock } from "../clock-double.ts";
@@ -268,12 +268,13 @@ describe("FfmpegRecordingProcess - initialization segment and media segments", (
     }
   });
 
-  test("aborting the process terminates segments() cleanly", async () => {
+  test("aborting the process terminates segments() cleanly", async (t) => {
 
     await using proc = new FfmpegRecordingProcess(makeOptions(), {
 
       args: buildInitOnlyIdleScript(),
-      recordingConfig: makeRecordingConfig()
+      recordingConfig: makeRecordingConfig(),
+      signal: t.signal
     });
 
     // Wait for init so the assembler has resolved and the drain phase is active.
@@ -296,14 +297,15 @@ describe("FfmpegRecordingProcess - initialization segment and media segments", (
 
 describe("FfmpegRecordingProcess - abort propagation between assembler and process", () => {
 
-  test("isTimedOut is surfaced through the process signal when the process is aborted with a timeout reason", async () => {
+  test("isTimedOut is surfaced through the process signal when the process is aborted with a timeout reason", async (t) => {
 
     // This row aborts the process directly with a timeout reason and covers only how isTimedOut derives from the process signal. The watchdog firing on its own is the
     // next row's subject, which drives the full HKSV window on a clock carried on the options, and the assembler-to-process bridge has its own block below.
     await using proc = new FfmpegRecordingProcess(makeOptions(), {
 
       args: buildInitOnlyIdleScript(),
-      recordingConfig: makeRecordingConfig()
+      recordingConfig: makeRecordingConfig(),
+      signal: t.signal
     });
 
     await proc.getInitSegment();
@@ -316,12 +318,12 @@ describe("FfmpegRecordingProcess - abort propagation between assembler and proce
     assert.throws(() => proc.signal.throwIfAborted(), { constructor: HbpuAbortError, name: "timeout" });
   });
 
-  test("a clock carried on the options reaches the assembler's inter-segment window", async () => {
+  test("a clock carried on the options reaches the assembler's inter-segment window", async (t) => {
 
     const clock = new TestClock();
 
     await using proc = new FfmpegRecordingProcess(makeOptions(capturingLog(), clock), { args: buildInitOnlyIdleScript(),
-      recordingConfig: makeRecordingConfig() });
+      recordingConfig: makeRecordingConfig(), signal: t.signal });
 
     // This row is the only check on the one line that hands the options clock to the assembler, so it has to be impossible to pass against an unwired recording
     // process: a pending entry on THIS clock can only appear if the assembler's watchdog was armed on it. The script emits its whole burst up front and then idles,
@@ -341,11 +343,11 @@ describe("FfmpegRecordingProcess - abort propagation between assembler and proce
     assert.throws(() => proc.signal.throwIfAborted(), { constructor: HbpuAbortError, name: "timeout" });
   });
 
-  test("a recording timeout teardown logs the reap at debug, not warn", async () => {
+  test("a recording timeout teardown logs the reap at debug, not warn", async (t) => {
 
     const logger = capturingLog();
 
-    await using proc = new FfmpegRecordingProcess(makeOptions(logger), { args: buildInitOnlyIdleScript(), recordingConfig: makeRecordingConfig() });
+    await using proc = new FfmpegRecordingProcess(makeOptions(logger), { args: buildInitOnlyIdleScript(), recordingConfig: makeRecordingConfig(), signal: t.signal });
 
     await proc.getInitSegment();
     proc.abort(new HbpuAbortError("timeout"));
@@ -458,12 +460,13 @@ describe("FfmpegRecordingProcess - a plugin's ending callbacks ahead of the reco
       ["test-camera: FFmpeg process ended because the hardware video decoder could not open the stream (exit code 2)."], "one debug line names the refusal");
   });
 
-  test("a plugin's onTimeout answering default reaches the recording's debug line, and nothing warns", async () => {
+  test("a plugin's onTimeout answering default reaches the recording's debug line, and nothing warns", async (t) => {
 
     const logger = capturingLog();
     const onTimeout = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => "default");
 
-    await using proc = new FfmpegRecordingProcess(makeOptions(logger), { args: buildInitOnlyIdleScript(), onTimeout, recordingConfig: makeRecordingConfig() });
+    await using proc = new FfmpegRecordingProcess(makeOptions(logger), { args: buildInitOnlyIdleScript(), onTimeout, recordingConfig: makeRecordingConfig(),
+      signal: t.signal });
 
     await proc.getInitSegment();
     proc.abort(new HbpuAbortError("timeout"));
@@ -474,7 +477,7 @@ describe("FfmpegRecordingProcess - a plugin's ending callbacks ahead of the reco
     assert.deepEqual(linesAt(logger.entries, "warn"), [], "which handles it, so the base does not warn");
   });
 
-  test("a plugin's onTimeout that throws logs the throw and then the base's warning, and the recording's debug line is never reached", async () => {
+  test("a plugin's onTimeout that throws logs the throw and then the base's warning, and the recording's debug line is never reached", async (t) => {
 
     const logger = capturingLog();
     const onTimeout = (): FfmpegEndingVerdict => {
@@ -482,7 +485,8 @@ describe("FfmpegRecordingProcess - a plugin's ending callbacks ahead of the reco
       throw new Error("An invented callback failure.");
     };
 
-    await using proc = new FfmpegRecordingProcess(makeOptions(logger), { args: buildInitOnlyIdleScript(), onTimeout, recordingConfig: makeRecordingConfig() });
+    await using proc = new FfmpegRecordingProcess(makeOptions(logger), { args: buildInitOnlyIdleScript(), onTimeout, recordingConfig: makeRecordingConfig(),
+      signal: t.signal });
 
     await proc.getInitSegment();
     proc.abort(new HbpuAbortError("timeout"));
@@ -512,12 +516,12 @@ describe("FfmpegRecordingProcess - a plugin's ending callbacks ahead of the reco
     await proc.exited;
   });
 
-  test("a plugin that replaces its init's onTimeout after construction is still asked the one it built the recording with", async () => {
+  test("a plugin that replaces its init's onTimeout after construction is still asked the one it built the recording with", async (t) => {
 
     const logger = capturingLog();
     const built = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => "handled");
     const replacement = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => "handled");
-    const init: FfmpegRecordingInit = { args: buildInitOnlyIdleScript(), onTimeout: built, recordingConfig: makeRecordingConfig() };
+    const init: FfmpegRecordingInit = { args: buildInitOnlyIdleScript(), onTimeout: built, recordingConfig: makeRecordingConfig(), signal: t.signal };
 
     await using proc = new FfmpegRecordingProcess(makeOptions(logger), init);
 
@@ -605,14 +609,15 @@ describe("FfmpegLivestreamProcess - init segment and media segments", () => {
     assert.ok(allParams.includes("500000"), "segmentLength in ms must be translated to microseconds (500 * 1000 = 500000) in -frag_duration");
   });
 
-  test("a livestream timeout teardown keeps the base warn - the quiet answer is the recording's own, not the shared fMP4 parent's", async () => {
+  test("a livestream timeout teardown keeps the base warn - the quiet answer is the recording's own, not the shared fMP4 parent's", async (t) => {
 
     const logger = capturingLog();
 
     await using proc = new FfmpegLivestreamProcess(makeOptions(logger), {
 
       args: buildInitOnlyIdleScript(),
-      livestream: { url: "rtsp://test/stream" }
+      livestream: { url: "rtsp://test/stream" },
+      signal: t.signal
     });
 
     await proc.getInitSegment();
@@ -625,12 +630,13 @@ describe("FfmpegLivestreamProcess - init segment and media segments", () => {
       "the livestream sibling does NOT get the recording's debug line");
   });
 
-  test("a livestream whose onTimeout answers handled logs no warning", async () => {
+  test("a livestream whose onTimeout answers handled logs no warning", async (t) => {
 
     const logger = capturingLog();
     const onTimeout = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => "handled");
 
-    await using proc = new FfmpegLivestreamProcess(makeOptions(logger), { args: buildInitOnlyIdleScript(), livestream: { url: "rtsp://test/stream" }, onTimeout });
+    await using proc = new FfmpegLivestreamProcess(makeOptions(logger), { args: buildInitOnlyIdleScript(), livestream: { url: "rtsp://test/stream" }, onTimeout,
+      signal: t.signal });
 
     await proc.getInitSegment();
     proc.abort(new HbpuAbortError("timeout"));
@@ -841,9 +847,10 @@ function livestreamStageScript(stage: LivestreamStage): string[] {
 
 // The real subject: a process the production factory built, running the stage's script. For the queued stage it waits until the segment the script writes along
 // with the init segment is queued, which is what lets a row end the lifetime with that segment still unread.
-async function startRealLivestream(stage: LivestreamStage, signal: AbortSignal): Promise<LivestreamUnderTest> {
+async function startRealLivestream(row: AbortSignal, stage: LivestreamStage, signal: AbortSignal): Promise<LivestreamUnderTest> {
 
-  const proc = livestreamProcessFactory.create(makeOptions(), { args: livestreamStageScript(stage), livestream: { url: "rtsp://test/stream" }, signal });
+  const proc = livestreamProcessFactory.create(makeOptions(), { args: livestreamStageScript(stage), livestream: { url: "rtsp://test/stream" },
+    signal: composeSignals(signal, row) });
 
   // The factory answers the product interface. The instance is the real class, which carries the lifetime signal a row reads and the buffered depth staging waits on.
   assert.ok(proc instanceof FfmpegLivestreamProcess, "the production factory must build an FfmpegLivestreamProcess");
@@ -861,12 +868,12 @@ async function startRealLivestream(stage: LivestreamStage, signal: AbortSignal):
 const doubleInitSegment = Buffer.concat([ box("ftyp"), box("moov") ]);
 const doubleMediaSegment = Buffer.concat([ box("moof"), box("mdat") ]);
 
-// The double subject: a process TestLivestreamProcessFactory built over the row's signal, driven to the stage the real script reaches on its own.
-async function startDoubleLivestream(stage: LivestreamStage, signal: AbortSignal): Promise<LivestreamUnderTest> {
+// The double subject: a process TestLivestreamProcessFactory built for a row over the scenario's signal, driven to the stage the real script reaches on its own.
+async function startDoubleLivestream(row: AbortSignal, stage: LivestreamStage, signal: AbortSignal): Promise<LivestreamUnderTest> {
 
   const factory = new TestLivestreamProcessFactory();
 
-  factory.create(makeOptions(), { livestream: { url: "rtsp://test/stream" }, signal });
+  factory.create(makeOptions(), { livestream: { url: "rtsp://test/stream" }, signal: composeSignals(signal, row) });
 
   const proc = expectAt(factory.createCalls, 0, "the process the factory built").process;
 
@@ -927,10 +934,11 @@ async function initSettlement(initWait: Promise<Buffer>): Promise<string> {
   }
 }
 
-// Run one livestream scenario against the double and against the real process through the shared parity runner, over this suite's starters.
-async function assertEachLivestream<T>(expected: T, scenario: (start: StartLivestream) => Promise<T>): Promise<void> {
+// Run one livestream scenario against the double and against the real process through the shared parity runner, over this suite's starters, each bound to the
+// row's signal.
+async function assertEachLivestream<T>(row: AbortSignal, expected: T, scenario: (start: StartLivestream) => Promise<T>): Promise<void> {
 
-  await assertEachSubject({ double: startDoubleLivestream, real: startRealLivestream }, expected, scenario);
+  await assertEachSubject({ double: startDoubleLivestream.bind(undefined, row), real: startRealLivestream.bind(undefined, row) }, expected, scenario);
 }
 
 describe("LivestreamProcess - the real process and TestLivestreamProcess agree on the lifecycle", () => {
@@ -938,9 +946,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
   // Every row ends a lifetime through the signal passed in the init, because that is the one lever a consumer holds over each subject: the interface carries no
   // abort, and the double built by its factory composes that signal exactly as the real process composes its parent.
 
-  test("the signal passed in the init ends the process with its reason, and an init wait still pending rejects with that reason", async () => {
+  test("the signal passed in the init ends the process with its reason, and an init wait still pending rejects with that reason", async (t) => {
 
-    await assertEachLivestream({ initWait: "rejected replaced", lifetime: "replaced" }, async (start) => {
+    await assertEachLivestream(t.signal, { initWait: "rejected replaced", lifetime: "replaced" }, async (start) => {
 
       const controller = new AbortController();
 
@@ -954,9 +962,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("each init wait dropped unobserved raises one unhandled rejection when the lifetime ends before the init segment", async () => {
+  test("each init wait dropped unobserved raises one unhandled rejection when the lifetime ends before the init segment", async (t) => {
 
-    await assertEachLivestream({ unhandled: [ "replaced", "replaced" ] }, async (start) => {
+    await assertEachLivestream(t.signal, { unhandled: [ "replaced", "replaced" ] }, async (start) => {
 
       const controller = new AbortController();
 
@@ -977,9 +985,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("a segment produced before the lifetime ended is handed over before the read returns", async () => {
+  test("a segment produced before the lifetime ended is handed over before the read returns", async (t) => {
 
-    await assertEachLivestream({ segments: ["moof+mdat"] }, async (start) => {
+    await assertEachLivestream(t.signal, { segments: ["moof+mdat"] }, async (start) => {
 
       const controller = new AbortController();
 
@@ -991,9 +999,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("a read parked on an empty queue returns when the lifetime ends", async () => {
+  test("a read parked on an empty queue returns when the lifetime ends", async (t) => {
 
-    await assertEachLivestream({ parkedBeforeTheEnd: true, segments: ["moof+mdat"] }, async (start) => {
+    await assertEachLivestream(t.signal, { parkedBeforeTheEnd: true, segments: ["moof+mdat"] }, async (start) => {
 
       const controller = new AbortController();
 
@@ -1017,9 +1025,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("the caller's own signal ends that read alone, and the process lives on", async () => {
+  test("the caller's own signal ends that read alone, and the process lives on", async (t) => {
 
-    await assertEachLivestream({ lifetime: "live", segments: ["moof+mdat"] }, async (start) => {
+    await assertEachLivestream(t.signal, { lifetime: "live", segments: ["moof+mdat"] }, async (start) => {
 
       const controller = new AbortController();
       const caller = new AbortController();
@@ -1037,9 +1045,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("the source ending after init lets the read hand over the last segment and return, and the lifetime ends closed", async () => {
+  test("the source ending after init lets the read hand over the last segment and return, and the lifetime ends closed", async (t) => {
 
-    await assertEachLivestream({ init: "ftyp+moov", lifetime: "closed", segments: [ "moof+mdat", "moof+mdat" ] }, async (start) => {
+    await assertEachLivestream(t.signal, { init: "ftyp+moov", lifetime: "closed", segments: [ "moof+mdat", "moof+mdat" ] }, async (start) => {
 
       const controller = new AbortController();
 
@@ -1055,9 +1063,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("the source ending before init rejects the init wait with the closed reason", async () => {
+  test("the source ending before init rejects the init wait with the closed reason", async (t) => {
 
-    await assertEachLivestream({ initWait: "rejected closed", lifetime: "closed" }, async (start) => {
+    await assertEachLivestream(t.signal, { initWait: "rejected closed", lifetime: "closed" }, async (start) => {
 
       const controller = new AbortController();
 
@@ -1071,9 +1079,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("an init segment that resolved before the lifetime ended stays resolved", async () => {
+  test("an init segment that resolved before the lifetime ended stays resolved", async (t) => {
 
-    await assertEachLivestream({ initWait: "ftyp+moov", lifetime: "replaced" }, async (start) => {
+    await assertEachLivestream(t.signal, { initWait: "ftyp+moov", lifetime: "replaced" }, async (start) => {
 
       const controller = new AbortController();
 
@@ -1085,9 +1093,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("stream() yields nothing when the lifetime ended before init", async () => {
+  test("stream() yields nothing when the lifetime ended before init", async (t) => {
 
-    await assertEachLivestream({ items: [] }, async (start) => {
+    await assertEachLivestream(t.signal, { items: [] }, async (start) => {
 
       const controller = new AbortController();
 
@@ -1099,9 +1107,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("stream() yields the init item and then what was queued when the lifetime ended after init", async () => {
+  test("stream() yields the init item and then what was queued when the lifetime ended after init", async (t) => {
 
-    await assertEachLivestream({ items: [ "init ftyp+moov", "media moof+mdat" ] }, async (start) => {
+    await assertEachLivestream(t.signal, { items: [ "init ftyp+moov", "media moof+mdat" ] }, async (start) => {
 
       const controller = new AbortController();
 
@@ -1113,9 +1121,9 @@ describe("LivestreamProcess - the real process and TestLivestreamProcess agree o
     });
   });
 
-  test("dispose ends the process with the shutdown reason, settles, and is safe to repeat", async () => {
+  test("dispose ends the process with the shutdown reason, settles, and is safe to repeat", async (t) => {
 
-    await assertEachLivestream({ afterFirst: "shutdown", afterSecond: "shutdown" }, async (start) => {
+    await assertEachLivestream(t.signal, { afterFirst: "shutdown", afterSecond: "shutdown" }, async (start) => {
 
       const proc = await start("initAndSegmentQueued", new AbortController().signal);
 
@@ -1865,7 +1873,7 @@ describe("FfmpegFMp4Process - assembler-to-process bridge", () => {
     assert.equal(proc.hasError, true);
   });
 
-  test("source-stream error on stdout propagates through the assembler's \"failed\" wrap to the process signal", async () => {
+  test("source-stream error on stdout propagates through the assembler's \"failed\" wrap to the process signal", async (t) => {
 
     // The complement of the deferral: when the assembler aborts for any reason OTHER than "closed" - here a source-stream error - the bridge must propagate that
     // reason onto the process's signal so the FFmpeg child is actively torn down rather than left to stall. We trigger the path deterministically by destroying the
@@ -1876,7 +1884,8 @@ describe("FfmpegFMp4Process - assembler-to-process bridge", () => {
     await using proc = new FfmpegRecordingProcess(makeOptions(), {
 
       args: buildInitOnlyIdleScript(),
-      recordingConfig: makeRecordingConfig()
+      recordingConfig: makeRecordingConfig(),
+      signal: t.signal
     });
 
     // Wait for init so the assembler has started draining and is parked on the next-chunk read. Without this the drain loop might not yet be observing the stream,
@@ -1900,7 +1909,7 @@ describe("FfmpegFMp4Process - assembler-to-process bridge", () => {
       "the synthetic source error must survive as the abort reason's `cause` - the classification wrap must not drop the chain");
   });
 
-  test("external abort wins over the assembler's subsequent signal propagation (double-abort guard)", async () => {
+  test("external abort wins over the assembler's subsequent signal propagation (double-abort guard)", async (t) => {
 
     // Complementary guard on the same bridge: when the process is aborted externally first, the assembler's signal aborts as a consequence (through AbortSignal.any
     // composition), and the bridge fires - but finds `process.aborted === true` and short-circuits. The externally-supplied reason survives unchanged. This locks
@@ -1908,7 +1917,8 @@ describe("FfmpegFMp4Process - assembler-to-process bridge", () => {
     await using proc = new FfmpegRecordingProcess(makeOptions(), {
 
       args: buildInitOnlyIdleScript(),
-      recordingConfig: makeRecordingConfig()
+      recordingConfig: makeRecordingConfig(),
+      signal: t.signal
     });
 
     await proc.getInitSegment();

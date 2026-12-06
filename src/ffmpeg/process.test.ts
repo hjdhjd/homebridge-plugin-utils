@@ -5,12 +5,12 @@
  */
 import type { CapturingLog, TestLogEntry } from "../testing/index.ts";
 import type { FfmpegEnding, FfmpegEndingVerdict, FfmpegProcessExitInfo } from "./process.ts";
+import { HbpuAbortError, composeSignals } from "../util.ts";
 import { capturingLog, errnoError, expectAt, hardwareDecoderRefusalLine, linesAt, logCount, settle } from "../testing/index.ts";
 import { describe, mock, test } from "node:test";
 import type { Clock } from "../clock.ts";
 import { FfmpegOptions } from "./options.ts";
 import { FfmpegProcess } from "./process.ts";
-import { HbpuAbortError } from "../util.ts";
 import type { Readable } from "node:stream";
 import { TestClock } from "../clock-double.ts";
 import assert from "node:assert/strict";
@@ -81,9 +81,9 @@ function silentExit(): string[] {
 
 describe("FfmpegProcess - construction and readiness", () => {
 
-  test("spawns on construction and resolves ready on first stderr output", async () => {
+  test("spawns on construction and resolves ready on first stderr output", async (t) => {
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle("booting") });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle("booting"), signal: t.signal });
 
     // If construction did not spawn, this await would never resolve. A short timer in the body would also hang.
     await proc.ready;
@@ -163,9 +163,9 @@ describe("FfmpegProcess - construction and readiness", () => {
 
 describe("FfmpegProcess - abort paths", () => {
 
-  test("abort() with no reason defaults to HbpuAbortError(shutdown)", async () => {
+  test("abort() with no reason defaults to HbpuAbortError(shutdown)", async (t) => {
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
 
@@ -176,7 +176,7 @@ describe("FfmpegProcess - abort paths", () => {
     assert.throws(() => proc.signal.throwIfAborted(), { constructor: HbpuAbortError, name: "shutdown" });
   });
 
-  test("abort() passes explicit HbpuAbortError reasons through unchanged", async () => {
+  test("abort() passes explicit HbpuAbortError reasons through unchanged", async (t) => {
 
     const reasons = [ "closed", "failed", "replaced", "shutdown", "timeout" ] as const;
 
@@ -185,7 +185,7 @@ describe("FfmpegProcess - abort paths", () => {
       // Each case runs its own process since abort is one-shot per instance. The `await using` declaration releases the prior iteration's process before the next
       // iteration constructs a new one.
       // eslint-disable-next-line no-await-in-loop
-      await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+      await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
       // eslint-disable-next-line no-await-in-loop
       await proc.ready;
@@ -202,9 +202,9 @@ describe("FfmpegProcess - abort paths", () => {
     }
   });
 
-  test("re-abort guard: abort() before exit keeps the original reason despite kill-driven exit", async () => {
+  test("re-abort guard: abort() before exit keeps the original reason despite kill-driven exit", async (t) => {
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
 
@@ -224,12 +224,12 @@ describe("FfmpegProcess - abort paths", () => {
     assert.ok((exit.exitSignal !== null) || (exit.exitCode !== 0), "kill-driven exit should surface either a signal or a non-zero exit code");
   });
 
-  test("parent signal propagates: aborting the parent aborts the process with the parent's reason", async () => {
+  test("parent signal propagates: aborting the parent aborts the process with the parent's reason", async (t) => {
 
     const parent = new AbortController();
     const parentReason = new HbpuAbortError("shutdown");
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: parent.signal });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: composeSignals(parent.signal, t.signal) });
 
     await proc.ready;
 
@@ -256,9 +256,9 @@ describe("FfmpegProcess - abort paths", () => {
     await assert.rejects(proc.ready, (error: unknown) => error === parentReason);
   });
 
-  test("abort() is safe to call more than once - the first reason wins and subsequent calls are no-ops", async () => {
+  test("abort() is safe to call more than once - the first reason wins and subsequent calls are no-ops", async (t) => {
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
 
@@ -279,9 +279,9 @@ describe("FfmpegProcess - abort paths", () => {
 
 describe("FfmpegProcess - derived getters", () => {
 
-  test("isTimedOut returns true for HbpuAbortError(timeout)", async () => {
+  test("isTimedOut returns true for HbpuAbortError(timeout)", async (t) => {
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
 
@@ -293,7 +293,7 @@ describe("FfmpegProcess - derived getters", () => {
     assert.equal(proc.hasError, false);
   });
 
-  test("isTimedOut returns true for a platform TimeoutError as the signal.reason", async () => {
+  test("isTimedOut returns true for a platform TimeoutError as the signal.reason", async (t) => {
 
     const outerTimeout = AbortSignal.timeout(5);
 
@@ -301,7 +301,7 @@ describe("FfmpegProcess - derived getters", () => {
     // the modern Node idiom - no manual addEventListener + Promise wrapper.
     await once(outerTimeout, "abort");
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
 
@@ -322,9 +322,9 @@ describe("FfmpegProcess - derived getters", () => {
     assert.equal(proc.isTimedOut, false);
   });
 
-  test("aborted mirrors signal.aborted", async () => {
+  test("aborted mirrors signal.aborted", async (t) => {
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
     // Wait for ready so the child has definitely exec'd - we want to exercise the "abort a running child" transition, not a spawn/abort race.
     await proc.ready;
@@ -343,9 +343,9 @@ describe("FfmpegProcess - derived getters", () => {
 
 describe("FfmpegProcess - startup timeout", () => {
 
-  test("aborts with HbpuAbortError(timeout) when no stderr arrives within the window", async () => {
+  test("aborts with HbpuAbortError(timeout) when no stderr arrives within the window", async (t) => {
 
-    await using proc = new FfmpegProcess(makeOptions(), { args: silentIdle(), startupTimeout: 50 });
+    await using proc = new FfmpegProcess(makeOptions(), { args: silentIdle(), signal: t.signal, startupTimeout: 50 });
 
     // The process never writes to stderr, so ready should never resolve - it should reject with the timeout reason once the watchdog fires.
     await assert.rejects(proc.ready, { constructor: HbpuAbortError, name: "timeout" });
@@ -355,13 +355,13 @@ describe("FfmpegProcess - startup timeout", () => {
     await proc.exited;
   });
 
-  test("arms the window on the options' clock, so an advance on virtual time fires the watchdog", async () => {
+  test("arms the window on the options' clock, so an advance on virtual time fires the watchdog", async (t) => {
 
     // The virtual-time twin of the row above: same construction, same outcome, but the window is armed on an injected clock instead of on real time. The ledger
     // readings are what prove where the deadline landed - against a platform-armed window they would both be empty and the advance would cross nothing.
     const clock = new TestClock();
 
-    await using proc = new FfmpegProcess(makeOptions(capturingLog(), { clock }), { args: silentIdle(), startupTimeout: 50 });
+    await using proc = new FfmpegProcess(makeOptions(capturingLog(), { clock }), { args: silentIdle(), signal: t.signal, startupTimeout: 50 });
 
     assert.equal(clock.pending, 1, "the startup window is registered on the injected clock");
     assert.deepEqual(clock.requested, [50], "for exactly the window the caller configured");
@@ -375,11 +375,11 @@ describe("FfmpegProcess - startup timeout", () => {
     await proc.exited;
   });
 
-  test("the first stderr byte clears the window from the clock, so crossing it afterwards aborts nothing", async () => {
+  test("the first stderr byte clears the window from the clock, so crossing it afterwards aborts nothing", async (t) => {
 
     const clock = new TestClock();
 
-    await using proc = new FfmpegProcess(makeOptions(capturingLog(), { clock }), { args: stderrThenIdle(), startupTimeout: 50 });
+    await using proc = new FfmpegProcess(makeOptions(capturingLog(), { clock }), { args: stderrThenIdle(), signal: t.signal, startupTimeout: 50 });
 
     assert.equal(clock.pending, 1, "the startup window is armed before the child has written anything");
 
@@ -438,11 +438,11 @@ describe("FfmpegProcess - startup timeout", () => {
     assert.equal(proc.isTimedOut, false, "so the process ends on its exit rather than a timeout");
   });
 
-  test("an injected clock with no startup timeout is asked for no window", async () => {
+  test("an injected clock with no startup timeout is asked for no window", async (t) => {
 
     const clock = new TestClock();
 
-    await using proc = new FfmpegProcess(makeOptions(capturingLog(), { clock }), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(capturingLog(), { clock }), { args: stderrThenIdle(), signal: t.signal });
 
     assert.deepEqual(clock.requested, [], "no window is asked of the clock");
     assert.equal(clock.pending, 0, "and nothing is on it");
@@ -453,13 +453,13 @@ describe("FfmpegProcess - startup timeout", () => {
 
 describe("FfmpegProcess - asyncDispose", () => {
 
-  test("await using tears down the child by the time the block exits", async () => {
+  test("await using tears down the child by the time the block exits", async (t) => {
 
     let exitResolved = false;
 
     {
 
-      await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+      await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
       await proc.ready;
 
@@ -478,12 +478,12 @@ describe("FfmpegProcess - asyncDispose", () => {
     assert.equal(exitResolved, true, "[Symbol.asyncDispose] must await `exited` before returning");
   });
 
-  test("explicit asyncDispose aborts and waits for exit", async () => {
+  test("explicit asyncDispose aborts and waits for exit", async (t) => {
 
     // The explicit `[Symbol.asyncDispose]()` call below is the line under test - we want to verify the dispose method works when invoked directly. `await using` is
     // a belt-and-suspenders safety net so a future regression that lets `proc.ready` reject (e.g., a startup timeout, an ENOENT path) does not leak the proc. When
     // dispose has already run by the time the block exits, the auto-dispose is a no-op because a repeat abort does nothing and `exited` has already settled.
-    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
     await proc[Symbol.asyncDispose]();
@@ -590,11 +590,11 @@ describe("FfmpegProcess - teardown logging", () => {
 
   // Helper: abort with a "failed" reason carrying the supplied `cause`, then return the error-level entries emitted during teardown. Encapsulates the "abort a running
   // child with a crafted cause and read the log" pattern shared by every test in this block.
-  async function failWithCause(cause: unknown): Promise<readonly TestLogEntry[]> {
+  async function failWithCause(row: AbortSignal, cause: unknown): Promise<readonly TestLogEntry[]> {
 
     const logger = capturingLog();
 
-    await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle(), signal: row });
 
     await proc.ready;
 
@@ -605,9 +605,9 @@ describe("FfmpegProcess - teardown logging", () => {
     return logger.entries.filter((entry) => entry.level === "error");
   }
 
-  test("FfmpegProcessExitInfo cause renders as exit-code context", async () => {
+  test("FfmpegProcessExitInfo cause renders as exit-code context", async (t) => {
 
-    const errorEntries = await failWithCause({ exitCode: 42, exitSignal: null });
+    const errorEntries = await failWithCause(t.signal, { exitCode: 42, exitSignal: null });
 
     // The first error log embeds the describeCause output as its `%s` parameter. We look across all params for the expected fragment to stay robust to format tweaks.
     const fragments = errorEntries.flatMap((entry) => entry.params).filter((param) => typeof param === "string");
@@ -615,67 +615,67 @@ describe("FfmpegProcess - teardown logging", () => {
     assert.ok(fragments.some((fragment) => fragment.includes("exit code 42")), "exit-info cause must render as \"exit code N\"");
   });
 
-  test("exit-signal-only cause renders as signal context", async () => {
+  test("exit-signal-only cause renders as signal context", async (t) => {
 
-    const errorEntries = await failWithCause({ exitCode: null, exitSignal: "SIGKILL" });
+    const errorEntries = await failWithCause(t.signal, { exitCode: null, exitSignal: "SIGKILL" });
     const fragments = errorEntries.flatMap((entry) => entry.params).filter((param) => typeof param === "string");
 
     assert.ok(fragments.some((fragment) => fragment.includes("signal SIGKILL")), "signal-only exit-info cause must render as \"signal S\"");
   });
 
-  test("exit-info cause with neither a code nor a signal renders as no exit information", async () => {
+  test("exit-info cause with neither a code nor a signal renders as no exit information", async (t) => {
 
-    const errorEntries = await failWithCause({ exitCode: null, exitSignal: null });
+    const errorEntries = await failWithCause(t.signal, { exitCode: null, exitSignal: null });
     const fragments = errorEntries.flatMap((entry) => entry.params).filter((param) => typeof param === "string");
 
     assert.ok(fragments.some((fragment) => fragment === "no exit information"), "an empty exit-info cause must render as \"Reason: no exit information.\"");
   });
 
-  test("Error cause renders via the error message", async () => {
+  test("Error cause renders via the error message", async (t) => {
 
-    const errorEntries = await failWithCause(new Error("underlying boom"));
+    const errorEntries = await failWithCause(t.signal, new Error("underlying boom"));
     const fragments = errorEntries.flatMap((entry) => entry.params).filter((param) => typeof param === "string");
 
     assert.ok(fragments.some((fragment) => fragment.includes("underlying boom")), "Error cause must surface its .message through the teardown log");
   });
 
-  test("null cause does not crash teardown", async () => {
+  test("null cause does not crash teardown", async (t) => {
 
     // A null cause must not crash the teardown logger; isExitInfoShape's object/null guard keeps the "in" check from throwing on a null cause.
-    const errorEntries = await failWithCause(null);
+    const errorEntries = await failWithCause(t.signal, null);
     const fragments = errorEntries.flatMap((entry) => entry.params).filter((param) => typeof param === "string");
 
     assert.ok(fragments.some((fragment) => fragment === "unknown"), "null cause must render as \"unknown\" without crashing");
   });
 
-  test("primitive cause does not crash teardown", async () => {
+  test("primitive cause does not crash teardown", async (t) => {
 
     // Covers the same class of bug for numbers, strings, booleans - anything where the `in` operator would throw. A single representative check is enough; the
     // isExitInfoShape guard covers the whole "not an object" branch uniformly.
-    const errorEntries = await failWithCause(42);
+    const errorEntries = await failWithCause(t.signal, 42);
     const fragments = errorEntries.flatMap((entry) => entry.params).filter((param) => typeof param === "string");
 
     assert.ok(fragments.some((fragment) => fragment === "unknown"), "primitive cause must render as \"unknown\" without crashing");
   });
 
-  test("malformed cause with wrong property types does not masquerade as valid exit info", async () => {
+  test("malformed cause with wrong property types does not masquerade as valid exit info", async (t) => {
 
     // Object shape resembles FfmpegProcessExitInfo but the property types do not match (exitCode must be number|null, exitSignal must be string|null). The type guard
     // must reject this, otherwise describeCause would coerce the values into a nonsense log line like "exit code [object Object]". Regression test: the guard promises
     // property types at the type level; its runtime check must honor that promise.
-    const errorEntries = await failWithCause({ exitCode: "not-a-number", exitSignal: 42 });
+    const errorEntries = await failWithCause(t.signal, { exitCode: "not-a-number", exitSignal: 42 });
     const fragments = errorEntries.flatMap((entry) => entry.params).filter((param) => typeof param === "string");
 
     assert.ok(fragments.some((fragment) => fragment === "unknown"),
       "cause shapes that do not satisfy FfmpegProcessExitInfo's declared property types must fall through to \"unknown\"");
   });
 
-  test("failed teardown dumps stderrLog at error level", async () => {
+  test("failed teardown dumps stderrLog at error level", async (t) => {
 
     const logger = capturingLog();
     const script = [ "-e", "process.stderr.write(\"diagnostic-line\\n\"); setInterval(() => {}, 100000);" ];
 
-    await using proc = new FfmpegProcess(makeOptions(logger), { args: script });
+    await using proc = new FfmpegProcess(makeOptions(logger), { args: script, signal: t.signal });
 
     await proc.ready;
 
@@ -689,11 +689,11 @@ describe("FfmpegProcess - teardown logging", () => {
       "failed teardown must dump accumulated stderr lines at error level so operators see what ffmpeg said before dying");
   });
 
-  test("a timeout teardown logs at warn by default", async () => {
+  test("a timeout teardown logs at warn by default", async (t) => {
 
     const logger = capturingLog();
 
-    await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
     proc.abort(new HbpuAbortError("timeout"));
@@ -876,14 +876,14 @@ describe("FfmpegProcess - ending callbacks", () => {
 
   for(const { name, verdict, warnings } of timeoutCases) {
 
-    test("a timeout asks onTimeout once with its reason and the stderr lines read, and " + name, async () => {
+    test("a timeout asks onTimeout once with its reason and the stderr lines read, and " + name, async (t) => {
 
       const logger = capturingLog();
       const onFailed = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => "handled");
       const onTimeout = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => verdict);
       const reason = new HbpuAbortError("timeout");
 
-      await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle(), onFailed, onTimeout });
+      await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle(), onFailed, onTimeout, signal: t.signal });
 
       await proc.ready;
       proc.abort(reason);
@@ -912,13 +912,13 @@ describe("FfmpegProcess - ending callbacks", () => {
 
   for(const { args, end, line, name } of unaskedCases) {
 
-    test(name + " asks neither callback and logs its plain debug line", async () => {
+    test(name + " asks neither callback and logs its plain debug line", async (t) => {
 
       const logger = capturingLog();
       const onFailed = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => "handled");
       const onTimeout = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => "handled");
 
-      await using proc = new FfmpegProcess(makeOptions(logger), { args, onFailed, onTimeout });
+      await using proc = new FfmpegProcess(makeOptions(logger), { args, onFailed, onTimeout, signal: t.signal });
 
       await proc.ready;
       end(proc);
@@ -970,14 +970,14 @@ describe("FfmpegProcess - ending callbacks", () => {
     });
   });
 
-  test("a consumer's abort listener added after construction finds onFailed asked and, on default, the report already logged", async () => {
+  test("a consumer's abort listener added after construction finds onFailed asked and, on default, the report already logged", async (t) => {
 
     const logger = capturingLog();
     const args = stderrThenIdle("an invented diagnostic line");
     const onFailed = mock.fn((_ending: FfmpegEnding): FfmpegEndingVerdict => "default");
     const seen: { asked: number; errors: string[] }[] = [];
 
-    await using proc = new FfmpegProcess(makeOptions(logger), { args, onFailed });
+    await using proc = new FfmpegProcess(makeOptions(logger), { args, onFailed, signal: t.signal });
 
     proc.signal.addEventListener("abort", () => seen.push({ asked: onFailed.mock.callCount(), errors: linesAt(logger.entries, "error") }), { once: true });
 
@@ -1067,11 +1067,11 @@ describe("FfmpegProcess - stdin error handling", () => {
   // We exercise the `#onStdinError` branches by emitting synthetic `"error"` events directly on `proc.stdin`. The handler's contract is a pure decision: EPIPE swallow
   // vs. error-level log. That decision is what we test - not Node's underlying stream emission rules, which vary across kernel paths, write sizes, and stdio detach
   // timing. Emitting directly isolates the handler from those variables and keeps the test deterministic.
-  test("EPIPE on stdin is swallowed without logging", async () => {
+  test("EPIPE on stdin is swallowed without logging", async (t) => {
 
     const logger = capturingLog();
 
-    await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
 
@@ -1086,11 +1086,11 @@ describe("FfmpegProcess - stdin error handling", () => {
     assert.equal(errorEntries.length, 0, "EPIPE on stdin must be swallowed without emitting an error-level log line");
   });
 
-  test("non-EPIPE stdin error is logged at error level", async () => {
+  test("non-EPIPE stdin error is logged at error level", async (t) => {
 
     const logger = capturingLog();
 
-    await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle() });
+    await using proc = new FfmpegProcess(makeOptions(logger), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
 

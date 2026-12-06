@@ -104,14 +104,15 @@ async function snapshotTree(root) {
 /**
  * Run one of the script's verbs with a fixture repository as its working directory, to its exit, so the refusal tests below can assert on a non-zero one.
  *
+ * @param row  - The row's signal, which the run is handed.
  * @param cwd  - The fixture repository the run resolves its own paths against.
  * @param verb - The subcommand to run.
  *
  * @returns The run's exit code and its captured output, of which the rows read stderr, where the script reports.
  */
-async function runVerb(cwd, verb) {
+async function runVerb(row, cwd, verb) {
 
-  return runToExit(process.execPath, [ SCRIPT, verb ], { cwd });
+  return runToExit(process.execPath, [ SCRIPT, verb ], { cwd, signal: row });
 }
 
 /**
@@ -124,12 +125,13 @@ async function runVerb(cwd, verb) {
  *                         out, since a file the ignore file excludes never reaches the pack listing the check reads.
  * @param args.init      - Whether to make the directory a git repository at all. The row that asks what happens without one leaves it out.
  * @param args.name      - The name of this row's repository directory under the suite's fixture root.
+ * @param args.row       - The row's signal, which each git run is handed.
  * @param args.tracked   - Files to write and stage, as a map of path relative to the repository to content.
  * @param args.untracked - Files to write and leave unstaged, in the same shape.
  *
  * @returns The absolute path to the fixture repository, the working directory a run is given.
  */
-async function makeAuditFixture({ exclude = true, init = true, name, tracked = {}, untracked = {} }) {
+async function makeAuditFixture({ exclude = true, init = true, name, row, tracked = {}, untracked = {} }) {
 
   const root = join(fixtureRoot, name);
   const manifest = JSON.stringify({ name: "audit-fixture", version: "1.0.0" }) + "\n";
@@ -148,10 +150,10 @@ async function makeAuditFixture({ exclude = true, init = true, name, tracked = {
 
   if(init) {
 
-    await run("git", [ "init", "-q" ], { cwd: root });
-    await run("git", [ "add", "--", ...Object.keys(baseline) ], { cwd: root });
+    await run("git", [ "init", "-q" ], { cwd: root, signal: row });
+    await run("git", [ "add", "--", ...Object.keys(baseline) ], { cwd: root, signal: row });
     await run("git", [ "-c", "commit.gpgsign=false", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
-      "commit", "-q", "-m", "fixture baseline" ], { cwd: root });
+      "commit", "-q", "-m", "fixture baseline" ], { cwd: root, signal: row });
   }
 
   await writeTree(root, untracked);
@@ -163,20 +165,21 @@ async function makeAuditFixture({ exclude = true, init = true, name, tracked = {
  * Assert what git makes of a planted path before a row runs the verb on it. A row that means to plant something untracked has to know it actually is: were the
  * fixture ever to stage it by accident, every assertion after this would pass for the wrong reason and the row would stop testing anything.
  *
+ * @param row    - The row's signal, which the git run is handed.
  * @param root   - The fixture repository.
  * @param path   - The planted path, relative to that repository.
  * @param status - The porcelain code expected, or `null` to assert git says nothing at all about the path, which is what an ignored file reads as.
  */
-async function assertPlanted(root, path, status) {
+async function assertPlanted(row, root, path, status) {
 
-  const { stdout } = await promisify(execFile)("git", [ "status", "--porcelain", "--", path ], { cwd: root });
+  const { stdout } = await promisify(execFile)("git", [ "status", "--porcelain", "--", path ], { cwd: root, signal: row });
 
   assert.equal(stdout.trim(), (status === null) ? "" : (status + " " + path), "the fixture must leave " + path + " in the state this row depends on");
 }
 
 describe("fs-ops publish-docs", () => {
 
-  test("promotes every staged page and replaces an existing one", async () => {
+  test("promotes every staged page and replaces an existing one", async (t) => {
 
     const root = await makeFixture({ name: "promote", staged: {
 
@@ -185,7 +188,7 @@ describe("fs-ops publish-docs", () => {
       "sub/Page.md": "the published sub page.\n"
     } });
 
-    const { code, stderr } = await runVerb(root, "publish-docs");
+    const { code, stderr } = await runVerb(t.signal, root, "publish-docs");
 
     assert.equal(code, 0, "a staged run must publish; stderr: " + stderr);
     assert.equal(await readFile(join(root, "docs", "README.md"), "utf8"), "the generated index page.\n", "an existing page must end up carrying the staged bytes");
@@ -194,14 +197,14 @@ describe("fs-ops publish-docs", () => {
     await assert.rejects(stat(join(root, ".docs-staging")), { code: "ENOENT" });
   });
 
-  test("prunes a generated page the run did not produce, in the root and in a subdirectory", async () => {
+  test("prunes a generated page the run did not produce, in the root and in a subdirectory", async (t) => {
 
     const root = await makeFixture({ name: "prune",
       published: { "sub/zzz-stale.md": "a page whose module is gone.\n", "zzz-stale.md": "a page whose module is gone.\n" },
       staged: { "README.md": "the published index page.\n", "sub/Page.md": "the published sub page.\n" } });
 
     const initial = await snapshotTree(join(root, "docs"));
-    const { code, stderr } = await runVerb(root, "publish-docs");
+    const { code, stderr } = await runVerb(t.signal, root, "publish-docs");
 
     assert.equal(code, 0, "a staged run must publish; stderr: " + stderr);
 
@@ -216,11 +219,11 @@ describe("fs-ops publish-docs", () => {
     }
   });
 
-  test("refuses an empty staging directory and touches nothing", async () => {
+  test("refuses an empty staging directory and touches nothing", async (t) => {
 
     const root = await makeFixture({ name: "empty", staged: {} });
     const initial = await snapshotTree(join(root, "docs"));
-    const { code, stderr } = await runVerb(root, "publish-docs");
+    const { code, stderr } = await runVerb(t.signal, root, "publish-docs");
 
     assert.equal(code, 1, "a staging directory holding no page must be refused, since a prune against it would delete every published page");
     assert.equal(stderr, NOTHING_STAGED, "the refusal must name the step the caller skipped");
@@ -228,11 +231,11 @@ describe("fs-ops publish-docs", () => {
     assert.ok((await stat(join(root, ".docs-staging"))).isDirectory(), "a refused run must not remove the staging directory either");
   });
 
-  test("refuses a missing staging directory and touches nothing", async () => {
+  test("refuses a missing staging directory and touches nothing", async (t) => {
 
     const root = await makeFixture({ name: "missing" });
     const initial = await snapshotTree(join(root, "docs"));
-    const { code, stderr } = await runVerb(root, "publish-docs");
+    const { code, stderr } = await runVerb(t.signal, root, "publish-docs");
 
     assert.equal(code, 1, "an absent staging directory must be refused for the same reason an empty one is");
     assert.equal(stderr, NOTHING_STAGED, "the refusal must name the step the caller skipped");
@@ -242,140 +245,141 @@ describe("fs-ops publish-docs", () => {
 
 describe("fs-ops audit-package", () => {
 
-  test("a built package whose every file traces to a tracked source passes silently", async () => {
+  test("a built package whose every file traces to a tracked source passes silently", async (t) => {
 
     /* The shape every continuous-integration run and every publish actually meets, and the one that must never fail: the build has run, so a compiled tree sits
      * beside the sources, git is told to ignore it, and the package ships it. Each compiled path has to be traced back to the source it came from and that source
      * found in the index. A check that asked git which files it does not track would pass this too, and would pass the next three rows as well.
      */
-    const root = await makeAuditFixture({ name: "audit-built",
+    const root = await makeAuditFixture({ name: "audit-built", row: t.signal,
       tracked: { "src/a.ts": "export const a = 1;\n", "ui/b.mjs": "export const b = 1;\n" },
       untracked: { "dist/a.js": "export const a = 1;\n", "dist/ui/b.mjs": "export const b = 1;\n" } });
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 0, "a package built from tracked sources must pass; stderr: " + stderr);
     assert.equal(stderr, "", "and it must do so silently, like every other verb here");
   });
 
-  test("a compiled module whose TypeScript source git does not track is refused, naming both paths", async () => {
+  test("a compiled module whose TypeScript source git does not track is refused, naming both paths", async (t) => {
 
     // The leak the tracing exists for: with an ignore file present npm never reads the git ignore rules, so a module git was told to forget still compiles into the
     // package. The refusal names the packaged path and the source it traces to, because the packaged path alone would not say what to fix.
-    const root = await makeAuditFixture({ name: "audit-untracked-src", untracked: { "dist/c.js": "export const c = 1;\n", "src/c.ts": "export const c = 1;\n" } });
+    const root = await makeAuditFixture({ name: "audit-untracked-src", row: t.signal,
+      untracked: { "dist/c.js": "export const c = 1;\n", "src/c.ts": "export const c = 1;\n" } });
 
     // The precondition the row rests on: the source really is untracked, and the compiled file really is ignored, exactly as a real build output is.
-    await assertPlanted(root, "src/c.ts", "??");
-    await assertPlanted(root, "dist/c.js", null);
+    await assertPlanted(t.signal, root, "src/c.ts", "??");
+    await assertPlanted(t.signal, root, "dist/c.js", null);
 
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "a packaged file whose source is untracked must fail the audit");
     assert.ok(stderr.includes("dist/c.js"), "the refusal must name the packaged path");
     assert.ok(stderr.includes("src/c.ts"), "and the source it traces to, which is the file that needs committing");
   });
 
-  test("a copied webUI module whose source git does not track is refused", async () => {
+  test("a copied webUI module whose source git does not track is refused", async (t) => {
 
-    const root = await makeAuditFixture({ name: "audit-untracked-ui",
+    const root = await makeAuditFixture({ name: "audit-untracked-ui", row: t.signal,
       untracked: { "dist/ui/d.mjs": "export const d = 1;\n", "ui/d.mjs": "export const d = 1;\n" } });
 
-    await assertPlanted(root, "ui/d.mjs", "??");
+    await assertPlanted(t.signal, root, "ui/d.mjs", "??");
 
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "the copy step ships what it finds, so an untracked source reaches the package through it too");
     assert.ok(stderr.includes("dist/ui/d.mjs"), "the refusal must name the packaged path");
     assert.ok(stderr.includes("ui/d.mjs"), "and the source it was copied from");
   });
 
-  test("an untracked file under a directory the allowlist ships verbatim is refused", async () => {
+  test("an untracked file under a directory the allowlist ships verbatim is refused", async (t) => {
 
     // No build step is involved here at all: the allowlist admits the directory, so the file is its own source and the question is asked of it directly.
-    const root = await makeAuditFixture({ name: "audit-untracked-build", untracked: { "build/e.mjs": "export const e = 1;\n" } });
+    const root = await makeAuditFixture({ name: "audit-untracked-build", row: t.signal, untracked: { "build/e.mjs": "export const e = 1;\n" } });
 
-    await assertPlanted(root, "build/e.mjs", "??");
+    await assertPlanted(t.signal, root, "build/e.mjs", "??");
 
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "a file that ships as itself must be tracked as itself");
     assert.ok(stderr.includes("build/e.mjs"), "the refusal must name the path");
   });
 
-  test("a compiled path no build route explains is refused as unexplained", async () => {
+  test("a compiled path no build route explains is refused as unexplained", async (t) => {
 
     /* Fail-closed, and this row is what encodes it: a path under the compiled tree that the route table does not recognize is refused rather than waved through,
      * so a build that grows a route the table does not know stops the publish until the table learns it.
      */
-    const root = await makeAuditFixture({ name: "audit-unexplained", untracked: { "dist/f.txt": "not something any route produces\n" } });
+    const root = await makeAuditFixture({ name: "audit-unexplained", row: t.signal, untracked: { "dist/f.txt": "not something any route produces\n" } });
 
     // This row's subject is ignored rather than untracked, which is the point: git says nothing about it, and the refusal comes from the trace alone.
-    await assertPlanted(root, "dist/f.txt", null);
+    await assertPlanted(t.signal, root, "dist/f.txt", null);
 
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "a compiled path no route explains must fail rather than pass");
     assert.ok(stderr.includes("dist/f.txt"), "the refusal must name the path");
     assert.ok(stderr.includes("no build route explains"), "and say what is wrong with it, which is different from an untracked source");
   });
 
-  test("a tracked test file that would ship is refused", async () => {
+  test("a tracked test file that would ship is refused", async (t) => {
 
     // The ignore file's exclusions are left out here on purpose: a file it excludes never reaches the pack listing, so this row would have nothing to check. The
     // exclusions and this check are belt and braces, and this row is the brace - what notices if the ignore file ever stops doing its half.
-    const root = await makeAuditFixture({ exclude: false, name: "audit-test-file", tracked: { "build/g.test.mjs": "export const suite = 1;\n" } });
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const root = await makeAuditFixture({ exclude: false, name: "audit-test-file", row: t.signal, tracked: { "build/g.test.mjs": "export const suite = 1;\n" } });
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "a test file reaches the package through the allowlist whether or not git tracks it");
     assert.ok(stderr.includes("build/g.test.mjs"), "the refusal must name the path");
   });
 
-  test("a tracked test-helper file that would ship is refused", async () => {
+  test("a tracked test-helper file that would ship is refused", async (t) => {
 
     // The test-only segments cover the code a suite shares as well as the suite itself, and a helper file ships by the same route. The ignore file's exclusions
     // are left out for the reason the row above gives.
-    const root = await makeAuditFixture({ exclude: false, name: "audit-test-helpers", tracked: { "build/i.helpers.mjs": "export const helper = 1;\n" } });
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const root = await makeAuditFixture({ exclude: false, name: "audit-test-helpers", row: t.signal, tracked: { "build/i.helpers.mjs": "export const helper = 1;\n" } });
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "a test-helper file ships exactly as a suite file does, and is refused the same way");
     assert.ok(stderr.includes("build/i.helpers.mjs"), "the refusal must name the path");
   });
 
-  test("a tracked test-infrastructure file that would ship is refused", async () => {
+  test("a tracked test-infrastructure file that would ship is refused", async (t) => {
 
     // The other arm of the shared rule: a name beginning "test-" is infrastructure rather than a suite, and it ships by the same route a suite does.
-    const root = await makeAuditFixture({ exclude: false, name: "audit-test-prefix", tracked: { "build/test-h.mjs": "export const harness = 1;\n" } });
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const root = await makeAuditFixture({ exclude: false, name: "audit-test-prefix", row: t.signal, tracked: { "build/test-h.mjs": "export const harness = 1;\n" } });
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "a test-infrastructure file ships exactly as a suite file does, and is refused the same way");
     assert.ok(stderr.includes("build/test-h.mjs"), "the refusal must name the path");
   });
 
-  test("a directory that is no git checkout is refused with a sentence, not a stack trace", async () => {
+  test("a directory that is no git checkout is refused with a sentence, not a stack trace", async (t) => {
 
     /* The audit runs at the tail of a publish, where an uncaught rejection's stack would bury the one sentence a reader needs. This fixture is a real package
      * directory with no repository behind it, so the tracked-file reading is the half that cannot answer, and the refusal has to say so by name.
      */
-    const root = await makeAuditFixture({ init: false, name: "audit-no-repository" });
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const root = await makeAuditFixture({ init: false, name: "audit-no-repository", row: t.signal });
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "a reading that cannot be taken is a refusal, not a crash");
     assert.ok(stderr.includes("git"), "the refusal must name the tool that could not answer");
     assert.ok(!stderr.includes("at "), "and must be the file's own sentence rather than a stack trace");
   });
 
-  test("a file under a filled subtree whose shape that subtree has no route for is refused as unexplained", async () => {
+  test("a file under a filled subtree whose shape that subtree has no route for is refused as unexplained", async (t) => {
 
     /* The subtree that claims a path owns it outright. The lint plugin's output directory carries declarations and nothing else, so a runtime file appearing
      * there is a path the table does not explain - and the refusal has to SAY that, because the alternative failure is silent and plausible: were the lookup
      * allowed to fall through to the compiled root's routes, this path would resolve to `src/eslint-plugin/probe.ts`, a file nobody ever wrote, and the refusal
      * would send a reader to commit it. The exit code is 1 either way, so the message is the whole of what this row tells the two cases apart by.
      */
-    const root = await makeAuditFixture({ name: "audit-subtree-shape",
+    const root = await makeAuditFixture({ name: "audit-subtree-shape", row: t.signal,
       untracked: { "dist/eslint-plugin/probe.js": "export const probe = 1;\n" } });
 
-    await assertPlanted(root, "dist/eslint-plugin/probe.js", null);
+    await assertPlanted(t.signal, root, "dist/eslint-plugin/probe.js", null);
 
-    const { code, stderr } = await runVerb(root, "audit-package");
+    const { code, stderr } = await runVerb(t.signal, root, "audit-package");
 
     assert.equal(code, 1, "a shape the claiming subtree has no route for must fail");
     assert.ok(stderr.includes("dist/eslint-plugin/probe.js"), "the refusal must name the packaged path");

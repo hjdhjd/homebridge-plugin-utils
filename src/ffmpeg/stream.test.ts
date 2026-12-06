@@ -8,7 +8,7 @@ import { BackpressureClosedStreamError, BackpressureWriter } from "../backpressu
 import type { FfmpegEnding, FfmpegEndingVerdict, FfmpegProcessExitInfo } from "./process.ts";
 import type { FfmpegStreamingInit, StreamingProcess } from "./stream.ts";
 import { FfmpegStreamingProcess, streamingProcessFactory } from "./stream.ts";
-import { HbpuAbortError, onAbort } from "../util.ts";
+import { HbpuAbortError, composeSignals, onAbort } from "../util.ts";
 import { TestStreamingProcessFactory, assertNoUnhandledRejections, capturingLog, expectAt, hardwareDecoderRefusalLine, linesAt, settle, silentLog, waitUntil }
   from "../testing/index.ts";
 import { assertEachSubject, endingSpies, lifetimeState, reasonName, settlement } from "./process-parity.helpers.ts";
@@ -56,9 +56,9 @@ const HEALTH_PAYLOAD = Buffer.from([0x00]);
 
 describe("FfmpegStreamingProcess - construction without return port", () => {
 
-  test("spawns and exposes the inherited surface without binding a socket", async () => {
+  test("spawns and exposes the inherited surface without binding a socket", async (t) => {
 
-    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle() });
+    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), signal: t.signal });
 
     await proc.ready;
 
@@ -72,9 +72,9 @@ describe("FfmpegStreamingProcess - construction without return port", () => {
     assert.equal(proc.returnPort, undefined, "without a configured returnPort, the getter must return undefined - not a sentinel descriptor");
   });
 
-  test("stdout stays externally readable because the subclass does not consume it", async () => {
+  test("stdout stays externally readable because the subclass does not consume it", async (t) => {
 
-    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stdoutAndStderrThenIdle("two-way-audio-bytes", "ready") });
+    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stdoutAndStderrThenIdle("two-way-audio-bytes", "ready"), signal: t.signal });
 
     await proc.ready;
 
@@ -89,11 +89,12 @@ describe("FfmpegStreamingProcess - construction without return port", () => {
 
 describe("FfmpegStreamingProcess - health socket watchdog", () => {
 
-  test("does not arm or fire when no inbound packet ever arrives - a cold start with no first packet is immune", async () => {
+  test("does not arm or fire when no inbound packet ever arrives - a cold start with no first packet is immune", async (t) => {
 
     // Construct with `port: 0` to request kernel-assigned ephemeral allocation. The bind is atomic against whatever the kernel picks, eliminating the
     // reserve-then-rebind race a separate {@link reserveEphemeralPort} call would carry.
-    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), healthTimeout: 80, returnPort: { ipFamily: "ipv4", port: 0 } });
+    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), healthTimeout: 80, returnPort: { ipFamily: "ipv4", port: 0 },
+      signal: t.signal });
 
     await proc.ready;
 
@@ -112,9 +113,10 @@ describe("FfmpegStreamingProcess - health socket watchdog", () => {
     proc.abort(new HbpuAbortError("shutdown"));
   });
 
-  test("inbound packets re-arm the watchdog and keep the process alive", async () => {
+  test("inbound packets re-arm the watchdog and keep the process alive", async (t) => {
 
-    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), healthTimeout: 80, returnPort: { ipFamily: "ipv4", port: 0 } });
+    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), healthTimeout: 80, returnPort: { ipFamily: "ipv4", port: 0 },
+      signal: t.signal });
 
     await proc.ready;
 
@@ -138,9 +140,10 @@ describe("FfmpegStreamingProcess - health socket watchdog", () => {
     assert.equal(proc.isTimedOut, false);
   });
 
-  test("fires HbpuAbortError(timeout) after the first packet arms the watchdog and silence then exceeds the window", async () => {
+  test("fires HbpuAbortError(timeout) after the first packet arms the watchdog and silence then exceeds the window", async (t) => {
 
-    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), healthTimeout: 80, returnPort: { ipFamily: "ipv4", port: 0 } });
+    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), healthTimeout: 80, returnPort: { ipFamily: "ipv4", port: 0 },
+      signal: t.signal });
 
     await proc.ready;
 
@@ -162,12 +165,12 @@ describe("FfmpegStreamingProcess - health socket watchdog", () => {
     assert.throws(() => proc.signal.throwIfAborted(), { constructor: HbpuAbortError, name: "timeout" });
   });
 
-  test("a clock carried on the options drives the health window in virtual time, in both directions", async () => {
+  test("a clock carried on the options drives the health window in virtual time, in both directions", async (t) => {
 
     const clock = new TestClock();
 
     await using proc = new FfmpegStreamingProcess(makeOptions(silentLog(), clock), { args: stderrThenIdle(), healthTimeout: 1000,
-      returnPort: { ipFamily: "ipv4", port: 0 } });
+      returnPort: { ipFamily: "ipv4", port: 0 }, signal: t.signal });
 
     await proc.ready;
 
@@ -192,9 +195,10 @@ describe("FfmpegStreamingProcess - health socket watchdog", () => {
 
 describe("FfmpegStreamingProcess - teardown propagation", () => {
 
-  test("aborting the process also tears down the health socket", async () => {
+  test("aborting the process also tears down the health socket", async (t) => {
 
-    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), healthTimeout: 5000, returnPort: { ipFamily: "ipv4", port: 0 } });
+    await using proc = new FfmpegStreamingProcess(makeOptions(), { args: stderrThenIdle(), healthTimeout: 5000, returnPort: { ipFamily: "ipv4", port: 0 },
+      signal: t.signal });
 
     await proc.ready;
     assert.ok(proc.returnPort, "fixture pre-condition: returnPort must be set because we configured it");
@@ -212,7 +216,7 @@ describe("FfmpegStreamingProcess - teardown propagation", () => {
     await probePortAvailable(boundPort);
   });
 
-  test("parent-signal abort propagates through to the process and the health socket", async () => {
+  test("parent-signal abort propagates through to the process and the health socket", async (t) => {
 
     const parent = new AbortController();
 
@@ -221,7 +225,7 @@ describe("FfmpegStreamingProcess - teardown propagation", () => {
       args: stderrThenIdle(),
       healthTimeout: 5000,
       returnPort: { ipFamily: "ipv4", port: 0 },
-      signal: parent.signal
+      signal: composeSignals(parent.signal, t.signal)
     });
 
     await proc.ready;
@@ -347,7 +351,7 @@ describe("FfmpegStreamingProcess - health socket error path", () => {
 
 describe("FfmpegStreamingProcess - IPv6 return port", () => {
 
-  test("binds on ::1 when ipFamily is \"ipv6\" and re-arms the watchdog on inbound packets", async () => {
+  test("binds on ::1 when ipFamily is \"ipv6\" and re-arms the watchdog on inbound packets", async (t) => {
 
     // The IPv6 path is identical to the IPv4 path except for the socket family and bind address. We exercise it end-to-end: bind an ephemeral IPv6 port via the
     // kernel-atomic `port: 0` allocation, send a datagram to [::1], assert the watchdog did not fire (inbound packet re-armed it).
@@ -355,7 +359,8 @@ describe("FfmpegStreamingProcess - IPv6 return port", () => {
 
       args: stderrThenIdle(),
       healthTimeout: 100,
-      returnPort: { ipFamily: "ipv6", port: 0 }
+      returnPort: { ipFamily: "ipv6", port: 0 },
+      signal: t.signal
     });
 
     await proc.ready;
@@ -459,10 +464,10 @@ function streamingStageScript(stage: StreamingStage): string[] {
 
 // The real subject: a process the production factory built, running the stage's script or pointed at a binary that does not exist, over the options the row handed
 // or its own. For the ready stage it waits for the first stderr line, so the row starts where the double's ready lever leaves it.
-async function startRealStreaming(stage: StreamingStage, signal: AbortSignal, callbacks: EndingCallbacks,
+async function startRealStreaming(row: AbortSignal, stage: StreamingStage, signal: AbortSignal, callbacks: EndingCallbacks,
   options = makeOptions(silentLog(), undefined, (stage === "spawnFails") ? MISSING_FFMPEG : process.execPath)): Promise<StreamingProcess> {
 
-  const proc = streamingProcessFactory.create(options, { ...callbacks, args: streamingStageScript(stage), signal });
+  const proc = streamingProcessFactory.create(options, { ...callbacks, args: streamingStageScript(stage), signal: composeSignals(signal, row) });
 
   assert.ok(proc instanceof FfmpegStreamingProcess, "the production factory must build an FfmpegStreamingProcess");
 
@@ -474,16 +479,17 @@ async function startRealStreaming(stage: StreamingStage, signal: AbortSignal, ca
   return proc;
 }
 
-/* The double subject: a process TestStreamingProcessFactory built over the row's signal, callbacks and options, or its own options, driven to the stage the real child
- * reaches on its own. A real child's own events arrive on a later turn than the row's start, so a stage's exit, output, stderr lines or spawn failure are pulled a
- * turn after the start. A real child the row's abort kills exits a turn later, reporting the kill, so the exit lever is pulled then with the exit a killed child
- * reports, unless the stage has already ended the child.
+/* The double subject: a process TestStreamingProcessFactory built for a row over the scenario's signal, callbacks and options, or its own options, driven to the
+ * stage the real child reaches on its own. A real child's own events arrive on a later turn than the row's start, so a stage's exit, output, stderr lines or spawn
+ * failure are pulled a turn after the start. A real child the scenario's abort kills exits a turn later, reporting the kill, so the exit lever is pulled then with
+ * the exit a killed child reports, unless the stage has already ended the child.
  */
-async function startDoubleStreaming(stage: StreamingStage, signal: AbortSignal, callbacks: EndingCallbacks, options = makeOptions()): Promise<StreamingProcess> {
+async function startDoubleStreaming(row: AbortSignal, stage: StreamingStage, signal: AbortSignal, callbacks: EndingCallbacks,
+  options = makeOptions()): Promise<StreamingProcess> {
 
   const factory = new TestStreamingProcessFactory();
 
-  factory.create(options, { ...callbacks, args: streamingStageScript(stage), signal });
+  factory.create(options, { ...callbacks, args: streamingStageScript(stage), signal: composeSignals(signal, row) });
 
   const proc = expectAt(factory.createCalls, 0, "the process the factory built").process;
   let ended = false;
@@ -583,7 +589,7 @@ interface SubjectInit {
   options?: FfmpegOptions;
 }
 
-/* Run a parity row's body over a subject brought to `stage`, and reap the subject once the body is done, whatever it did: the row's signal ends a child still
+/* Run a parity row's body over a subject brought to `stage`, and reap the subject once the body is done, whatever it did: the scenario's signal ends a child still
  * running and its exit is awaited, so no real child outlives its row.
  */
 async function withSubject<T>(start: StartStreaming, stage: StreamingStage, body: (proc: StreamingProcess, controller: AbortController) => Promise<T>,
@@ -603,10 +609,11 @@ async function withSubject<T>(start: StartStreaming, stage: StreamingStage, body
   }
 }
 
-// Run one streaming scenario against the double and against the real process through the shared parity runner, over this suite's starters.
-async function assertEachStreaming<T>(expected: T, scenario: (start: StartStreaming) => Promise<T>): Promise<void> {
+// Run one streaming scenario against the double and against the real process through the shared parity runner, over this suite's starters, each bound to the
+// row's signal.
+async function assertEachStreaming<T>(row: AbortSignal, expected: T, scenario: (start: StartStreaming) => Promise<T>): Promise<void> {
 
-  await assertEachSubject({ double: startDoubleStreaming, real: startRealStreaming }, expected, scenario);
+  await assertEachSubject({ double: startDoubleStreaming.bind(undefined, row), real: startRealStreaming.bind(undefined, row) }, expected, scenario);
 }
 
 // The cause a lifetime's reason carries: an error by its code, as the spawn's error is, or the value itself, as an exit's information is.
@@ -652,9 +659,9 @@ async function writeOutcome(write: Promise<void>): Promise<string> {
 
 describe("StreamingProcess - the real process and TestStreamingProcess agree on the lifecycle", () => {
 
-  test("ready resolves once the child has written its first stderr line, and the lifetime stays live", async () => {
+  test("ready resolves once the child has written its first stderr line, and the lifetime stays live", async (t) => {
 
-    await assertEachStreaming({ lifetime: "live", ready: "resolved" }, async (start) => withSubject(start, "ready", async (proc) => {
+    await assertEachStreaming(t.signal, { lifetime: "live", ready: "resolved" }, async (start) => withSubject(start, "ready", async (proc) => {
 
       const ready = await settlement(proc.ready);
 
@@ -662,23 +669,24 @@ describe("StreamingProcess - the real process and TestStreamingProcess agree on 
     }));
   });
 
-  test("a spawn that fails rejects ready and exited with a failed reason carrying the spawn's error, the lifetime ended and stdin closed as exited settles", async () => {
+  test("a spawn that fails rejects ready and exited with a failed reason carrying the spawn's error, the lifetime ended and stdin closed as exited settles",
+    async (t) => {
 
-    await assertEachStreaming({ exit: { cause: "an error with code ENOENT", exited: "rejected failed", lifetime: "failed", stdinWritable: false },
-      ready: "rejected failed" }, async (start) => withSubject(start, "spawnFails", async (proc) => {
+      await assertEachStreaming(t.signal, { exit: { cause: "an error with code ENOENT", exited: "rejected failed", lifetime: "failed", stdinWritable: false },
+        ready: "rejected failed" }, async (start) => withSubject(start, "spawnFails", async (proc) => {
 
-      const exit = atExit(proc);
+        const exit = atExit(proc);
 
-      return { exit: await exit, ready: await settlement(proc.ready) };
-    }));
-  });
+        return { exit: await exit, ready: await settlement(proc.ready) };
+      }));
+    });
 
   for(const [ stage, exitCode, lifetime ] of [ [ "exitsZero", 0, "closed" ], [ "exitsNonzero", 3, "failed" ] ] as const) {
 
-    test("a child exiting on its own with status " + String(exitCode) + " ends the lifetime " + lifetime + " as exited resolves and rejects ready", async () => {
+    test("a child exiting on its own with status " + String(exitCode) + " ends the lifetime " + lifetime + " as exited resolves and rejects ready", async (t) => {
 
-      await assertEachStreaming({ exit: { cause: { exitCode, exitSignal: null }, exited: "resolved " + String(exitCode) + " null", lifetime, stdinWritable: false },
-        ready: "rejected " + lifetime }, async (start) => withSubject(start, stage, async (proc) => {
+      await assertEachStreaming(t.signal, { exit: { cause: { exitCode, exitSignal: null }, exited: "resolved " + String(exitCode) + " null", lifetime,
+        stdinWritable: false }, ready: "rejected " + lifetime }, async (start) => withSubject(start, stage, async (proc) => {
 
         const exit = atExit(proc);
 
@@ -687,9 +695,10 @@ describe("StreamingProcess - the real process and TestStreamingProcess agree on 
     });
   }
 
-  test("an exit after the parent's abort keeps the abort's reason, stdin writable from the abort until exited settles", async () => {
+  test("an exit after the parent's abort keeps the abort's reason, stdin writable from the abort until exited settles", async (t) => {
 
-    await assertEachStreaming({ exit: { cause: undefined, exited: "resolved null SIGKILL", lifetime: "replaced", stdinWritable: false }, stdinAfterAbort: true },
+    await assertEachStreaming(t.signal,
+      { exit: { cause: undefined, exited: "resolved null SIGKILL", lifetime: "replaced", stdinWritable: false }, stdinAfterAbort: true },
       async (start) => withSubject(start, "ready", async (proc, controller) => {
 
         const exit = atExit(proc);
@@ -702,9 +711,9 @@ describe("StreamingProcess - the real process and TestStreamingProcess agree on 
       }));
   });
 
-  test("stdout carries what the child wrote and ends with the child's output", async () => {
+  test("stdout carries what the child wrote and ends with the child's output", async (t) => {
 
-    await assertEachStreaming({ lifetime: "closed", stdout: STDOUT_BYTES }, async (start) => withSubject(start, "stdoutThenExits", async (proc) => {
+    await assertEachStreaming(t.signal, { lifetime: "closed", stdout: STDOUT_BYTES }, async (start) => withSubject(start, "stdoutThenExits", async (proc) => {
 
       const stdout = Buffer.concat(await proc.stdout.toArray() as Buffer[]).toString();
 
@@ -714,9 +723,9 @@ describe("StreamingProcess - the real process and TestStreamingProcess agree on 
     }));
   });
 
-  test("a writer over stdin writes while the child runs and meets the closed stream once exited settles", async () => {
+  test("a writer over stdin writes while the child runs and meets the closed stream once exited settles", async (t) => {
 
-    await assertEachStreaming({ afterExit: "BackpressureClosedStreamError", whileRunning: "written" }, async (start) => withSubject(start, "ready",
+    await assertEachStreaming(t.signal, { afterExit: "BackpressureClosedStreamError", whileRunning: "written" }, async (start) => withSubject(start, "ready",
       async (proc, controller) => {
 
         await using writer = new BackpressureWriter(() => proc.stdin);
@@ -730,9 +739,9 @@ describe("StreamingProcess - the real process and TestStreamingProcess agree on 
       }));
   });
 
-  test("an abort before ready rejects ready with the abort's reason", async () => {
+  test("an abort before ready rejects ready with the abort's reason", async (t) => {
 
-    await assertEachStreaming({ lifetime: "replaced", ready: "rejected replaced" }, async (start) => withSubject(start, "silent", async (proc, controller) => {
+    await assertEachStreaming(t.signal, { lifetime: "replaced", ready: "rejected replaced" }, async (start) => withSubject(start, "silent", async (proc, controller) => {
 
       const ready = settlement(proc.ready);
 
@@ -742,9 +751,9 @@ describe("StreamingProcess - the real process and TestStreamingProcess agree on 
     }));
   });
 
-  test("nothing is reported unhandled when neither ready nor exited is read, whether the parent's abort or a failed spawn ends the process", async () => {
+  test("nothing is reported unhandled when neither ready nor exited is read, whether the parent's abort or a failed spawn ends the process", async (t) => {
 
-    await assertEachStreaming({ abort: "none", spawnFails: "none" }, async (start) => ({
+    await assertEachStreaming(t.signal, { abort: "none", spawnFails: "none" }, async (start) => ({
 
       abort: await withSubject(start, "silent", async (proc, controller) => assertNoUnhandledRejections(async () => {
 
@@ -778,9 +787,9 @@ describe("StreamingProcess - the real process and TestStreamingProcess ask the s
   // An exit or a spawn failure is read inside a continuation of exited, where each subject has already asked. An abort is read right after it, inside which each
   // subject asks, and again once exited settles, so a second asking at the exit that follows the abort shows.
 
-  test("a child that writes stderr lines and exits nonzero asks onFailed once with those lines", async () => {
+  test("a child that writes stderr lines and exits nonzero asks onFailed once with those lines", async (t) => {
 
-    await assertEachStreaming({ asked: { onFailed: ["failed"], onTimeout: [] }, lines: [STDERR_LINES] }, async (start) => {
+    await assertEachStreaming(t.signal, { asked: { onFailed: ["failed"], onTimeout: [] }, lines: [STDERR_LINES] }, async (start) => {
 
       const spies = endingSpies();
 
@@ -789,11 +798,11 @@ describe("StreamingProcess - the real process and TestStreamingProcess ask the s
     });
   });
 
-  test("the parent's timeout abort asks onTimeout once, inside the abort and no more at the exit that follows", async () => {
+  test("the parent's timeout abort asks onTimeout once, inside the abort and no more at the exit that follows", async (t) => {
 
     const asked = { onFailed: [], onTimeout: ["timeout"] };
 
-    await assertEachStreaming({ afterAbort: asked, atExit: asked }, async (start) => {
+    await assertEachStreaming(t.signal, { afterAbort: asked, atExit: asked }, async (start) => {
 
       const spies = endingSpies();
 
@@ -810,9 +819,9 @@ describe("StreamingProcess - the real process and TestStreamingProcess ask the s
     });
   });
 
-  test("a spawn that fails asks onFailed once", async () => {
+  test("a spawn that fails asks onFailed once", async (t) => {
 
-    await assertEachStreaming({ onFailed: ["failed"], onTimeout: [] }, async (start) => {
+    await assertEachStreaming(t.signal, { onFailed: ["failed"], onTimeout: [] }, async (start) => {
 
       const spies = endingSpies();
 
@@ -820,9 +829,9 @@ describe("StreamingProcess - the real process and TestStreamingProcess ask the s
     });
   });
 
-  test("a child exiting cleanly on its own asks neither callback", async () => {
+  test("a child exiting cleanly on its own asks neither callback", async (t) => {
 
-    await assertEachStreaming({ onFailed: [], onTimeout: [] }, async (start) => {
+    await assertEachStreaming(t.signal, { onFailed: [], onTimeout: [] }, async (start) => {
 
       const spies = endingSpies();
 
@@ -830,11 +839,11 @@ describe("StreamingProcess - the real process and TestStreamingProcess ask the s
     });
   });
 
-  test("the parent's shutdown abort asks neither callback, inside the abort or at the exit that follows", async () => {
+  test("the parent's shutdown abort asks neither callback, inside the abort or at the exit that follows", async (t) => {
 
     const asked = { onFailed: [], onTimeout: [] };
 
-    await assertEachStreaming({ afterAbort: asked, atExit: asked }, async (start) => {
+    await assertEachStreaming(t.signal, { afterAbort: asked, atExit: asked }, async (start) => {
 
       const spies = endingSpies();
 
@@ -851,11 +860,11 @@ describe("StreamingProcess - the real process and TestStreamingProcess ask the s
     });
   });
 
-  test("a parent already aborted as failed asks onFailed once, with no lines, by the time the subject's start has returned, and no more at the exit", async () => {
+  test("a parent already aborted as failed asks onFailed once, with no lines, by the time the subject's start has returned, and no more at the exit", async (t) => {
 
     const asked = { onFailed: ["failed"], onTimeout: [] };
 
-    await assertEachStreaming({ afterStart: asked, atExit: asked, lines: [[]] }, async (start) => {
+    await assertEachStreaming(t.signal, { afterStart: asked, atExit: asked, lines: [[]] }, async (start) => {
 
       const spies = endingSpies();
       const controller = new AbortController();
@@ -890,21 +899,21 @@ describe("StreamingProcess - the real process and TestStreamingProcess agree on 
       marked: options.hardwareDecoderRefused })), { callbacks: spies, options });
   }
 
-  test("a failed child that reports the refusal with its frames asked on the GPU asks no callback and leaves its options marked", async () => {
+  test("a failed child that reports the refusal with its frames asked on the GPU asks no callback and leaves its options marked", async (t) => {
 
-    await assertEachStreaming({ asked: { onFailed: [], onTimeout: [] }, lifetime: "failed", marked: true },
+    await assertEachStreaming(t.signal, { asked: { onFailed: [], onTimeout: [] }, lifetime: "failed", marked: true },
       async (start) => refusalReading(start, "refusalOnGpuThenExitsNonzero"));
   });
 
-  test("a failed child that reports the refusal with its frames in system memory asks onFailed once and leaves its options marked", async () => {
+  test("a failed child that reports the refusal with its frames in system memory asks onFailed once and leaves its options marked", async (t) => {
 
-    await assertEachStreaming({ asked: { onFailed: ["failed"], onTimeout: [] }, lifetime: "failed", marked: true },
+    await assertEachStreaming(t.signal, { asked: { onFailed: ["failed"], onTimeout: [] }, lifetime: "failed", marked: true },
       async (start) => refusalReading(start, "refusalThenExitsNonzero"));
   });
 
-  test("a child that reports the refusal and exits cleanly asks nothing and leaves its options marked", async () => {
+  test("a child that reports the refusal and exits cleanly asks nothing and leaves its options marked", async (t) => {
 
-    await assertEachStreaming({ asked: { onFailed: [], onTimeout: [] }, lifetime: "closed", marked: true },
+    await assertEachStreaming(t.signal, { asked: { onFailed: [], onTimeout: [] }, lifetime: "closed", marked: true },
       async (start) => refusalReading(start, "refusalThenExitsZero"));
   });
 });

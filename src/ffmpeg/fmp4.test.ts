@@ -1554,7 +1554,7 @@ describe("splitVideoFrames over FFmpeg's own fragments", { skip: !ffmpegIntegrat
   test("splits every fragment FFmpeg writes for its own test pattern and a tone, rejoining each, numbering the frames and summing to the clip's length", async (t) => {
 
     // FFmpeg is located the way the options suite's integration rows locate it.
-    const codecs = await FfmpegCodecs.probe({ log: silentLog() });
+    const codecs = await FfmpegCodecs.probe({ log: silentLog() }, { signal: t.signal });
 
     assert.ok(codecs, "FfmpegCodecs.probe() must succeed for the integration row to run");
 
@@ -1572,7 +1572,8 @@ describe("splitVideoFrames over FFmpeg's own fragments", { skip: !ffmpegIntegrat
     const { stdout } = await execFileAsync(codecs.ffmpegExec, [ "-hide_banner", "-nostats", "-loglevel", "error", "-f", "lavfi", "-i",
       "testsrc2=size=160x120:rate=" + rate.toString(), "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5", "-map", "0:v", "-map", "1:a",
       "-frames:v", frames.toString(), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", rate.toString(), "-c:a", "aac", "-b:a", "32k",
-      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer", "-frag_duration", "500000", "-f", "mp4", "pipe:1" ], { encoding: "buffer" });
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer", "-frag_duration", "500000", "-f", "mp4", "pipe:1" ], { encoding: "buffer",
+      signal: t.signal });
     const boxes = [...new Mp4BoxParser().consume(stdout)];
     const firstMoof = boxes.findIndex(({ type }) => type === BOX_TYPE_MOOF);
     const track = present(findVideoTrack(Buffer.concat(boxes.slice(0, firstMoof).map(({ bytes }) => bytes))), "the video track of FFmpeg's header");
@@ -1619,7 +1620,7 @@ describe("describeInitSegment, readVideoSampleTimes and readProducerReferenceTim
     test("reads FFmpeg's " + label + ": its codecs and size, every sample's times on one grid in presentation order, and each capture-time box", async (t) => {
 
       // FFmpeg is located the way the options suite's integration rows locate it.
-      const codecs = await FfmpegCodecs.probe({ log: silentLog() });
+      const codecs = await FfmpegCodecs.probe({ log: silentLog() }, { signal: t.signal });
 
       assert.ok(codecs, "FfmpegCodecs.probe() must succeed for the integration row to run");
 
@@ -1635,7 +1636,8 @@ describe("describeInitSegment, readVideoSampleTimes and readProducerReferenceTim
       const { stdout } = await execFileAsync(codecs.ffmpegExec, [ "-hide_banner", "-nostats", "-loglevel", "error", "-f", "lavfi", "-i",
         "testsrc2=size=320x180:rate=" + rate.toString(), "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5", "-map", "0:v", "-map", "1:a",
         "-frames:v", frames.toString(), ...args, "-g", rate.toString(), "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
-        "-frag_duration", "500000", "-write_prft", "wallclock", "-f", "mp4", "pipe:1" ], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 });
+        "-frag_duration", "500000", "-write_prft", "wallclock", "-f", "mp4", "pipe:1" ], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024,
+        signal: t.signal });
       const boxes = [...new Mp4BoxParser().consume(stdout)].map(({ bytes }) => ({ bytes, type: bytes.toString("latin1", 4, 8) }));
       const firstFragment = boxes.findIndex(({ type }) => [ "moof", "prft" ].includes(type));
       const init = Buffer.concat(boxes.slice(0, firstFragment).map(({ bytes }) => bytes));

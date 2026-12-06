@@ -120,14 +120,14 @@ describe("FfmpegExec - stdout collection", () => {
 
 describe("FfmpegExec - abort cancellation", () => {
 
-  test("aborting mid-execution terminates the child and the lifetime channels reflect the cause", async () => {
+  test("aborting mid-execution terminates the child and the lifetime channels reflect the cause", async (t) => {
 
     // Stderr ready line, then idle indefinitely. Only abort drives termination. The script deliberately writes nothing to stdout: this test asserts the lifetime
     // channels (stdoutBuffer settles, signal.reason carries the cause, exited reports the kill), not byte content. Mixing a partial stdout write into the script
     // would tempt a content assertion that stdoutBuffer's contract does not guarantee - `stdoutBuffer` is the data channel, not a disposition sentinel.
     const script = [ "-e", "process.stderr.write(\"ready\\n\"); setInterval(() => {}, 100000);" ];
 
-    await using exec = new FfmpegExec(makeOptions(), { args: script });
+    await using exec = new FfmpegExec(makeOptions(), { args: script, signal: t.signal });
 
     // Wait for ready so the abort lands mid-execution rather than pre-spawn; without this, the abort could race the spawn and surface as `"failed"` instead.
     await exec.ready;
@@ -194,7 +194,7 @@ describe("FfmpegExec - result bundle shape", () => {
 
 describe("FfmpegExec - stdoutBuffer abnormal-termination contract", () => {
 
-  test("stdoutBuffer resolves with an empty buffer when the underlying stdout is destroyed with an error", async () => {
+  test("stdoutBuffer resolves with an empty buffer when the underlying stdout is destroyed with an error", async (t) => {
 
     // The guarantee `#collectStdout` must hold: the try/catch around `node:stream/consumers buffer()` resolves to `Buffer.alloc(0)` when the stream errors or
     // is destroyed mid-read. Callers reading `stdoutBuffer` always see a Buffer - never a rejection - and an empty payload signals "this run produced nothing
@@ -209,7 +209,7 @@ describe("FfmpegExec - stdoutBuffer abnormal-termination contract", () => {
     // to its own public surface.
     const script = [ "-e", "process.stderr.write(\"ready\\n\"); process.stdout.write(\"prefix-bytes\"); setInterval(() => {}, 10000);" ];
 
-    await using exec = new FfmpegExec(makeOptions(), { args: script });
+    await using exec = new FfmpegExec(makeOptions(), { args: script, signal: t.signal });
 
     await exec.ready;
 

@@ -10,9 +10,11 @@
  * {@link Mp4BoxParser} solves a different problem: incrementally consuming an unbounded byte stream (typically FFmpeg stdout producing fMP4 fragments) and emitting
  * each complete box as it becomes available.
  *
- * The parser is intentionally signal-free, event-free, and allocation-light. It carries only the bytes of an incomplete trailing box across calls and hands out
- * zero-copy `subarray` views whenever possible. Resource lifetime, async consumption, and cancellation are not this class's job - those belong to the composing
- * caller (see {@link ffmpeg/mp4-assembler!Mp4SegmentAssembler | Mp4SegmentAssembler}).
+ * The parser is intentionally signal-free, event-free, and allocation-light. A whole box is handed out as a zero-copy `subarray` view over the chunk that carried it,
+ * and a box split across chunks is held as a list of its pieces and joined once, when its last piece arrives, so a large box costs one copy however many chunks it
+ * spans. A parser can also be told which boxes to materialize: one it refuses is passed over by counting its bytes, never held or yielded. Resource lifetime, async
+ * consumption, and cancellation are not this class's job - those belong to the composing caller
+ * (see {@link ffmpeg/mp4-assembler!Mp4SegmentAssembler | Mp4SegmentAssembler}).
  *
  * @module
  */
@@ -49,15 +51,40 @@ export const BOX_TYPE_MOOF = 0x6D6F6F66;
  */
 export const BOX_TYPE_MOOV = 0x6D6F6F76;
 
-// Reusable empty buffer sentinel for the parser's pending-bytes state. Avoids repeated zero-byte allocations at the start of every parse cycle where no residual bytes
-// carried over from the previous chunk.
-const EMPTY_BUFFER = Buffer.alloc(0);
+/* Where the parser stands between one chunk and the next. It is between boxes, holding the pieces of a box whose header is still incomplete, holding the pieces
+ * of a box whose header it has read and admitted, or passing over a box `select` refused. A box that spans chunks is in exactly one of the holding or passing
+ * states, so its pieces and a count of bytes to pass over never coexist. Each state is immutable and `consume` replaces it whole, which is what lets an iteration
+ * the caller abandons leave the parser exactly where the call found it.
+ */
+type ParserState =
+  { readonly kind: "between" } |
+  { readonly held: number; readonly kind: "header"; readonly pieces: readonly Buffer[] } |
+  { readonly held: number; readonly kind: "box"; readonly pieces: readonly Buffer[]; readonly size: number; readonly type: number } |
+  { readonly kind: "passing"; readonly remaining: number };
+
+// The state between boxes, shared because it carries nothing, so the common chunk that ends on a box boundary allocates no state of its own.
+const BETWEEN_BOXES: ParserState = Object.freeze({ kind: "between" });
+
+/**
+ * Construction-time options for {@link Mp4BoxParser}.
+ *
+ * @property select  - Optional. Asked once for each box, as soon as its header has been read, with the box's 32-bit type code and its declared size in bytes, header
+ *                     included. A box it refuses is passed over by counting its bytes: it is never held or yielded, however many chunks it spans and however large
+ *                     it declares itself, so a caller reading bytes it does not trust refuses a box too large to be what it claims. Omitted, every box is yielded.
+ *
+ * @category FFmpeg
+ */
+export interface Mp4BoxParserInit {
+
+  select?: (type: number, size: number) => boolean;
+}
 
 /**
  * A complete parsed ISO BMFF box emitted by {@link Mp4BoxParser}.
  *
- * @property bytes   - The complete box bytes, including the 8-byte header. The buffer is typically a zero-copy subarray view over the feed chunk; consumers that need
- *                     to hold it past the iteration loop should copy with `Buffer.from()` if the upstream chunk lifetime is suspect.
+ * @property bytes   - The complete box bytes, including the 8-byte header. A whole box is a zero-copy subarray view over the chunk that carried it, and a box split
+ *                     across chunks is one buffer joined from its pieces; consumers that need to hold it past the iteration loop should copy with `Buffer.from()` if
+ *                     the upstream chunk lifetime is suspect.
  * @property type    - The box type encoded as a 32-bit big-endian integer. Compare against the `BOX_TYPE_*` constants exported from this module; numeric comparison
  *                     avoids the per-box string allocation that an ASCII tag comparison would incur.
  *
@@ -72,23 +99,27 @@ export interface Mp4Box {
 /**
  * Pure stateful parser that converts a stream of ISO BMFF byte chunks into discrete {@link Mp4Box} records.
  *
- * Feed each chunk from the byte source through {@link Mp4BoxParser.consume} and iterate the returned values for every complete box now available. The parser carries
- * only the bytes of an incomplete trailing box across calls; chunk boundaries in the middle of a box are handled transparently. A single chunk may produce zero, one, or
- * many boxes depending on how the stream falls on chunk boundaries.
+ * Feed each chunk from the byte source through {@link Mp4BoxParser.consume} and iterate the returned values for every complete box now available. Across calls the
+ * parser carries only what an incomplete trailing box needs: the pieces of a box still arriving, held as a list it joins once when the box completes, or the count of
+ * bytes still to pass over of a box it was told to refuse. Chunk boundaries in the middle of a box are handled transparently, and a single chunk may produce zero,
+ * one, or many boxes depending on how the stream falls on chunk boundaries.
+ *
+ * A parser built with a `select` predicate materializes only the boxes it accepts. The predicate is asked once per box, as soon as the box's header has been read,
+ * with its type and declared size, and a box it refuses is passed over without being held or yielded. A caller that wants a few small boxes out of a stream of media
+ * reads them this way without holding the media.
  *
  * The class is intentionally signal-free and event-free. It performs one job, synchronously, and leaves resource lifecycle and async consumption to the composing
  * caller - typically {@link ffmpeg/mp4-assembler!Mp4SegmentAssembler | Mp4SegmentAssembler} for fMP4 streams driven by an FFmpeg process.
  *
- * @remarks **Trust boundary.** The parser does not bound the size field it reads from the wire. A source that claims a multi-gigabyte box size would cause the parser
- * to accumulate incoming chunks into its internal pending buffer until the declared box completes. This is safe for trusted sources like FFmpeg stdout, where the
- * size field reflects the actual payload. Callers feeding untrusted byte streams (e.g., user-uploaded media, network input from arbitrary peers) should impose their
- * own bound - either by truncating chunks that would exceed a budget, or by wrapping the parser in a guard that rejects implausibly large declared sizes before
- * feeding the chunk.
+ * @remarks **Trust boundary.** A parser built without `select` does not bound the size field it reads from the wire: a source that claims a multi-gigabyte box would
+ * have the parser hold incoming chunks as pieces until the declared box completes. That is safe for trusted sources like FFmpeg stdout, where the size field reflects
+ * the actual payload. A caller feeding an untrusted byte stream (user-uploaded media, network input from arbitrary peers) builds the parser with `select` and refuses
+ * any box larger than its type can be. A refused box is passed over by counting its bytes, so it costs no memory however large it declares itself.
  *
  * @example
  *
  * ```ts
- * import { BOX_TYPE_MDAT, Mp4BoxParser } from "homebridge-plugin-utils";
+ * import { BOX_TYPE_MDAT, BOX_TYPE_MOOF, Mp4BoxParser } from "homebridge-plugin-utils";
  *
  * const parser = new Mp4BoxParser();
  *
@@ -99,6 +130,9 @@ export interface Mp4Box {
  *     // We have just received a complete mdat box.
  *   }
  * }
+ *
+ * // A parser that materializes fragment headers of a plausible size and passes every other box over, media included.
+ * const headers = new Mp4BoxParser({ select: (type, size) => (type === BOX_TYPE_MOOF) && (size <= 65536) });
  * ```
  *
  * @see Mp4SegmentAssembler
@@ -107,17 +141,35 @@ export interface Mp4Box {
  */
 export class Mp4BoxParser {
 
-  // Residual bytes from the previous call that did not complete a box. Prepended to the next chunk so a box split across two chunks is reassembled transparently. A
-  // zero-length sentinel is used when nothing is pending to avoid per-call allocation.
-  #pending: Buffer = EMPTY_BUFFER;
+  // The caller's choice of which boxes to materialize, or `undefined` when every box is yielded.
+  readonly #select: Mp4BoxParserInit["select"];
+
+  // Where the parser stands between chunks. `consume` replaces it whole, and only once its walk has reached the point the new state describes, so the state advances
+  // as the caller exhausts the iterable and an iteration abandoned partway leaves it untouched.
+  #state: ParserState = BETWEEN_BOXES;
+
+  /**
+   * Create a box parser.
+   *
+   * @param init - Optional init options. See {@link Mp4BoxParserInit}.
+   */
+  public constructor(init: Mp4BoxParserInit = {}) {
+
+    this.#select = init.select;
+  }
 
   /**
    * Feed the parser a new byte chunk and yield every complete box now available.
    *
-   * The iterable is single-pass: consume it with a `for...of` loop (or spread into an array) before the next call to `consume`. Emitted `bytes` are typically
-   * zero-copy subarray views over the input chunk; copy with `Buffer.from()` if you intend to hold a box past the upstream chunk's lifetime.
+   * The iterable is single-pass: consume it with a `for...of` loop (or spread into an array) before the next call to `consume`. A whole box is a zero-copy subarray
+   * view over the input chunk; copy with `Buffer.from()` if you intend to hold a box past the upstream chunk's lifetime.
    *
-   * Chunk boundaries in the middle of a box are handled internally: the incomplete trailing bytes are stashed and prepended to the next call's input.
+   * A box split across chunks is held as a list of its pieces, each a view over the chunk that carried it rather than a copy, and joined once, when its last piece
+   * arrives. Every box after it in the same chunk is again a view over that chunk. A box `select` refuses is passed over by counting its bytes, however many chunks it
+   * spans, and is neither held nor yielded.
+   *
+   * The parser's state advances as the caller exhausts the iterable. An iterable abandoned partway leaves the parser where this call found it, so feeding the same
+   * chunk again yields its boxes again.
    *
    * @param chunk - A contiguous slice of box-stream bytes from the source.
    *
@@ -125,42 +177,130 @@ export class Mp4BoxParser {
    */
   public *consume(chunk: Buffer): Iterable<Mp4Box> {
 
-    // Prepend any pending partial box from the previous call. Buffer.concat is only paid when there is actually residual state; the common "chunk carries whole boxes
-    // and nothing is pending" path stays zero-allocation.
-    const buffer = (this.#pending.length > 0) ? Buffer.concat([ this.#pending, chunk ]) : chunk;
+    let state = this.#state;
     let offset = 0;
 
-    // Walk boxes by reading each header: 4 bytes size (big-endian) + 4 bytes type. The 32-bit type code is surfaced directly so consumers can compare against the
-    // exported BOX_TYPE_* constants without re-encoding a 4-character ASCII tag on every box.
-    while((offset + BOX_HEADER_SIZE) <= buffer.length) {
+    // A header the previous chunks left incomplete is read first, from the held pieces and the head of this chunk. Its bytes are copied out rather than joined, so the
+    // box's one join still lies ahead, when its last piece arrives.
+    if(state.kind === "header") {
 
-      const size = buffer.readUInt32BE(offset);
+      if((state.held + chunk.length) < BOX_HEADER_SIZE) {
 
-      // Size must be at least the header size. Smaller values indicate corruption, a misaligned feed, or an unsupported extended-size box (size === 1 signals a 64-bit
-      // size field that we do not handle). Either way, the parser cannot make further progress - reset pending state so we do not busy-loop on the same bad byte on
-      // every subsequent chunk.
-      if(size < BOX_HEADER_SIZE) {
-
-        this.#pending = EMPTY_BUFFER;
+        this.#state = { held: state.held + chunk.length, kind: "header", pieces: [ ...state.pieces, chunk ] };
 
         return;
       }
 
-      // Not enough bytes for a complete box yet. Stash the remainder - including the header - for the next call.
-      if((offset + size) > buffer.length) {
+      const header = Buffer.alloc(BOX_HEADER_SIZE);
+      let filled = 0;
 
-        break;
+      for(const piece of state.pieces) {
+
+        filled += piece.copy(header, filled);
       }
 
-      const type = buffer.readUInt32BE(offset + 4);
-      const bytes = buffer.subarray(offset, offset + size);
+      chunk.copy(header, filled, 0, BOX_HEADER_SIZE - filled);
 
-      offset += size;
+      const size = header.readUInt32BE(0);
+
+      // A size under the header size resets the parser, as it does for a header read whole from a chunk below.
+      if(size < BOX_HEADER_SIZE) {
+
+        this.#state = BETWEEN_BOXES;
+
+        return;
+      }
+
+      const type = header.readUInt32BE(4);
+
+      // The held bytes are the start of this box, so a refused box has that many fewer still to pass over.
+      state = this.#refuses(type, size) ? { kind: "passing", remaining: size - state.held } : { held: state.held, kind: "box", pieces: state.pieces, size, type };
+    }
+
+    // A box the previous chunks left incomplete takes the head of this chunk, and its pieces are joined here, once, when its last piece arrives. A refused box being
+    // passed over takes the head of this chunk the same way, counted and dropped.
+    if(state.kind === "box") {
+
+      const needed = state.size - state.held;
+
+      if(needed > chunk.length) {
+
+        this.#state = { ...state, held: state.held + chunk.length, pieces: [ ...state.pieces, chunk ] };
+
+        return;
+      }
+
+      offset = needed;
+
+      yield { bytes: Buffer.concat([ ...state.pieces, chunk.subarray(0, needed) ], state.size), type: state.type };
+    } else if(state.kind === "passing") {
+
+      if(state.remaining > chunk.length) {
+
+        this.#state = { kind: "passing", remaining: state.remaining - chunk.length };
+
+        return;
+      }
+
+      offset = state.remaining;
+    }
+
+    // Walk boxes by reading each header: 4 bytes size (big-endian) + 4 bytes type. The 32-bit type code is surfaced directly so consumers can compare against the
+    // exported BOX_TYPE_* constants without re-encoding a 4-character ASCII tag on every box.
+    while((offset + BOX_HEADER_SIZE) <= chunk.length) {
+
+      const size = chunk.readUInt32BE(offset);
+
+      // Size must be at least the header size. Smaller values indicate corruption, a misaligned feed, or an unsupported extended-size box (size === 1 signals a 64-bit
+      // size field that we do not handle). In every case the parser cannot make further progress - reset every held piece and any count of bytes still to pass
+      // over, so we do not busy-loop on the same bad byte on every subsequent chunk.
+      if(size < BOX_HEADER_SIZE) {
+
+        this.#state = BETWEEN_BOXES;
+
+        return;
+      }
+
+      const end = offset + size;
+      const type = chunk.readUInt32BE(offset + 4);
+
+      // A refused box is passed over by counting its bytes, here when the chunk holds all of it and across the chunks to come when it does not.
+      if(this.#refuses(type, size)) {
+
+        if(end > chunk.length) {
+
+          this.#state = { kind: "passing", remaining: end - chunk.length };
+
+          return;
+        }
+
+        offset = end;
+
+        continue;
+      }
+
+      // Not enough bytes for a complete box yet. Hold its first piece - including the header - for the next call.
+      if(end > chunk.length) {
+
+        this.#state = { held: chunk.length - offset, kind: "box", pieces: [chunk.subarray(offset)], size, type };
+
+        return;
+      }
+
+      const bytes = chunk.subarray(offset, end);
+
+      offset = end;
 
       yield { bytes, type };
     }
 
-    // Carry the trailing incomplete box (header + partial payload, or just the unconsumed tail) into the next call.
-    this.#pending = (offset === buffer.length) ? EMPTY_BUFFER : buffer.subarray(offset);
+    // Hold the trailing bytes too few to carry a header, or nothing when the chunk ended on a box boundary.
+    this.#state = (offset === chunk.length) ? BETWEEN_BOXES : { held: chunk.length - offset, kind: "header", pieces: [chunk.subarray(offset)] };
+  }
+
+  // Whether the caller's `select` refuses a box. A parser built without one refuses nothing.
+  #refuses(type: number, size: number): boolean {
+
+    return (this.#select !== undefined) && !this.#select(type, size);
   }
 }

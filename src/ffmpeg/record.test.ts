@@ -1219,6 +1219,424 @@ describe("FfmpegRecordingProcess - caller video filters join the encoder chain",
   });
 });
 
+describe("FfmpegRecordingProcess and FfmpegLivestreamProcess - whole command lines (golden)", () => {
+
+  /* Each row compares the complete, ordered vector a process reads back through `commandLine`, so a dropped, added or reordered argument fails here even
+   * where the substring rows in this file still pass. The options are a real FfmpegOptions on an Apple Silicon host with FFmpeg 8 and hardware decoding and
+   * transcoding on, advertising the VideoToolbox accelerator, its H.264 encoder and aac_at, so the decoder, the video encoder and the audio encoder each answer a
+   * non-empty vector wherever a mode emits one. ffmpegExec is the Node binary, which exits on seeing FFmpeg's arguments, so a row reads the vector and never a
+   * media pipeline.
+   */
+
+  // The scaler VideoToolbox runs on a recording's 1920x1080 request, shared by every recording row so each literal stays readable.
+  const SCALE_VT_HKSV = "scale_vt=w=2*trunc(min(2*round(min(ih\\,1080)*iw/ih/2)\\,min(iw\\,1920))/2):h=2*trunc(min(2*round(min(iw\\,1920)*ih/iw/2)\\,min(ih\\,1080))/2)";
+
+  function goldenOptions(): FfmpegOptions {
+
+    return new FfmpegOptions({
+
+      codecSupport: makeCodecs({
+
+        encoders: { aac: ["aac_at"], h264: ["h264_videotoolbox"] },
+        ffmpegExec: process.execPath,
+        ffmpegVersion: "8.0",
+        hostSystem: "macOS.Apple",
+        hwAccels: ["videotoolbox"]
+      }),
+      hardwareDecoding: true,
+      hardwareTranscoding: true,
+      log: capturingLog(),
+      name: (): string => "test-camera"
+    });
+  }
+
+  async function recordingCommandLine(init: Omit<FfmpegRecordingInit, "recordingConfig"> = {}): Promise<readonly string[]> {
+
+    await using proc = new FfmpegRecordingProcess(goldenOptions(), { ...init, recordingConfig: makeRecordingConfig() });
+
+    await proc.exited.catch(() => { /* The stand-in binary exits on seeing ffmpeg args - we are inspecting the composed command vector, not the process. */ });
+
+    return proc.commandLine;
+  }
+
+  async function livestreamCommandLine(init: FfmpegLivestreamInit): Promise<readonly string[]> {
+
+    await using proc = new FfmpegLivestreamProcess(goldenOptions(), init);
+
+    await proc.exited.catch(() => { /* The stand-in binary exits on seeing ffmpeg args - we are inspecting the composed command vector, not the process. */ });
+
+    return proc.commandLine;
+  }
+
+  test("a recording with every default", async () => {
+
+    assert.deepEqual(await recordingCommandLine(), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-flags", "low_delay",
+      "-probesize", "5000000",
+      "-f", "mp4",
+      "-i", "pipe:0",
+      "-ss", "0ms",
+      "-map", "0:v:0",
+      "-codec:v", "h264_videotoolbox",
+      "-allow_sw", "1",
+      "-realtime", "1",
+      "-profile:v", "main",
+      "-level:v", "0",
+      "-bf", "0",
+      "-noautoscale",
+      "-filter:v", SCALE_VT_HKSV,
+      "-g:v", "120",
+      "-bufsize", "4000k",
+      "-maxrate", "2000k",
+      "-b:v", "2000k",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera HKSV Event",
+      "-map", "0:a:0?",
+      "-codec:a", "aac_at",
+      "-aac_at_mode", "cbr",
+      "-profile:a", "38",
+      "-ar", "32k",
+      "-ac", "1",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a recording that copies its audio", async () => {
+
+    assert.deepEqual(await recordingCommandLine({ recording: { transcodeAudio: false } }), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-flags", "low_delay",
+      "-probesize", "5000000",
+      "-f", "mp4",
+      "-i", "pipe:0",
+      "-ss", "0ms",
+      "-map", "0:v:0",
+      "-codec:v", "h264_videotoolbox",
+      "-allow_sw", "1",
+      "-realtime", "1",
+      "-profile:v", "main",
+      "-level:v", "0",
+      "-bf", "0",
+      "-noautoscale",
+      "-filter:v", SCALE_VT_HKSV,
+      "-g:v", "120",
+      "-bufsize", "4000k",
+      "-maxrate", "2000k",
+      "-b:v", "2000k",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera HKSV Event",
+      "-map", "0:a:0?",
+      "-codec:a", "copy",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a recording whose audio filters lead its audio encoder", async () => {
+
+    assert.deepEqual(await recordingCommandLine({ recording: { audioFilters: ["highpass=f=200"] } }), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-flags", "low_delay",
+      "-probesize", "5000000",
+      "-f", "mp4",
+      "-i", "pipe:0",
+      "-ss", "0ms",
+      "-map", "0:v:0",
+      "-codec:v", "h264_videotoolbox",
+      "-allow_sw", "1",
+      "-realtime", "1",
+      "-profile:v", "main",
+      "-level:v", "0",
+      "-bf", "0",
+      "-noautoscale",
+      "-filter:v", SCALE_VT_HKSV,
+      "-g:v", "120",
+      "-bufsize", "4000k",
+      "-maxrate", "2000k",
+      "-b:v", "2000k",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera HKSV Event",
+      "-map", "0:a:0?",
+      "-filter:a", "highpass=f=200",
+      "-codec:a", "aac_at",
+      "-aac_at_mode", "cbr",
+      "-profile:a", "38",
+      "-ar", "32k",
+      "-ac", "1",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a recording with audio off", async () => {
+
+    assert.deepEqual(await recordingCommandLine({ recording: { enableAudio: false } }), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-flags", "low_delay",
+      "-probesize", "5000000",
+      "-f", "mp4",
+      "-i", "pipe:0",
+      "-ss", "0ms",
+      "-map", "0:v:0",
+      "-codec:v", "h264_videotoolbox",
+      "-allow_sw", "1",
+      "-realtime", "1",
+      "-profile:v", "main",
+      "-level:v", "0",
+      "-bf", "0",
+      "-noautoscale",
+      "-filter:v", SCALE_VT_HKSV,
+      "-g:v", "120",
+      "-bufsize", "4000k",
+      "-maxrate", "2000k",
+      "-b:v", "2000k",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera HKSV Event",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a verbose recording", async () => {
+
+    assert.deepEqual(await recordingCommandLine({ verbose: true }), [
+
+      "-loglevel", "level+verbose",
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-flags", "low_delay",
+      "-probesize", "5000000",
+      "-f", "mp4",
+      "-i", "pipe:0",
+      "-ss", "0ms",
+      "-map", "0:v:0",
+      "-codec:v", "h264_videotoolbox",
+      "-allow_sw", "1",
+      "-realtime", "1",
+      "-profile:v", "main",
+      "-level:v", "0",
+      "-bf", "0",
+      "-noautoscale",
+      "-filter:v", SCALE_VT_HKSV,
+      "-g:v", "120",
+      "-bufsize", "4000k",
+      "-maxrate", "2000k",
+      "-b:v", "2000k",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera HKSV Event",
+      "-map", "0:a:0?",
+      "-codec:a", "aac_at",
+      "-aac_at_mode", "cbr",
+      "-profile:a", "38",
+      "-ar", "32k",
+      "-ac", "1",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a livestream with every default", async () => {
+
+    assert.deepEqual(await livestreamCommandLine({ livestream: { url: "rtsp://primary/stream" } }), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-avioflags", "direct",
+      "-rtsp_transport", "tcp",
+      "-i", "rtsp://primary/stream",
+      "-map", "0:v:0",
+      "-codec:v", "copy",
+      "-frag_duration", "1000000",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera Livestream Buffer",
+      "-map", "0:a:0?",
+      "-codec:a", "copy",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a livestream with an audio target", async () => {
+
+    assert.deepEqual(await livestreamCommandLine({
+
+      audio: { channels: 1, codec: AudioRecordingCodecType.AAC_LC, filters: ["highpass=f=200"], samplerate: AudioRecordingSamplerate.KHZ_16 },
+      livestream: { url: "rtsp://primary/stream" }
+    }), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-avioflags", "direct",
+      "-rtsp_transport", "tcp",
+      "-i", "rtsp://primary/stream",
+      "-map", "0:v:0",
+      "-codec:v", "copy",
+      "-frag_duration", "1000000",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera Livestream Buffer",
+      "-map", "0:a:0?",
+      "-filter:a", "highpass=f=200",
+      "-codec:a", "aac_at",
+      "-aac_at_mode", "vbr",
+      "-q:a", "2",
+      "-profile:a", "1",
+      "-ar", "16k",
+      "-ac", "1",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a livestream with a raw separate audio input over RTSP", async () => {
+
+    assert.deepEqual(await livestreamCommandLine({
+
+      livestream: { audioInput: { channels: 1, format: "mulaw", sampleRate: 8000, url: "rtsp://secondary/audio" }, url: "rtsp://primary/stream" }
+    }), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-avioflags", "direct",
+      "-rtsp_transport", "tcp",
+      "-i", "rtsp://primary/stream",
+      "-f", "mulaw",
+      "-ar", "8000",
+      "-ac", "1",
+      "-rtsp_transport", "tcp",
+      "-i", "rtsp://secondary/audio",
+      "-map", "0:v:0",
+      "-codec:v", "copy",
+      "-frag_duration", "1000000",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera Livestream Buffer",
+      "-map", "1:a:0?",
+      "-codec:a", "copy",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a livestream with audio off, its separate audio input left out", async () => {
+
+    assert.deepEqual(await livestreamCommandLine({ livestream: { audioInput: "rtsp://secondary/audio", enableAudio: false, url: "rtsp://primary/stream" } }), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-avioflags", "direct",
+      "-rtsp_transport", "tcp",
+      "-i", "rtsp://primary/stream",
+      "-map", "0:v:0",
+      "-codec:v", "copy",
+      "-frag_duration", "1000000",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera Livestream Buffer",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+
+  test("a livestream with its own segment length", async () => {
+
+    assert.deepEqual(await livestreamCommandLine({ livestream: { url: "rtsp://primary/stream" }, segmentLength: 2000 }), [
+
+      "-hide_banner",
+      "-nostats",
+      "-fflags", "+discardcorrupt",
+      "-err_detect", "ignore_err",
+      "-hwaccel", "videotoolbox",
+      "-hwaccel_output_format", "videotoolbox_vld",
+      "-max_delay", "500000",
+      "-avioflags", "direct",
+      "-rtsp_transport", "tcp",
+      "-i", "rtsp://primary/stream",
+      "-map", "0:v:0",
+      "-codec:v", "copy",
+      "-frag_duration", "2000000",
+      "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+      "-flush_packets", "1",
+      "-reset_timestamps", "1",
+      "-metadata", "comment=test-camera Livestream Buffer",
+      "-map", "0:a:0?",
+      "-codec:a", "copy",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+  });
+});
+
 describe("FfmpegRecordingProcess - resolveRecordingOptions hardware-decoding gate", () => {
 
   // Build an FfmpegOptions stand-in whose FFmpeg version is configurable, plus a live capture of every `recordEncoder` invocation's arguments and of the pipeline state

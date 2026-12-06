@@ -51,6 +51,7 @@ import { yieldMacrotask } from "../clock.ts";
 export * from "../clock-double.ts";
 export * from "../ffmpeg/exec-process-double.ts";
 export * from "../ffmpeg/fmp4-builders.ts";
+export * from "../ffmpeg/fmp4-transcode-process-double.ts";
 export * from "../ffmpeg/livestream-process-double.ts";
 export { hardwareDecoderRefusalLine } from "../ffmpeg/process-ending.ts";
 export * from "../ffmpeg/recording-process-double.ts";

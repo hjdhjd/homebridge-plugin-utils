@@ -165,7 +165,8 @@ export interface FfmpegProcessInit {
  *
  * Construction spawns the child immediately. The composed `this.signal` is the single source of truth for the process's lifetime: external `abort()`, a parent signal
  * firing, a non-zero exit, a spawn failure, and (optionally) a startup-timeout all converge on the same signal. Subclasses register additional `"abort"` listeners on
- * `this.signal` rather than overriding `abort()` or `[Symbol.asyncDispose]`.
+ * `this.signal` rather than overriding `abort()`, and a subclass with parts of its own extends `[Symbol.asyncDispose]` after the base's, awaiting its parts once the
+ * base's disposal has ended the process.
  *
  * @example
  *

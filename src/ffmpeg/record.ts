@@ -36,9 +36,10 @@
  * | `fragmentArgs`           | `[]`                                       | `-frag_duration <segmentLength * 1000>` |
  * | `metadataLabel`          | `"HKSV Event"`                             | `"Livestream Buffer"`                   |
  *
- * The arguments that end an output - its fragment cadence, the muxer flags, its metadata and its sound, ahead of the pipe it is written to - come from one function,
- * `fMp4OutputTail`, which `buildFMp4CommandLine` calls once, for standard output, and a command line writing several outputs calls once for each, with that
- * output's pipe.
+ * The arguments that open a command line - the global flags, the decode arguments and the input - come from one function, `fMp4InputPrefix`, and the arguments
+ * that end an output - its fragment cadence, the muxer flags, its metadata and its sound, through the pipe it is written to - from another, `fMp4OutputTail`,
+ * each in the internal module `ffmpeg/fmp4-command-line`. `buildFMp4CommandLine` calls the tail once, for standard output, and a command line writing several
+ * outputs, as the transcoding process's does, calls it once for each, with that output's pipe.
  *
  * The shared pipeline primitive ({@link Mp4SegmentAssembler}) also means this module avoids template-method coupling between
  * the base and the concrete subclasses: no abstract hook methods, no mode-specific state on the base. The base is pure lifecycle
@@ -52,6 +53,7 @@ import type { FfmpegEnding, FfmpegEndingVerdict } from "./process-ending.ts";
 import type { FfmpegOptions, VideoEncoderOptions } from "./options.ts";
 import { HKSV_IDR_INTERVAL, HKSV_TIMEOUT } from "./settings.ts";
 import type { Readable, Writable } from "node:stream";
+import { fMp4InputPrefix, fMp4OutputTail } from "./fmp4-command-line.ts";
 import { isHbpuAbortReason, onAbort } from "../util.ts";
 import type { CameraRecordingConfiguration } from "homebridge";
 import { FfmpegProcess } from "./process.ts";
@@ -278,17 +280,6 @@ interface FMp4CommandLineInput {
   videoEncoderArgs: string[];
 }
 
-// What ends one fMP4 output: the arguments for its sound, empty for an output without any, its fragment cadence, the label its metadata names the session by, the
-// options that name the camera, and the descriptor of the pipe it is written to, 1 being standard output.
-interface FMp4OutputTailInput {
-
-  audioArgs: string[];
-  fragmentArgs: string[];
-  metadataLabel: string;
-  options: FfmpegOptions;
-  pipe: number;
-}
-
 // Apply defaults to a partial base options object, describing which streams to read and how to decode them. Both fMP4 modes resolve through here.
 function resolveBaseOptions(partial: Partial<FMp4BaseOptions>): Required<FMp4BaseOptions> {
 
@@ -320,33 +311,6 @@ function resolveRecordingOptions(options: FfmpegOptions, partial: Partial<FMp4Re
     transcodeAudio: partial.transcodeAudio ?? true,
     videoFilters: partial.videoFilters ?? []
   };
-}
-
-// Assemble the arguments that end one fMP4 output, from its fragment cadence through the pipe it is written to. Every fMP4 command line ends each output it writes
-// here, once per output and with that output's pipe, so the muxer flags HomeKit reads and the metadata naming the session are stated once. The output's sound sits
-// between the metadata and the output's format, the order the recording's and the livestream's command lines hold, and FFmpeg reads every option ahead of an
-// output as that output's own wherever it stands, so the order changes nothing FFmpeg does.
-function fMp4OutputTail({ audioArgs, fragmentArgs, metadataLabel, options, pipe }: FMp4OutputTailInput): string[] {
-
-  // -movflags flags               In the generated fMP4 stream: set the default-base-is-moof flag in the header, write an initial empty MOOV box, start a new fragment
-  //                               at each keyframe, skip creating a segment index (SIDX) box in fragments, and skip writing the final MOOV trailer since it is unneeded.
-  // -flush_packets 1              Ensure we flush our write buffer after each muxed packet.
-  // -reset_timestamps             Reset timestamps at the beginning of each segment.
-  // -metadata                     Set the metadata to the name of the camera to distinguish between FFmpeg sessions.
-  // -f mp4                        Tell ffmpeg that it should create an MP4-encoded output stream.
-  // pipe:N                        Write the stream to the output's pipe: `pipe:1` is standard output, and `pipe:3` onward is each further output pipe in order.
-  return [
-
-    // The mode's fragment-cadence arguments, `-frag_duration` where it sets one.
-    ...fragmentArgs,
-    "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
-    "-flush_packets", "1",
-    "-reset_timestamps", "1",
-    "-metadata", "comment=" + options.name() + " " + metadataLabel,
-    ...audioArgs,
-    "-f", "mp4",
-    "pipe:" + pipe.toString()
-  ];
 }
 
 // Assemble the audio arguments of a recording or a livestream: nothing when audio is off, and otherwise the selected audio stream, encoded to the resolved audio target
@@ -405,26 +369,9 @@ function buildFMp4CommandLine(input: FMp4CommandLineInput): string[] {
 
   const { fMp4Options, fragmentArgs, inputArgs, metadataLabel, options, separateAudioInputArgs, verbose, videoDecoderArgs, videoEncoderArgs } = input;
 
-  // Configure our video parameters for our input:
-  //
-  // -hide_banner                  Suppress printing the startup banner in FFmpeg.
-  // -nostats                      Suppress printing progress reports while encoding in FFmpeg.
-  // -fflags flags                 Set the format flags to discard any corrupt packets rather than exit.
-  // -err_detect ignore_err        Ignore decoding errors and continue rather than exit.
-  // -max_delay 500000             Set an upper limit on how much time FFmpeg can take in demuxing packets, in microseconds. Half a second keeps demuxing latency
-  //                               bounded in line with the low-delay, near-realtime goal both fMP4 modes share, without cutting it so close that ordinary jitter
-  //                               in the source stream trips the limit.
-  const args: string[] = [
+  return [
 
-    "-hide_banner",
-    "-nostats",
-    "-fflags", "+discardcorrupt",
-    "-err_detect", "ignore_err",
-    ...videoDecoderArgs,
-    "-max_delay", "500000",
-
-    // Mode-specific input arguments (RTSP input for livestream, stdin pipe for recording).
-    ...inputArgs,
+    ...fMp4InputPrefix({ inputArgs, options, verbose, videoDecoderArgs }),
 
     // Mode-specific separate audio input arguments (livestream with a separate audio endpoint, empty for recording).
     ...separateAudioInputArgs,
@@ -436,14 +383,6 @@ function buildFMp4CommandLine(input: FMp4CommandLineInput): string[] {
     // End the one output, its sound among its arguments, on standard output.
     ...fMp4OutputTail({ audioArgs: fMp4AudioArgs(input), fragmentArgs, metadataLabel, options, pipe: 1 })
   ];
-
-  // Additional logging, but only if we're debugging.
-  if(verbose || options.config.codecSupport.verbose) {
-
-    args.unshift("-loglevel", "level+verbose");
-  }
-
-  return args;
 }
 
 // Build the separate-audio-input arg segment for livestream sessions and report whether a separate input was actually configured. Returns both results together as a

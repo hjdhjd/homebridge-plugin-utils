@@ -4,6 +4,8 @@
  */
 export * from "./codecs.ts";
 export * from "./exec.ts";
+export * from "./fmp4-transcode-plan.ts";
+export * from "./fmp4-transcode.ts";
 export * from "./fmp4.ts";
 export * from "./hap-enums.ts";
 export * from "./mp4-assembler.ts";

@@ -609,6 +609,36 @@ describe("Mp4SegmentAssembler - kind-tagged stream", () => {
     assert.deepEqual(third.bytes, pairB);
   });
 
+  test("a box of any other type before the first moof joins the initialization segment", async () => {
+
+    const source = new PassThrough();
+
+    await using assembler = new Mp4SegmentAssembler(source);
+
+    const head = [ makeBox("ftyp", Buffer.from("isomavc1")), makeBox("free", Buffer.from("padding")), makeBox("moov", Buffer.from("movie-metadata")),
+      makeBox("prft", Buffer.from("capture-time")) ];
+    const pair = Buffer.concat([ makeBox("moof", Buffer.from([0x01])), makeBox("mdat", Buffer.from([0x02])) ]);
+
+    source.end(Buffer.concat([ ...head, pair ]));
+
+    assert.deepEqual(await Array.fromAsync(assembler.stream()), [ { bytes: Buffer.concat(head), kind: "init" }, { bytes: pair, kind: "media" } ]);
+  });
+
+  test("a box of any other type after a fragment opens the next media segment", async () => {
+
+    const source = new PassThrough();
+
+    await using assembler = new Mp4SegmentAssembler(source);
+
+    const init = Buffer.concat([ makeBox("ftyp", Buffer.from("isomavc1")), makeBox("moov", Buffer.from("movie-metadata")) ]);
+    const pairA = Buffer.concat([ makeBox("moof", Buffer.from([0x01])), makeBox("mdat", Buffer.from([0x02])) ]);
+    const pairB = Buffer.concat([ makeBox("prft", Buffer.from("capture-time")), makeBox("moof", Buffer.from([0x03])), makeBox("mdat", Buffer.from([0x04])) ]);
+
+    source.end(Buffer.concat([ init, pairA, pairB ]));
+
+    assert.deepEqual(await Array.fromAsync(assembler.stream()), [ { bytes: init, kind: "init" }, { bytes: pairA, kind: "media" }, { bytes: pairB, kind: "media" } ]);
+  });
+
   test("stream() drains queued media after the source ends, then returns cleanly", async () => {
 
     const source = new PassThrough();

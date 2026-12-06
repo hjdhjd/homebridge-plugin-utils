@@ -1,7 +1,7 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * ffmpeg/process.test.ts: Unit tests for the FfmpegProcess base class - spawn-on-construction, composed signal lifecycle, ready/exited promises, reason-based teardown,
- * the ending callbacks, derived getters, startup timeout, and AsyncDisposable semantics.
+ * the ending callbacks, derived getters, startup timeout, AsyncDisposable semantics, and the further output pipes a subclass asks for.
  */
 import type { CapturingLog, TestLogEntry } from "../testing/index.ts";
 import type { FfmpegEnding, FfmpegEndingVerdict, FfmpegProcessExitInfo } from "./process.ts";
@@ -11,11 +11,13 @@ import type { Clock } from "../clock.ts";
 import { FfmpegOptions } from "./options.ts";
 import { FfmpegProcess } from "./process.ts";
 import { HbpuAbortError } from "../util.ts";
+import type { Readable } from "node:stream";
 import { TestClock } from "../clock-double.ts";
 import assert from "node:assert/strict";
 import { captureUncaughtExceptions } from "./process-parity.helpers.ts";
 import { makeCodecs } from "./codecs.helpers.ts";
 import { once } from "node:events";
+import { text } from "node:stream/consumers";
 
 // Overrides accepted by {@link makeOptions}. Narrow keys cover only the fields FfmpegProcess actually reads, so tests can exercise individual branches (e.g.,
 // `verbose: true` to cover the live-log path) without reconstructing the full options shape each time.
@@ -1103,5 +1105,45 @@ describe("FfmpegProcess - stdin error handling", () => {
 
     assert.ok(errorEntries.some((entry) => entry.params.some((param) => (typeof param === "string") && param.includes("synthetic stdin failure"))),
       "a non-EPIPE stdin error must surface at error level so operators see the unexpected failure");
+  });
+});
+
+describe("FfmpegProcess - further output pipes", () => {
+
+  // A subclass that reads the output pipes it asked its base for, standing in for a process whose command line writes more than one output.
+  class PipedProcess extends FfmpegProcess {
+
+    public get outputPipes(): readonly Readable[] {
+
+      return this._outputPipes;
+    }
+  }
+
+  // Inline Node script - writes each text to its own output pipe, the first to standard output and each after it to descriptor 3 onward, then exits with code 0. The
+  // writes are synchronous, so every byte is in its pipe before the exit.
+  function writeToOutputs(texts: readonly string[]): string[] {
+
+    const writes = texts.map((written, index) => "writeSync(" + ((index === 0) ? 1 : (index + 2)).toString() + ", " + JSON.stringify(written) + ");").join(" ");
+
+    return [ "-e", "process.stderr.write(\"ready\\n\"); import(\"node:fs\").then(({ writeSync }) => { " + writes + " process.exit(0); });" ];
+  }
+
+  test("a subclass that asks for further output pipes reads each one's bytes through its output pipes, standard output first", async () => {
+
+    const texts = [ "standard output", "the first further output", "the second further output" ];
+
+    await using proc = new PipedProcess(makeOptions(), { args: writeToOutputs(texts) }, 2);
+
+    assert.equal(proc.outputPipes[0], proc.stdout, "standard output opens the output pipes");
+    assert.deepEqual(await Promise.all(proc.outputPipes.map(async (pipe) => text(pipe))), texts);
+    assert.equal((await proc.exited).exitCode, 0, "the stand-in wrote to every pipe it was handed");
+  });
+
+  test("a process that asks for no further pipe holds standard output alone", async () => {
+
+    await using proc = new PipedProcess(makeOptions(), { args: stderrThenExit(0, 10) });
+
+    assert.deepEqual(proc.outputPipes, [proc.stdout]);
+    assert.equal((await proc.exited).exitCode, 0);
   });
 });

@@ -16,6 +16,8 @@
  * Key features:
  *
  * - Spawn-on-construction. No `start()` step, no configure-then-run.
+ * - Further output pipes for a subclass whose command line writes more than one output, asked for through the constructor and read through `_outputPipes`. A process
+ *   that asks for none spawns with Node's default stdio.
  * - {@link AbortSignal}-driven teardown. Node's native `spawn({ signal, killSignal })` owns the kill path; no manual SIGKILL fallback timer.
  * - `ready` promise resolves when FFmpeg produces its first stderr byte (the earliest reliable "we are actually running" signal).
  * - `exited` promise resolves with the child's exit code and signal once it terminates. Rejects with `signal.reason` only when the child never started (e.g., `ENOENT`).
@@ -46,6 +48,10 @@ export type { FfmpegEnding, FfmpegEndingVerdict } from "./process-ending.ts";
 // Matches non-printable control characters that #onStderrData replaces with EOL so control sequences become line boundaries rather than vanishing. Compiled once at
 // module scope rather than per data event.
 const NON_PRINTABLE_CHARS = /\p{C}+/gu;
+
+// The child's standard input, output and error take its first descriptors, so the further output pipes take the descriptors after them, the first being the one
+// FFmpeg writes as `pipe:3`.
+const STANDARD_STREAM_COUNT = 3;
 
 // Shape-level type guard for exit-info-like cause values. The class attaches exit information to `HbpuAbortError`'s `cause` field for `"closed"` and `"failed"`
 // reasons, but `cause` is typed `unknown` at the error boundary, so any consumer that wants to read exit info (including our own teardown logger) must narrow.
@@ -259,6 +265,13 @@ export class FfmpegProcess implements AsyncDisposable {
    */
   protected readonly _stderr: Readable;
 
+  /**
+   * The child's output pipes in order: standard output first, which FFmpeg writes as `pipe:1`, then each further output pipe the subclass asked the constructor for,
+   * which FFmpeg writes as `pipe:3` onward in the same order. A process that asks for no further pipe holds standard output alone. A subclass that asks for
+   * further pipes reads every one of them, since FFmpeg stalls on an output pipe nobody reads.
+   */
+  protected readonly _outputPipes: readonly [Readable, ...Readable[]];
+
   // The private AbortController whose signal is fed into the composed `this.signal`. When a parent signal is provided, `AbortSignal.any` composes this controller's
   // signal with the parent's; otherwise `this.signal` is this controller's signal directly.
   readonly #controller: AbortController;
@@ -305,10 +318,13 @@ export class FfmpegProcess implements AsyncDisposable {
    * Spawning happens synchronously as part of construction: by the time the constructor returns, the child is already running (or has already scheduled its `"error"`
    * event for a spawn failure). There is no separate `start()` step.
    *
-   * @param options - Shared {@link FfmpegOptions} configuration (codec support, logger, debug flag, name).
-   * @param init    - Optional init options. See {@link FfmpegProcessInit}.
+   * @param options        - Shared {@link FfmpegOptions} configuration (codec support, logger, debug flag, name).
+   * @param init           - Optional init options. See {@link FfmpegProcessInit}.
+   * @param furtherOutputs - Optional. The number of output pipes the child is spawned with after its standard streams, for a subclass whose command line writes
+   *                         more than one output. Each is read through `_outputPipes`, and only a subclass can read one, so the count is a parameter here rather than
+   *                         a field of the public init. Defaults to none, and a process that asks for none is spawned with Node's default stdio.
    */
-  public constructor(options: FfmpegOptions, init: FfmpegProcessInit = {}) {
+  public constructor(options: FfmpegOptions, init: FfmpegProcessInit = {}, furtherOutputs = 0) {
 
     const { args = [], onFailed, onTimeout, signal: parentSignal, startupTimeout } = init;
 
@@ -353,14 +369,18 @@ export class FfmpegProcess implements AsyncDisposable {
     // Spawn immediately. Node's spawn accepts `{ signal, killSignal }` natively: when the signal aborts, Node kills the child with `killSignal`, letting the kernel
     // own the kill path. Pairing the signal with `SIGKILL` is the right choice for FFmpeg specifically because it is a media pipeline, not a service we want to
     // negotiate orderly shutdown with - when we are done, we are done. We spawn from `this.args` (the frozen copy) rather than the caller's live reference so the
-    // class has a single source of truth for its command line.
-    this.#process = spawn(this.#ffmpegExec, this.args, { killSignal: "SIGKILL", signal: this.signal });
+    // class has a single source of truth for its command line. Further output pipes are asked for through `stdio`, a pipe at every descriptor from standard input
+    // to the last further pipe, and a process that asks for none hands spawn no `stdio` at all, so it spawns with Node's default.
+    const stdio = (furtherOutputs > 0) ? { stdio: Array.from({ length: STANDARD_STREAM_COUNT + furtherOutputs }, (): "pipe" => "pipe") } : {};
+
+    this.#process = spawn(this.#ffmpegExec, this.args, { killSignal: "SIGKILL", signal: this.signal, ...stdio });
 
     // Cache references to the child's streams. `ChildProcessWithoutNullStreams` guarantees these are non-null, and the cached references stay live even after the child
-    // exits so subclasses can still inspect them.
+    // exits so subclasses can still inspect them. Node opens each further pipe as a socket this side reads, so each entry past the standard streams is a readable.
     this.stdin = this._stdin = this.#process.stdin;
     this.stdout = this._stdout = this.#process.stdout;
     this.stderr = this._stderr = this.#process.stderr;
+    this._outputPipes = [ this._stdout, ...(this.#process.stdio.slice(STANDARD_STREAM_COUNT) as Readable[]) ];
 
     // Attach listeners to the ChildProcess and its streams. Node's `EventEmitter.on` / `.once` do not accept the `{ signal }` option that `EventTarget.addEventListener`
     // does - that helper lives on the module-level `events.on` / `events.once` wrappers, which are oriented around promises and async iterators rather than callbacks.

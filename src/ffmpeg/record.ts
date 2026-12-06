@@ -9,18 +9,18 @@
  * This module defines an abstract base {@link FfmpegFMp4Process} and its concrete fMP4-mode specializations,
  * {@link FfmpegRecordingProcess} for HKSV event recording (stdin pipe input, transcoded output) and
  * {@link FfmpegLivestreamProcess} for fMP4 livestreaming (RTSP input, codec copy). The base exists **solely to centralize
- * composition wiring** - it owns the internal {@link Mp4SegmentAssembler}, delegates `getInitSegment` / `segments` to it,
- * and propagates assembler teardown reasons up to the process. It contains no pipeline logic and no command-line assembly;
+ * composition wiring** - it owns an {@link Mp4SegmentAssembler} for each output pipe, delegates `getInitSegment` / `segments` to the first output's,
+ * and propagates each assembler's teardown reasons up to the process. It contains no pipeline logic and no command-line assembly;
  * the byte-to-segment pipeline lives in the assembler so this base stays composition-only.
  *
- * Both concrete subclasses:
+ * The recording and the livestream:
  *
  * - Spawn FFmpeg on construction and expose the inherited `signal`, `ready`, `exited`, `stdin`, `stderr`, `stderrLog`,
  *   `abort()`, and `[Symbol.asyncDispose]`.
- * - Narrow the inherited public `stdout` to `never`, because the assembler owns the stream and a concurrent external reader
- *   would race.
+ * - Write one output, to standard output, whose public `stdout` the base narrows to `never`, because that output's assembler owns the stream and a concurrent
+ *   external reader would race.
  * - Build their FFmpeg arg vector via the pure helper `buildFMp4CommandLine`, which takes fully-resolved options plus
- *   mode-specific hook values and returns the vector. Neither subclass calls `super()` until the arg vector is finalized,
+ *   mode-specific hook values and returns the vector. Each calls `super()` only once its arg vector is finalized,
  *   so the constructor-before-super contract is respected.
  *
  * The command-line hook values that differ per mode:
@@ -36,6 +36,10 @@
  * | `fragmentArgs`           | `[]`                                       | `-frag_duration <segmentLength * 1000>` |
  * | `metadataLabel`          | `"HKSV Event"`                             | `"Livestream Buffer"`                   |
  *
+ * The arguments that end an output - its fragment cadence, the muxer flags, its metadata and its sound, ahead of the pipe it is written to - come from one function,
+ * `fMp4OutputTail`, which `buildFMp4CommandLine` calls once, for standard output, and a command line writing several outputs calls once for each, with that
+ * output's pipe.
+ *
  * The shared pipeline primitive ({@link Mp4SegmentAssembler}) also means this module avoids template-method coupling between
  * the base and the concrete subclasses: no abstract hook methods, no mode-specific state on the base. The base is pure lifecycle
  * composition; the subclasses are pure args builders, and the recording also hands its base the ending callbacks that state its known-error line and its quiet
@@ -47,6 +51,7 @@ import { AudioRecordingCodecType, AudioRecordingSamplerate } from "./hap-enums.t
 import type { FfmpegEnding, FfmpegEndingVerdict } from "./process-ending.ts";
 import type { FfmpegOptions, VideoEncoderOptions } from "./options.ts";
 import { HKSV_IDR_INTERVAL, HKSV_TIMEOUT } from "./settings.ts";
+import type { Readable, Writable } from "node:stream";
 import { isHbpuAbortReason, onAbort } from "../util.ts";
 import type { CameraRecordingConfiguration } from "homebridge";
 import { FfmpegProcess } from "./process.ts";
@@ -54,7 +59,6 @@ import type { FfmpegProcessInit } from "./process.ts";
 import type { Mp4Segment } from "./mp4-assembler.ts";
 import { Mp4SegmentAssembler } from "./mp4-assembler.ts";
 import type { PartialWithId } from "../util.ts";
-import type { Writable } from "node:stream";
 import { ffmpegEndingVerdict } from "./process-ending.ts";
 
 // Translation tables for the hap-nodejs enum values that shape the FFmpeg audio encoder args. `as const satisfies` holds the map shape to exhaustively cover every
@@ -274,6 +278,17 @@ interface FMp4CommandLineInput {
   videoEncoderArgs: string[];
 }
 
+// What ends one fMP4 output: the arguments for its sound, empty for an output without any, its fragment cadence, the label its metadata names the session by, the
+// options that name the camera, and the descriptor of the pipe it is written to, 1 being standard output.
+interface FMp4OutputTailInput {
+
+  audioArgs: string[];
+  fragmentArgs: string[];
+  metadataLabel: string;
+  options: FfmpegOptions;
+  pipe: number;
+}
+
 // Apply defaults to a partial base options object, describing which streams to read and how to decode them. Both fMP4 modes resolve through here.
 function resolveBaseOptions(partial: Partial<FMp4BaseOptions>): Required<FMp4BaseOptions> {
 
@@ -307,12 +322,88 @@ function resolveRecordingOptions(options: FfmpegOptions, partial: Partial<FMp4Re
   };
 }
 
-// Assemble the FFmpeg command line for any fMP4 subclass. The builder consumes pre-resolved hook values supplied by the caller; subclass constructors resolve their
-// hooks inline against their own init and FfmpegOptions, then invoke this function once to produce the final arg vector.
+// Assemble the arguments that end one fMP4 output, from its fragment cadence through the pipe it is written to. Every fMP4 command line ends each output it writes
+// here, once per output and with that output's pipe, so the muxer flags HomeKit reads and the metadata naming the session are stated once. The output's sound sits
+// between the metadata and the output's format, the order the recording's and the livestream's command lines hold, and FFmpeg reads every option ahead of an
+// output as that output's own wherever it stands, so the order changes nothing FFmpeg does.
+function fMp4OutputTail({ audioArgs, fragmentArgs, metadataLabel, options, pipe }: FMp4OutputTailInput): string[] {
+
+  // -movflags flags               In the generated fMP4 stream: set the default-base-is-moof flag in the header, write an initial empty MOOV box, start a new fragment
+  //                               at each keyframe, skip creating a segment index (SIDX) box in fragments, and skip writing the final MOOV trailer since it is unneeded.
+  // -flush_packets 1              Ensure we flush our write buffer after each muxed packet.
+  // -reset_timestamps             Reset timestamps at the beginning of each segment.
+  // -metadata                     Set the metadata to the name of the camera to distinguish between FFmpeg sessions.
+  // -f mp4                        Tell ffmpeg that it should create an MP4-encoded output stream.
+  // pipe:N                        Write the stream to the output's pipe: `pipe:1` is standard output, and `pipe:3` onward is each further output pipe in order.
+  return [
+
+    // The mode's fragment-cadence arguments, `-frag_duration` where it sets one.
+    ...fragmentArgs,
+    "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
+    "-flush_packets", "1",
+    "-reset_timestamps", "1",
+    "-metadata", "comment=" + options.name() + " " + metadataLabel,
+    ...audioArgs,
+    "-f", "mp4",
+    "pipe:" + pipe.toString()
+  ];
+}
+
+// Assemble the audio arguments of a recording or a livestream: nothing when audio is off, and otherwise the selected audio stream, encoded to the resolved audio target
+// or copied through untouched. The only mode-specific piece is which FFmpeg input index carries the audio stream.
+function fMp4AudioArgs(input: Pick<FMp4CommandLineInput, "audioInputIndex" | "audioTarget" | "fMp4Options" | "options">): string[] {
+
+  const { audioInputIndex, audioTarget, fMp4Options, options } = input;
+
+  if(!fMp4Options.enableAudio) {
+
+    return [];
+  }
+
+  // Configure the audio portion of the command line:
+  //
+  // -map N:a:X?                 Selects the audio stream from input N, if it exists. The input index is 0 when audio and video share the same input, or 1 when a
+  //                             separate audio input has been configured.
+  const args = [ "-map", audioInputIndex.toString() + ":a:" + fMp4Options.audioStream.toString() + "?" ];
+
+  // A resolved audio target is the single signal to transcode: its presence means we encode to it, its absence means we copy the already-encoded audio through
+  // untouched. The target carries its own filters, so filtering-without-transcoding is unrepresentable here by construction rather than enforced by a runtime override.
+  if(audioTarget) {
+
+    // Audio filters live inside the transcode request. When the target supplies them, we apply them ahead of the encoder.
+    if(audioTarget.filters?.length) {
+
+      args.push("-filter:a", audioTarget.filters.join(", "));
+    }
+
+    // Configure the audio portion of the command line:
+    //
+    // -codec:a                    Encode using the codecs available to us on given platforms.
+    // -profile:a                  Specify the AAC profile, low-complexity or enhanced low-delay, per the resolved audio target's codec.
+    // -ar samplerate              Sample rate to use for this audio, per the resolved audio target.
+    // -ac number                  Set the number of audio channels.
+    args.push(
+
+      ...options.audioEncoder({ codec: audioTarget.codec }),
+      "-profile:a", translateAudioRecordingCodecType[audioTarget.codec],
+      "-ar", translateAudioSampleRate[audioTarget.samplerate] + "k",
+      "-ac", (audioTarget.channels ?? 1).toString()
+    );
+  } else {
+
+    // -codec:a copy               Copy the audio stream through untouched when no transcode target is supplied.
+    args.push("-codec:a", "copy");
+  }
+
+  return args;
+}
+
+// Assemble the FFmpeg command line for a recording or a livestream. The builder consumes pre-resolved hook values supplied by the caller; each mode's constructor
+// resolves its hooks inline against its own init and FfmpegOptions, then invokes this function once to produce the final arg vector, whose one output is written to
+// standard output.
 function buildFMp4CommandLine(input: FMp4CommandLineInput): string[] {
 
-  const { audioInputIndex, audioTarget, fMp4Options, fragmentArgs, inputArgs, metadataLabel, options, separateAudioInputArgs, verbose, videoDecoderArgs,
-    videoEncoderArgs } = input;
+  const { fMp4Options, fragmentArgs, inputArgs, metadataLabel, options, separateAudioInputArgs, verbose, videoDecoderArgs, videoEncoderArgs } = input;
 
   // Configure our video parameters for our input:
   //
@@ -340,73 +431,11 @@ function buildFMp4CommandLine(input: FMp4CommandLineInput): string[] {
 
     // Select the video track and apply mode-specific encoder arguments.
     "-map", "0:v:" + fMp4Options.videoStream.toString(),
-    ...videoEncoderArgs
+    ...videoEncoderArgs,
+
+    // End the one output, its sound among its arguments, on standard output.
+    ...fMp4OutputTail({ audioArgs: fMp4AudioArgs(input), fragmentArgs, metadataLabel, options, pipe: 1 })
   ];
-
-  // Mode-specific fragment-cadence arguments (`-frag_duration` for livestream, empty for recording).
-  args.push(...fragmentArgs);
-
-  // -movflags flags               In the generated fMP4 stream: set the default-base-is-moof flag in the header, write an initial empty MOOV box, start a new fragment
-  //                               at each keyframe, skip creating a segment index (SIDX) box in fragments, and skip writing the final MOOV trailer since it is unneeded.
-  // -flush_packets 1              Ensure we flush our write buffer after each muxed packet.
-  // -reset_timestamps             Reset timestamps at the beginning of each segment.
-  // -metadata                     Set the metadata to the name of the camera to distinguish between FFmpeg sessions.
-  args.push(
-
-    "-movflags", "default_base_moof+empty_moov+frag_keyframe+skip_sidx+skip_trailer",
-    "-flush_packets", "1",
-    "-reset_timestamps", "1",
-    "-metadata", "comment=" + options.name() + " " + metadataLabel
-  );
-
-  // Assemble the audio encoding block. This is shared between both modes - the only mode-specific piece is which FFmpeg input index carries the audio stream.
-  if(fMp4Options.enableAudio) {
-
-    // Configure the audio portion of the command line:
-    //
-    // -map N:a:X?                 Selects the audio stream from input N, if it exists. The input index is 0 when audio and video share the same input, or 1 when a
-    //                             separate audio input has been configured.
-    args.push("-map", audioInputIndex.toString() + ":a:" + fMp4Options.audioStream.toString() + "?");
-
-    // A resolved audio target is the single signal to transcode: its presence means we encode to it, its absence means we copy the already-encoded audio through
-    // untouched. The target carries its own filters, so filtering-without-transcoding is unrepresentable here by construction rather than enforced by a runtime override.
-    if(audioTarget) {
-
-      // Audio filters live inside the transcode request. When the target supplies them, we apply them ahead of the encoder.
-      if(audioTarget.filters?.length) {
-
-        args.push("-filter:a", audioTarget.filters.join(", "));
-      }
-
-      // Configure the audio portion of the command line:
-      //
-      // -codec:a                    Encode using the codecs available to us on given platforms.
-      // -profile:a                  Specify either low-complexity AAC or enhanced low-delay AAC per the resolved audio target's codec.
-      // -ar samplerate              Sample rate to use for this audio, per the resolved audio target.
-      // -ac number                  Set the number of audio channels.
-      args.push(
-
-        ...options.audioEncoder({ codec: audioTarget.codec }),
-        "-profile:a", translateAudioRecordingCodecType[audioTarget.codec],
-        "-ar", translateAudioSampleRate[audioTarget.samplerate] + "k",
-        "-ac", (audioTarget.channels ?? 1).toString()
-      );
-    } else {
-
-      // -codec:a copy               Copy the audio stream through untouched when no transcode target is supplied.
-      args.push("-codec:a", "copy");
-    }
-  }
-
-  // Configure our video parameters for outputting our final stream:
-  //
-  // -f mp4                        Tell ffmpeg that it should create an MP4-encoded output stream.
-  // pipe:1                        Output the stream to standard output.
-  args.push(
-
-    "-f", "mp4",
-    "pipe:1"
-  );
 
   // Additional logging, but only if we're debugging.
   if(verbose || options.config.codecSupport.verbose) {
@@ -601,17 +630,19 @@ function bridgeAssemblerToProcess(process: FfmpegProcess, assembler: Mp4SegmentA
 }
 
 /**
- * Abstract base for FFmpeg processes that produce fragmented MP4 segments on their stdout. Owns the composition wiring between the process's stdout and an internal
- * {@link Mp4SegmentAssembler}, plus the bridge that propagates assembler teardown to the process when the assembler aborts for reasons the process's own exit handler
- * cannot discover on its own (watchdog timeout, source stream error).
+ * Abstract base for FFmpeg processes that produce fragmented MP4 segments on their output pipes, standard output first. Owns the composition wiring between each
+ * output pipe and an {@link Mp4SegmentAssembler} of its own, plus the bridge that propagates an assembler's teardown to the process when it aborts for reasons the
+ * process's own exit handler cannot discover on its own (watchdog timeout, source stream error), so a timeout or a failure on any output ends the process and a
+ * clean end of one output waits for the process's own exit.
  *
  * This base deliberately contains **no pipeline logic** and **no command-line assembly**. The byte-to-segment pipeline lives in {@link Mp4SegmentAssembler}, and each
- * concrete subclass builds its own FFmpeg arg vector. The base exists solely to consolidate the composition shape - internal assembler field, the delegating public
- * methods, and the bridge registration - that would otherwise duplicate across every fMP4 subclass. The constructor takes only `segmentTimeout` as a mode-specific knob
- * and holds no mode-specific state, so the base avoids template-method coupling with its subclasses.
+ * concrete subclass builds its own FFmpeg arg vector. The base exists solely to consolidate the composition shape - the assembler per output, the delegating public
+ * methods over the first output's assembler, and the bridge registration - that would otherwise duplicate across every fMP4 subclass. The constructor takes only
+ * `segmentTimeout` and the output count as mode-specific knobs and holds no mode-specific state, so the base avoids template-method coupling with its subclasses. A
+ * process of one output, the default, asks its base for no further pipe and reads its one output through the public members here.
  *
- * Subclasses must call `super(options, init, segmentTimeout?)` from their constructor, having already folded their subclass-specific init into a base-compatible
- * {@link FfmpegProcessInit} (typically by spreading their own init and setting `args` to their built command line).
+ * Subclasses must call `super(options, init, segmentTimeout?, outputCount?)` from their constructor, having already folded their subclass-specific init into a
+ * base-compatible {@link FfmpegProcessInit} (typically by spreading their own init and setting `args` to their built command line).
  *
  * @see Mp4SegmentAssembler
  * @see FfmpegProcess
@@ -621,40 +652,52 @@ function bridgeAssemblerToProcess(process: FfmpegProcess, assembler: Mp4SegmentA
 export abstract class FfmpegFMp4Process extends FfmpegProcess {
 
   /**
-   * stdout is consumed internally by the assembler. The public type is narrowed to `never` so TypeScript callers cannot accidentally attach a concurrent reader.
+   * stdout is consumed internally by the first output's assembler. The public type is narrowed to `never` so TypeScript callers cannot accidentally attach a
+   * concurrent reader.
    */
   public declare readonly stdout: never;
 
-  readonly #assembler: Mp4SegmentAssembler;
+  // An assembler per output pipe, in the order of the pipes, so the first is standard output's, which the public members read.
+  readonly #assemblers: readonly [Mp4SegmentAssembler, ...Mp4SegmentAssembler[]];
 
   /**
    * Construct and spawn a new fMP4 segment-producing process.
    *
    * @param options         - Shared {@link FfmpegOptions} configuration (codec support, logger, debug flag, name).
    * @param init            - Base-class init (FfmpegProcessInit) plus the finalized `args` built by the subclass.
-   * @param segmentTimeout  - Optional inter-segment watchdog in milliseconds. When set, the assembler aborts with
-   *                          `HbpuAbortError("timeout")` if no media segment arrives within the window, and the bridge
-   *                          propagates the timeout up to the process. Omit for subclasses that tolerate quiet periods
-   *                          (e.g., livestreams).
+   * @param segmentTimeout  - Optional inter-segment watchdog in milliseconds, given to every output's assembler. When set, an assembler aborts with
+   *                          `HbpuAbortError("timeout")` if no media segment arrives on its output within the window, and the bridge propagates the timeout up to
+   *                          the process. Omit for subclasses that tolerate quiet periods (e.g., livestreams).
+   * @param outputCount     - Optional. The number of fMP4 outputs the command line writes: the first to standard output and each one after it to the further
+   *                          pipe the process opens for it, `pipe:3` onward. Defaults to one.
    */
-  protected constructor(options: FfmpegOptions, init: FfmpegProcessInit, segmentTimeout?: number) {
+  protected constructor(options: FfmpegOptions, init: FfmpegProcessInit, segmentTimeout?: number, outputCount = 1) {
 
-    super(options, init);
+    super(options, init, outputCount - 1);
 
-    this.#assembler = new Mp4SegmentAssembler(this._stdout, { clock: this.options.clock, segmentTimeout, signal: this.signal });
+    const assemble = (pipe: Readable): Mp4SegmentAssembler => {
 
-    bridgeAssemblerToProcess(this, this.#assembler);
+      const assembler = new Mp4SegmentAssembler(pipe, { clock: this.options.clock, segmentTimeout, signal: this.signal });
+
+      bridgeAssemblerToProcess(this, assembler);
+
+      return assembler;
+    };
+
+    const [ standardOutput, ...furtherPipes ] = this._outputPipes;
+
+    this.#assemblers = [ assemble(standardOutput), ...furtherPipes.map(assemble) ];
   }
 
   /**
-   * Resolve with the fMP4 initialization segment (typically `ftyp` + `moov`) once it appears on stdout. Rejects with `this.signal.reason` if the process aborts before
-   * the initialization segment completes.
+   * Resolve with the first output's fMP4 initialization segment (typically `ftyp` + `moov`) once it appears on stdout. Rejects with `this.signal.reason` if the
+   * process aborts before the initialization segment completes.
    *
    * @returns A promise resolving to the initialization segment bytes.
    */
   public async getInitSegment(): Promise<Buffer> {
 
-    return this.#assembler.initSegment;
+    return this.#assemblers[0].initSegment;
   }
 
   /**
@@ -667,18 +710,18 @@ export abstract class FfmpegFMp4Process extends FfmpegProcess {
    */
   public segments(init: { signal?: AbortSignal } = {}): AsyncGenerator<Buffer> {
 
-    return this.#assembler.segments(init);
+    return this.#assemblers[0].segments(init);
   }
 
   /**
-   * The number of assembled media segments buffered in the internal assembler but not yet pulled through {@link FfmpegFMp4Process.segments} - the consumer's catch-up
-   * reserve when the FFmpeg source stalls. Delegates to {@link Mp4SegmentAssembler.bufferedSegments}.
+   * The number of assembled media segments buffered in the first output's assembler but not yet pulled through {@link FfmpegFMp4Process.segments} - the consumer's
+   * catch-up reserve when the FFmpeg source stalls. Delegates to {@link Mp4SegmentAssembler.bufferedSegments}.
    *
    * @returns The buffered-segment depth.
    */
   public get bufferedSegments(): number {
 
-    return this.#assembler.bufferedSegments;
+    return this.#assemblers[0].bufferedSegments;
   }
 
   /**
@@ -692,7 +735,29 @@ export abstract class FfmpegFMp4Process extends FfmpegProcess {
    */
   public stream(init: { signal?: AbortSignal } = {}): AsyncGenerator<Mp4Segment> {
 
-    return this.#assembler.stream(init);
+    return this.#assemblers[0].stream(init);
+  }
+
+  /**
+   * The assembler of one output, by its position among the output pipes: `0` for standard output, then each further output in the order the command line writes
+   * them. A subclass of several outputs reads each one through here, and the public members above read the first.
+   *
+   * @param output - The output's position, from `0` to one less than the output count the constructor was given.
+   *
+   * @returns The output's assembler.
+   *
+   * @throws `RangeError` when the process has no output at that position.
+   */
+  protected assemblerOf(output: number): Mp4SegmentAssembler {
+
+    const assembler = this.#assemblers[output];
+
+    if(!assembler) {
+
+      throw new RangeError("FfmpegFMp4Process.assemblerOf: the process has no output at position " + output.toString() + ".");
+    }
+
+    return assembler;
   }
 }
 

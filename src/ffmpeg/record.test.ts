@@ -2,13 +2,15 @@
  *
  * ffmpeg/record.test.ts: Unit tests for FfmpegRecordingProcess and FfmpegLivestreamProcess - composed Mp4SegmentAssembler, init / segment delegation, abort propagation
  * between the process and the assembler, known-HKSV-error friendly teardown message, a plugin's ending callbacks asked ahead of the recording's own, livestream
- * segmentLength wiring, and the livestream lifecycle run against the real process and against TestLivestreamProcess, so the double is held to what the real process does.
+ * segmentLength wiring, the livestream lifecycle run against the real process and against TestLivestreamProcess, so the double is held to what the real process does,
+ * and the fMP4 base's assembler per output.
  */
 import { AudioRecordingCodecType, AudioRecordingSamplerate, H264Level, H264Profile, MediaContainerType, VideoCodecType } from "./hap-enums.ts";
 import type { FMp4RecordingOptions, FfmpegLivestreamInit, FfmpegRecordingInit, LivestreamProcess } from "./record.ts";
-import type { FfmpegEnding, FfmpegEndingVerdict } from "./process.ts";
-import { FfmpegLivestreamProcess, FfmpegRecordingProcess, livestreamProcessFactory } from "./record.ts";
-import { TestLivestreamProcessFactory, capturingLog, expectAt, hardwareDecoderRefusalLine, linesAt, settle, waitUntil } from "../testing/index.ts";
+import type { FfmpegEnding, FfmpegEndingVerdict, FfmpegProcessInit } from "./process.ts";
+import { FfmpegFMp4Process, FfmpegLivestreamProcess, FfmpegRecordingProcess, livestreamProcessFactory } from "./record.ts";
+import type { Mp4Segment, Mp4SegmentAssembler } from "./mp4-assembler.ts";
+import { TestLivestreamProcessFactory, capturingLog, expectAt, hardwareDecoderRefusalLine, linesAt, present, settle, waitUntil } from "../testing/index.ts";
 import { assertEachSubject, captureUnhandledRejections, lifetimeState, reasonName } from "./process-parity.helpers.ts";
 import { describe, mock, test } from "node:test";
 import type { CameraRecordingConfiguration } from "homebridge";
@@ -18,7 +20,6 @@ import { FfmpegOptions } from "./options.ts";
 import { HKSV_TIMEOUT } from "./settings.ts";
 import { HbpuAbortError } from "../util.ts";
 import { Mp4BoxParser } from "./mp4-parser.ts";
-import type { Mp4Segment } from "./mp4-assembler.ts";
 import type { Readable } from "node:stream";
 import { TestClock } from "../clock-double.ts";
 import type { VideoEncoderOptions } from "./options.ts";
@@ -1932,5 +1933,132 @@ describe("FfmpegFMp4Process - assembler-to-process bridge", () => {
     await proc.exited;
 
     assert.throws(() => proc.signal.throwIfAborted(), { constructor: HbpuAbortError, name: "replaced" });
+  });
+});
+
+describe("FfmpegFMp4Process - an assembler per output", () => {
+
+  // An fMP4 process that hands its base an output count and exposes each output's assembler and pipe, standing in for a process whose command line writes more
+  // than one output.
+  class MultiOutputProcess extends FfmpegFMp4Process {
+
+    public constructor(options: FfmpegOptions, init: FfmpegProcessInit, { outputCount, segmentTimeout }: { outputCount?: number; segmentTimeout?: number } = {}) {
+
+      super(options, init, segmentTimeout, outputCount);
+    }
+
+    public assembler(output: number): Mp4SegmentAssembler {
+
+      return this.assemblerOf(output);
+    }
+
+    public pipe(output: number): Readable {
+
+      return present(this._outputPipes[output], "output pipe " + output.toString());
+    }
+  }
+
+  // An output's boxes: an initialization segment and one media segment, each carrying the output's position so one output's bytes cannot pass for another's.
+  function outputBoxes(output: number): Buffer[] {
+
+    const tag = output.toString();
+
+    return [ box("ftyp", "isomavc1"), box("moov", "output" + tag), box("moof", "fragment" + tag), box("mdat", "payload" + tag) ];
+  }
+
+  // Build a stand-in script that writes each output's boxes to its pipe in one synchronous write, the first to standard output and each after it to descriptor 3
+  // onward, then runs `ending`, the script's own source, with `closeSync` and `writeSync` in scope.
+  function buildOutputsScript(outputs: readonly Buffer[][], ending: string): string[] {
+
+    const writes = outputs.map((boxes, index) => "writeSync(" + ((index === 0) ? 1 : (index + 2)).toString() + ", Buffer.from(" +
+      JSON.stringify(encodeBoxSequence(boxes)) + ", \"base64\"));").join(" ");
+
+    return [ "-e", "process.stderr.write(\"ready\\n\"); import(\"node:fs\").then(({ closeSync, writeSync }) => { " + writes + " " + ending + " });" ];
+  }
+
+  // Each row hands its process the row's own signal, so a row the runner abandons on its timeout ends its child, which would otherwise hold the file open, its
+  // disposal never reached.
+  test("each output's assembler yields its own pipe's segments, and the members a one-output consumer reads take the first output's", async (t) => {
+
+    const outputs = [ outputBoxes(0), outputBoxes(1), outputBoxes(2) ];
+
+    await using proc = new MultiOutputProcess(makeOptions(), { args: buildOutputsScript(outputs, "setTimeout(() => process.exit(0), 50);"), signal: t.signal },
+      { outputCount: 3 });
+
+    for(const [ index, boxes ] of outputs.entries()) {
+
+      // Each output's stream ends when its pipe does, so the reads are independent and in turn.
+      // eslint-disable-next-line no-await-in-loop
+      assert.deepEqual(await Array.fromAsync(proc.assembler(index).stream(), ({ bytes }) => bytes), [ Buffer.concat(boxes.slice(0, 2)), Buffer.concat(boxes.slice(2)) ],
+        "output " + index.toString() + " yields the segments written to its pipe");
+    }
+
+    assert.deepEqual(await proc.getInitSegment(), await proc.assembler(0).initSegment, "the process's initialization segment is the first output's");
+    assert.equal((await proc.exited).exitCode, 0);
+  });
+
+  test("a failure on a further output ends the process with that output's reason", async (t) => {
+
+    await using proc = new MultiOutputProcess(makeOptions(), { args: buildOutputsScript([ outputBoxes(0), outputBoxes(1), outputBoxes(2) ],
+      "setInterval(() => {}, 100000);"), signal: t.signal }, { outputCount: 3 });
+
+    await proc.assembler(2).initSegment;
+
+    const sourceError = new Error("synthetic error on a further output");
+
+    proc.pipe(2).destroy(sourceError);
+
+    await waitUntil(() => proc.aborted, { description: "the further output's failure ends the process", timeoutMs: 5000 });
+
+    assert.throws(() => proc.signal.throwIfAborted(), { constructor: HbpuAbortError, name: "failed" });
+    assert.equal((proc.signal.reason as { cause?: unknown }).cause, sourceError, "the further output's error is the reason's cause");
+  });
+
+  test("a timeout on a further output ends the process with the timeout reason", async (t) => {
+
+    const clock = new TestClock();
+
+    // Only the further output writes, so only its window is armed: an assembler arms its window once its initialization segment arrives, and standard output's
+    // never does.
+    await using proc = new MultiOutputProcess(makeOptions(capturingLog(), clock), { args: buildOutputsScript([ [], outputBoxes(1) ], "setInterval(() => {}, 100000);"),
+      signal: t.signal }, { outputCount: 2, segmentTimeout: 1000 });
+
+    await proc.assembler(1).initSegment;
+    await waitUntil(() => clock.pending > 0, { description: "the further output's assembler arms its window on the options clock", timeoutMs: 5000 });
+
+    clock.advance(999);
+
+    assert.equal(proc.aborted, false, "one millisecond short of the window, nothing has fired");
+
+    clock.advance(1);
+
+    await waitUntil(() => proc.aborted, { description: "the further output's timeout ends the process", timeoutMs: 5000 });
+
+    assert.throws(() => proc.signal.throwIfAborted(), { constructor: HbpuAbortError, name: "timeout" });
+  });
+
+  test("a clean end of a further output leaves the process live until its own exit names the ending", async (t) => {
+
+    // The further output's pipe closes once its boxes are written, and the child exits with code 2 only once its standard input ends.
+    await using proc = new MultiOutputProcess(makeOptions(), { args: buildOutputsScript([ outputBoxes(0), outputBoxes(1) ],
+      "closeSync(3); process.stdin.on(\"end\", () => process.exit(2)); process.stdin.resume();"), signal: t.signal }, { outputCount: 2 });
+
+    await waitUntil(() => proc.assembler(1).aborted, { description: "the further output's assembler reads its pipe's end", timeoutMs: 5000 });
+
+    assert.throws(() => proc.assembler(1).signal.throwIfAborted(), { constructor: HbpuAbortError, name: "closed" });
+    assert.equal(proc.aborted, false, "a clean end of one output leaves the process live");
+
+    proc.stdin.end();
+    await proc.exited;
+
+    assert.throws(() => proc.signal.throwIfAborted(), { constructor: HbpuAbortError, name: "failed" });
+  });
+
+  test("a process of one output holds exactly one assembler, standard output's, which the public members read", async (t) => {
+
+    await using proc = new MultiOutputProcess(makeOptions(), { args: buildOutputsScript([outputBoxes(0)], "setInterval(() => {}, 100000);"), signal: t.signal });
+
+    assert.deepEqual(await proc.getInitSegment(), await proc.assembler(0).initSegment);
+    assert.throws(() => proc.assembler(1), { constructor: RangeError }, "no assembler stands past standard output's");
   });
 });

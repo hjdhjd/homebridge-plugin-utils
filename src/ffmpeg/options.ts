@@ -12,6 +12,7 @@
  * Key features:
  *
  * - Encapsulates all FFmpeg transcoding and streaming options (including bitrate, resolution, framerate, H.264 profiles/levels, and quality optimizations).
+ * - Builds the HEVC pipeline and the Opus encoding that turn a camera's stream into HEVC and Opus outputs, and reports which of their encoders the host offers.
  * - Detects and configures hardware-accelerated encoding and decoding (macOS VideoToolbox, Intel Quick Sync Video, and Raspberry Pi 4), falling back to software
  *   processing when required.
  * - Dynamically generates the appropriate FFmpeg command-line arguments for livestreaming, HomeKit Secure Video (HKSV) event recording, and crop and fit filters.
@@ -24,9 +25,9 @@
  */
 import { AudioRecordingCodecType, H264Level, H264Profile } from "./hap-enums.ts";
 import { GPU_FRAMES_ARG, HOMEKIT_STREAMING_HEADROOM, RPI4_GPU_MINIMUM, RPI4_HW_TRANSCODE_MAX_PIXELS } from "./settings.ts";
+import type { Logger, Nullable } from "../util.ts";
 import type { Clock } from "../clock.ts";
 import type { FfmpegCodecs } from "./codecs.ts";
-import type { Logger } from "../util.ts";
 
 // Translation tables for the H264 enum values that shape FFmpeg's `-level:v` and `-profile:v` arguments. `as const satisfies Record<...>` holds each map fixed to
 // exhaustively cover every enum member at compile time - a new enum value added upstream forces the build to fail until the table is updated, so encoder-argument
@@ -59,7 +60,8 @@ const H264_PROFILE_NAMES = {
  * @property crop                 - Optional. Cropping rectangle for output video. Each of `width`, `height`, `x`, and `y` is a fraction of the source frame's
  *                                  corresponding dimension (0 to 1), not a pixel count or a percentage - `{ width: 1, height: 1, x: 0, y: 0 }` selects the full
  *                                  frame, `{ width: 0.5, height: 0.5, x: 0.25, y: 0.25 }` selects its centered quarter-area crop. Crop runs on the CPU, so with a crop
- *                                  configured a hardware decoder hands its frames over in system memory, and a hardware encode uploads the cropped frames.
+ *                                  configured a hardware decoder hands its frames over in system memory, and a hardware encode uploads the cropped frames. The HEVC
+ *                                  pipeline applies no crop, so its frames stay wherever its decode and encode put them.
  * @property debug                - Optional. Enable debug logging.
  * @property hardwareDecoding     - Enable hardware-accelerated video decoding if available.
  * @property hardwareTranscoding  - Enable hardware-accelerated video encoding if available.
@@ -218,6 +220,128 @@ export interface VideoEncoderOptions {
 }
 
 /**
+ * Options used for configuring Opus audio encoding in FFmpeg operations.
+ *
+ * Opus has its own option type rather than a codec on {@link AudioEncoderOptions}, because {@link FfmpegOptions.audioEncoder} sends any codec it does not know down
+ * its AAC arm. {@link FfmpegOptions.opusEncoder} encodes with libopus in its low-delay mode at 48 kHz.
+ *
+ * @property bitrate             - Target audio bitrate, in kilobits per second.
+ * @property channels            - Optional. Number of audio channels. Defaults to `1`.
+ * @property packetTime          - Optional. Duration of each Opus packet, in milliseconds. Defaults to `20`.
+ *
+ * @example
+ *
+ * ```ts
+ * const args = ffmpegOpts.opusEncoder({ bitrate: 32 });
+ * ```
+ *
+ * @see FfmpegOptions
+ *
+ * @category FFmpeg
+ */
+export interface OpusEncoderOptions {
+
+  bitrate: number;
+  channels?: number;
+  packetTime?: number;
+}
+
+/**
+ * One HEVC output of an {@link FfmpegOptions.hevcPipeline}, in the units {@link VideoEncoderOptions} uses.
+ *
+ * @property bitrate             - Bitrate the encoder aims at, in kilobits per second.
+ * @property fps                 - Target frames per second. A target above the input's rate is encoded at the input's, since the pipeline never raises a frame rate.
+ * @property height              - Output video height, in pixels. The output fits inside this height and `width` together, keeping the source's aspect ratio, never
+ *                                 larger than the source, at even dimensions.
+ * @property idrInterval         - Interval, in seconds, between keyframes, which fall on that fixed interval and never on a scene cut.
+ * @property peakBitrate         - Bitrate the encoder holds as its ceiling, in kilobits per second.
+ * @property width               - Output video width, in pixels. The output fits inside this width and `height` together, keeping the source's aspect ratio, never
+ *                                 larger than the source, at even dimensions.
+ *
+ * @see FfmpegOptions
+ * @see HevcPipelineOptions
+ *
+ * @category FFmpeg
+ */
+export interface HevcTarget {
+
+  bitrate: number;
+  fps: number;
+  height: number;
+  idrInterval: number;
+  peakBitrate: number;
+  width: number;
+}
+
+/**
+ * Options describing one HEVC pipeline: a source decoded once and encoded to one or more {@link HevcTarget}s.
+ *
+ * @property hardwareDecoding    - Optional. If `false`, the pipeline decodes in software. Otherwise it decodes on hardware wherever the owning instance's resolved
+ *                                 configuration and the host's hardware decoder can take `inputCodec`, exactly as {@link VideoEncoderOptions.hardwareDecoding} resolves.
+ * @property hardwareTranscoding - Optional. If `false`, every target encodes in software with libx265. Otherwise every target encodes on the host's hardware HEVC encoder
+ *                                 wherever the owning instance's resolved hardware transcoding is on and the host advertises one (see
+ *                                 {@link FfmpegOptions.transcodingSupport}).
+ * @property inputCodec          - Codec of the source stream: `"av1"`, `"h264"`, or `"hevc"`, as {@link VideoEncoderOptions.inputCodec} takes it.
+ * @property inputFps            - Input (source) frames per second.
+ * @property targets             - The outputs to encode, one or more, in the order the pipeline's answer lists them.
+ *
+ * @see FfmpegOptions
+ * @see HevcPipeline
+ *
+ * @category FFmpeg
+ */
+export interface HevcPipelineOptions {
+
+  hardwareDecoding?: boolean;
+  hardwareTranscoding?: boolean;
+  inputCodec: string;
+  inputFps: number;
+  targets: readonly HevcTarget[];
+}
+
+/**
+ * The whole video side of one FFmpeg command line that decodes a source once and encodes it to one or more HEVC outputs, as {@link FfmpegOptions.hevcPipeline} answers
+ * it. The decode arguments go ahead of the input, the graph arguments after it, and each target's output arguments in its own output's block.
+ *
+ * @property decoderArgs         - The input-side decode arguments, empty when the pipeline decodes in software.
+ * @property graphArgs           - The hardware device setup the graph needs, if any, and one `-filter_complex` graph reading the first video stream of the first input.
+ * @property outputArgs          - One argument list per target, in the order of the targets: it maps the target's graph output and names its encoder with its rate,
+ *                                 keyframe, profile and timing arguments.
+ * @property retimed             - One answer per target, in the order of the targets: `true` when FFmpeg's `fps` filter re-times the target's frames onto an even grid
+ *                                 at its lower rate, and `false` when each frame keeps the time its source gave it.
+ *
+ * @see FfmpegOptions
+ * @see HevcPipelineOptions
+ *
+ * @category FFmpeg
+ */
+export interface HevcPipeline {
+
+  decoderArgs: string[];
+  graphArgs: string[];
+  outputArgs: string[][];
+  retimed: boolean[];
+}
+
+/**
+ * What the host's FFmpeg offers for transcoding to HEVC and Opus, as {@link FfmpegOptions.transcodingSupport} reports it.
+ *
+ * @property hevcHardwareEncoder - The hardware HEVC encoder an {@link FfmpegOptions.hevcPipeline} uses by default, or `null` when it encodes in software.
+ * @property hevcSoftwareEncoder - The software HEVC encoder, or `null` when the host's FFmpeg has none.
+ * @property opusEncoder         - Whether the host's FFmpeg has the libopus encoder.
+ *
+ * @see FfmpegOptions
+ *
+ * @category FFmpeg
+ */
+export interface TranscodingSupport {
+
+  hevcHardwareEncoder: Nullable<"hevc_qsv" | "hevc_videotoolbox">;
+  hevcSoftwareEncoder: Nullable<"libx265">;
+  opusEncoder: boolean;
+}
+
+/**
  * Every hardware-transcode context this module distinguishes, each with a source-pixel ceiling that can differ on a given host. Live streaming and HKSV recording
  * both transcode, but a host may admit one context to its hardware encoder and not the other (today: Raspberry Pi runs live transcoding on h264_v4l2m2m but falls
  * HKSV recording back to libx264). Consumed by `maxSourcePixels` and the `recordEncoder` software-fallback so both derive the same per-context hardware-capability
@@ -229,10 +353,9 @@ export type EncoderContext = "record" | "stream";
 
 // `VideoEncoderOptions` after `resolveEncoderOptions` has filled in defaults and clamped the hardware flags against the resolved class config. The resolver-guaranteed
 // fields are narrowed to `Required` so downstream handlers read `resolved.hardwareDecoding` / `resolved.hardwareTranscoding` / `resolved.smartQuality` as definite
-// booleans, `resolved.inputCodec` as a definite string, and `resolved.videoFilters` as a definite `readonly string[]`, never their optional forms. The type exists
-// purely to carry that guarantee through the dispatch chain - internal only, not part of the module's public export surface.
-type ResolvedVideoEncoderOptions =
-  VideoEncoderOptions & Required<Pick<VideoEncoderOptions, "hardwareDecoding" | "hardwareTranscoding" | "inputCodec" | "smartQuality" | "videoFilters">>;
+// booleans, `resolved.inputCodec` as a definite string, and `resolved.videoFilters` as a definite `readonly string[]`, never their optional forms, beside the
+// pipeline state's `crops`. The type exists purely to carry that guarantee through the dispatch chain - internal only, not part of the module's public export surface.
+type ResolvedVideoEncoderOptions = VideoEncoderOptions & PipelineStateView & Required<Pick<VideoEncoderOptions, "smartQuality">>;
 
 // Shared pre-computed state threaded from `streamEncoder`'s dispatcher into each per-platform handler. Private to the module because every field is an implementation
 // detail of the hardware-stream emission pipeline; exposing it publicly would leak internal wiring without adding caller-facing value. All rate-control strings are
@@ -247,18 +370,18 @@ interface HardwareStreamContext {
   maxrate: string;
 }
 
-// Pure derivations that every encoder path - software livestream, software record, and each per-platform hardware handler - uses identically. Centralizing them in
-// module-scope functions prevents bitrate / buffer / keyframe / output-size math from drifting across platforms and keeps each caller a one-line interpolation rather
-// than an inline arithmetic expression.
+// Pure derivations that every encoder path - software livestream, software record, each per-platform hardware handler, and each HEVC target - uses identically.
+// Centralizing them in module-scope functions prevents bitrate / buffer / keyframe / output-size math from drifting across platforms and keeps each caller a one-line
+// interpolation rather than an inline arithmetic expression.
 
 // `-g:v` value. HomeKit's idrInterval is expressed in seconds, so the GOP length in frames is (fps * idrInterval).
-function gopArg(options: VideoEncoderOptions): string {
+function gopArg(options: Pick<VideoEncoderOptions, "fps" | "idrInterval">): string {
 
   return (options.fps * options.idrInterval).toString();
 }
 
 // `-bufsize` value, in kbps. A rate-control buffer sized at twice the target bitrate is the convention we apply uniformly across encoders.
-function bufsizeArg(options: VideoEncoderOptions): string {
+function bufsizeArg(options: Pick<VideoEncoderOptions, "bitrate">): string {
 
   return (2 * options.bitrate).toString() + "k";
 }
@@ -269,9 +392,10 @@ function maxrateArg(options: VideoEncoderOptions): string {
   return (options.bitrate + (options.smartQuality ? HOMEKIT_STREAMING_HEADROOM : 0)).toString() + "k";
 }
 
-// `-b:v` value, in kbps. Emitted on the libx264 / macOS.Intel / raspbian / pre-FFmpeg-8.x fallback paths and on the smartQuality-off branches of every encoder that
-// has a quality-constrained mode. Extracted here so every `-b:v` emission across the class flows through a single formatter, matching the gop/bufsize/maxrate pattern.
-function bitrateArg(options: VideoEncoderOptions): string {
+// `-b:v` value, in kbps. Emitted on the libx264 / macOS.Intel / raspbian / pre-FFmpeg-8.x fallback paths, on the smartQuality-off branches of every encoder that
+// has a quality-constrained mode, and on every HEVC target, which formats its peak bitrate through it too. Extracted here so every `-b:v` emission across the class
+// flows through a single formatter, matching the gop/bufsize/maxrate pattern.
+function bitrateArg(options: Pick<VideoEncoderOptions, "bitrate">): string {
 
   return options.bitrate.toString() + "k";
 }
@@ -357,12 +481,24 @@ const QSV_DECODER_BY_CODEC = Object.freeze({
 } satisfies Record<SupportedDecodeCodec, string>);
 
 // A pipeline's resolved state as far as where its frames live: whether it actually decodes on hardware (the source's codec included), whether it encodes on hardware,
-// the source's codec, and the caller filters its chain carries, which on VideoToolbox decide whether that chain runs on the CPU. The decode-args builders, the
-// residency predicate, and the hardware-transfer and device-init helpers all read it. `Required<Pick<...>>` so every field this view exposes is definite at the type
-// level: every caller passes one the resolver produced, a `ResolvedVideoEncoderOptions` or the view `resolvePipelineState` returns, so the weaker optional view has no
-// caller behavior to represent. Defined as a dedicated type so those helpers can be called with either shape without casts - the typed counterpart to "pass only
-// what you read."
-type PipelineStateView = Required<Pick<VideoEncoderOptions, "hardwareDecoding" | "hardwareTranscoding" | "inputCodec" | "videoFilters">>;
+// the source's codec, the caller filters its chain carries, which on VideoToolbox decide whether that chain runs on the CPU, and whether its chain crops, which every
+// H.264 chain does whenever a crop is configured and the HEVC pipeline never does. The decode-args builders, the residency predicate, and the hardware-transfer and
+// device-init helpers all read it. `Required<Pick<...>>` so every field this view exposes is definite at the type level: every caller passes one the resolver
+// produced, a `ResolvedVideoEncoderOptions`, the view `resolvePipelineState` returns, or the HEVC pipeline's narrowing of that view, so the weaker optional view has
+// no caller behavior to represent. Defined as a dedicated type so those helpers can be called with any of these shapes without casts - the typed counterpart to
+// "pass only what you read."
+type PipelineStateView = Required<Pick<VideoEncoderOptions, "hardwareDecoding" | "hardwareTranscoding" | "inputCodec" | "videoFilters">> & { crops: boolean };
+
+// Every HEVC encoder a pipeline can name: the host's hardware encoder where `transcodingSupport` reports one in use, and libx265 everywhere else.
+type HevcEncoder = NonNullable<TranscodingSupport["hevcHardwareEncoder"]> | "libx265";
+
+// The GPU scaler that feeds each hardware HEVC encoder when its chain scales on the GPU. Typed against the hardware encoders, so a new one cannot be added to
+// `transcodingSupport` without naming its scaler here.
+const HEVC_GPU_SCALER = Object.freeze({
+
+  "hevc_qsv": "vpp_qsv",
+  "hevc_videotoolbox": "scale_vt"
+} satisfies Record<NonNullable<TranscodingSupport["hevcHardwareEncoder"]>, "scale_vt" | "vpp_qsv">);
 
 // The 8-bit pixel format this module fixes frames to wherever they cross between system memory and the GPU: the upload that creates a VideoToolbox frames context,
 // the Quick Sync scaler's output, and the download that brings Quick Sync frames back to system memory for caller-supplied filters. hwdownload can only emit its
@@ -801,13 +937,14 @@ export class FfmpegOptions {
 
   /**
    * Whether a pipeline's decoded frames live on the GPU. They stay there exactly when a hardware decoder feeds a hardware encode whose chain runs on the GPU from its
-   * first filter: no crop is configured and the chain scales on the GPU. The GPU is then the next consumer, so keeping the frames there spares a download and an upload
-   * per frame. Everywhere else the decoder hands frames over in system memory in the stream's own format - 8-bit and 10-bit alike - because a CPU-side filter or a
+   * first filter: the chain crops nothing and scales on the GPU. The GPU is then the next consumer, so keeping the frames there spares a download and an upload per
+   * frame. Everywhere else the decoder hands frames over in system memory in the stream's own format - 8-bit and 10-bit alike - because a CPU-side filter or a
    * software encoder is the next consumer and no download filter can name a format that fits every stream.
    *
-   * Crop is that CPU-side filter whenever it is configured. On a GPU frame FFmpeg's crop only records the region in the frame's metadata, which neither scale_vt nor
-   * vpp_qsv reads, so VideoToolbox would ignore the crop and Quick Sync would cut the cropped size from the frame's top-left corner rather than the configured offset.
-   * With the frames in system memory crop cuts the region itself, and the chain uploads the cropped frames to the GPU scaler exactly as it does for a software decode.
+   * Crop is that CPU-side filter whenever a chain crops, which every H.264 chain does when a crop is configured and the HEVC pipeline never does. On a GPU frame
+   * FFmpeg's crop only records the region in the frame's metadata, which neither scale_vt nor vpp_qsv reads, so VideoToolbox would ignore the crop and Quick Sync
+   * would cut the cropped size from the frame's top-left corner rather than the configured offset. With the frames in system memory crop cuts the region itself, and
+   * the chain uploads the cropped frames to the GPU scaler exactly as it does for a software decode.
    *
    * This one answer decides whether the decode args ask the decoder for GPU output (`-hwaccel_output_format`), whether the chain uploads, and whether the encode side
    * initializes a device for that upload, so the decode and encode sides of a pipeline cannot disagree about where its frames are.
@@ -817,7 +954,7 @@ export class FfmpegOptions {
    */
   #decodedFramesOnGpu(state: PipelineStateView): boolean {
 
-    return state.hardwareDecoding && state.hardwareTranscoding && !this.config.crop && this.#scalesOnGpu(state);
+    return state.hardwareDecoding && state.hardwareTranscoding && !state.crops && this.#scalesOnGpu(state);
   }
 
   /**
@@ -1044,6 +1181,43 @@ export class FfmpegOptions {
   }
 
   /**
+   * Returns the audio encoder arguments for Opus: libopus in its low-delay mode at 48 kHz, at the requested bitrate, channel count and packet time. Returns `[]` when
+   * the host's FFmpeg has no libopus, as `audioEncoder` does when the host has no AAC encoder, so a caller checks `transcodingSupport` first.
+   *
+   * @param options - The Opus encoder options to use.
+   * @returns Array of FFmpeg command-line arguments for Opus audio encoding, or `[]` when libopus is unavailable.
+   *
+   * @example
+   *
+   * ```ts
+   * const args = ffmpegOpts.opusEncoder({ bitrate: 32 });
+   * ```
+   */
+  public opusEncoder({ bitrate, channels = 1, packetTime = 20 }: OpusEncoderOptions): string[] {
+
+    if(!this.#codecSupport.hasEncoder("opus", "libopus")) {
+
+      return [];
+    }
+
+    // -codec:a libopus                 Use the libopus encoder.
+    // -application lowdelay            Low-delay mode, which gives up a little coding efficiency for the shortest algorithmic delay libopus offers.
+    // -frame_duration                  The duration of each Opus packet, in milliseconds.
+    // -b:a                             The audio bitrate, in kilobits per second.
+    // -ac                              The number of audio channels.
+    // -ar 48000                        Encode at 48 kHz, the rate Opus codes natively.
+    return [
+
+      "-codec:a", "libopus",
+      "-application", "lowdelay",
+      "-frame_duration", packetTime.toString(),
+      "-b:a", bitrate.toString() + "k",
+      "-ac", channels.toString(),
+      "-ar", "48000"
+    ];
+  }
+
+  /**
    * The fixed FFmpeg audio decoder used when decoding.
    */
   public readonly audioDecoder: string = "libfdk_aac";
@@ -1078,7 +1252,18 @@ export class FfmpegOptions {
    */
   public videoDecoder(options: Pick<VideoEncoderOptions, "hardwareDecoding" | "hardwareTranscoding" | "inputCodec" | "videoFilters"> = {}): string[] {
 
-    const state = this.#resolvePipelineState(options);
+    return this.#decoderArgs(this.#resolvePipelineState(options));
+  }
+
+  /**
+   * Build the decode args of a resolved pipeline. `videoDecoder` and `hevcPipeline` decode through here, each handing it the state its own pipeline resolved, so
+   * the decode side of every pipeline reads its residency from the same predicate its encode side does.
+   *
+   * @param state - The pipeline's resolved state.
+   * @returns Array of FFmpeg command-line arguments for video decoding, or an empty array when the pipeline decodes in software.
+   */
+  #decoderArgs(state: PipelineStateView): string[] {
+
     const codec = canonicalDecodeCodec(state.inputCodec);
 
     // Hardware decoding is an all-or-nothing gate for the pipeline. The resolver has already turned it off when the caller opted out, when configureHwAccel disabled it
@@ -1119,7 +1304,7 @@ export class FfmpegOptions {
   #macOSHardwareDecodeArgs(state: PipelineStateView): string[] {
 
     // -hwaccel videotoolbox           Select VideoToolbox for hardware-accelerated decoding on macOS.
-    // -hwaccel_output_format ...      Keep the decoded frames on the GPU, emitted only when the pipeline's encoder runs there too, no crop is configured, and its chain
+    // -hwaccel_output_format ...      Keep the decoded frames on the GPU, emitted only when the pipeline's encoder runs there too, its chain crops nothing, and the chain
     //                                 scales on the GPU, which also confines it to FFmpeg 8.x. Without it, the decoder hands frames over in system memory in the stream's
     //                                 own format.
     return [
@@ -1133,7 +1318,7 @@ export class FfmpegOptions {
    * Emit hardware-decode args for the Intel QSV path. The codec gate has already run in the pipeline resolver (see `hardwareDecodes`), so a source that reaches this
    * handler is one the silicon can decode.
    *
-   * @param codec - The canonicalized codec, already narrowed by `videoDecoder` to one of the supported decode codecs.
+   * @param codec - The canonicalized codec, already narrowed by `decoderArgs` to one of the supported decode codecs.
    * @param state - The pipeline's resolved state, which decides whether the decoder keeps its frames on the GPU.
    * @returns The QSV decoder args.
    */
@@ -1141,7 +1326,7 @@ export class FfmpegOptions {
 
     // -hwaccel qsv                    Select Quick Sync Video for hardware-accelerated decoding.
     // -hwaccel_output_format qsv      Keep frames on the GPU across the filter chain to avoid a needless download+upload round trip, emitted only when the pipeline's
-    //                                 encoder runs on the GPU too and no crop is configured. Without it, the decoder hands frames over in system memory in the stream's
+    //                                 encoder runs on the GPU too and its chain crops nothing. Without it, the decoder hands frames over in system memory in the stream's
     //                                 own format.
     // -codec:v <codec>_qsv            Select the specific QSV decoder for the requested codec. The `SupportedDecodeCodec` narrowing makes this lookup total at the
     //                                 type level, so no runtime fallback is required.
@@ -1479,18 +1664,19 @@ export class FfmpegOptions {
   }
 
   /**
-   * Resolve a pipeline's state against the class config. The one resolution every builder applies - the encoders through `resolveEncoderOptions` and the decoder
-   * through `videoDecoder` - so the decode and encode sides of a pipeline handed the same object always read the same state. Each hardware flag takes one formula:
+   * Resolve a pipeline's state against the class config. The one resolution every builder applies - the encoders through `resolveEncoderOptions`, the decoder
+   * through `videoDecoder`, and the HEVC pipeline through `hevcPipeline` - so the decode and encode sides of a pipeline handed the same object always read the same
+   * state. Each hardware flag takes one formula:
    *
    *   `resolved = (caller ?? classDefault) && clamp`
    *
    * and hardware decoding is further clamped by the codec gate (see `hardwareDecodes`) and by a refusal the instance has recorded (see `hardwareDecoderRefused`), so
-   * the resolved flag says whether the decoder actually runs on hardware for this source. The source's codec defaults to H.264, and the caller filters, which on
-   * VideoToolbox decide where the decoder hands its frames over, normalize to an empty array on omission.
+   * the resolved flag says whether the decoder actually runs on hardware for this source. The source's codec defaults to H.264, the caller filters, which on
+   * VideoToolbox decide where the decoder hands its frames over, normalize to an empty array on omission, and the chain crops whenever a crop is configured.
    *
    * @param options - The caller's hardware flags, source codec, and caller filters, any of which may be omitted.
-   * @returns The resolved view: each flag a definite boolean a caller can only ever have downgraded from the class config, never upgraded, a definite source codec, and
-   *          a definite filter list.
+   * @returns The resolved view: each flag a definite boolean a caller can only ever have downgraded from the class config, never upgraded, a definite source codec, a
+   *          definite filter list, and whether the chain crops.
    */
   #resolvePipelineState(options: Pick<VideoEncoderOptions, "hardwareDecoding" | "hardwareTranscoding" | "inputCodec" | "videoFilters">): PipelineStateView {
 
@@ -1498,6 +1684,7 @@ export class FfmpegOptions {
 
     return {
 
+      crops: Boolean(this.config.crop),
       hardwareDecoding: (options.hardwareDecoding ?? this.config.hardwareDecoding) && this.config.hardwareDecoding && !this.#hardwareDecoderRefused &&
         this.#hardwareDecodes(inputCodec),
       hardwareTranscoding: (options.hardwareTranscoding ?? this.config.hardwareTranscoding) && this.config.hardwareTranscoding,
@@ -1653,6 +1840,217 @@ export class FfmpegOptions {
     }
 
     return args;
+  }
+
+  /**
+   * Returns the whole video side of one FFmpeg command line that decodes a source once and encodes it to one or more HEVC targets.
+   *
+   * Where the decoded frames live, the hardware device setup and the split are each one decision per input, so one call makes them for every target together. Every
+   * target encodes the same way: on the host's hardware HEVC encoder wherever `transcodingSupport` reports one and the caller has not turned hardware transcoding off,
+   * and with libx265 everywhere else. The hardware flags resolve exactly as `videoDecoder` and the H.264 encoders resolve them, so a caller can only turn hardware off,
+   * and a refusal the instance has recorded (see `hardwareDecoderRefused`) decodes in software. HEVC availability never writes to the instance's configuration, which
+   * keeps describing H.264.
+   *
+   * The frames stay on the GPU only when the decode and every encode run there and the chain scales there. Otherwise the decoder hands them over in system memory, and
+   * hardware encodes share one upload ahead of the split. The pipeline applies no crop: a copied output beside it cannot be cropped, and every output of one camera
+   * shows the same picture, so the instance's crop plays no part in where the frames live. Each target scales by the fit rule `fitFilter` states, and the pipeline
+   * never raises a frame rate: a target above the input's rate is encoded at the input's, and a target below it goes through FFmpeg's `fps` filter, which re-times the
+   * frames it keeps onto an even grid, holds the target's rate when a camera lowers its own, and repeats a frame when the next comes late. Every encoded frame keeps the
+   * time the filter graph gave it, and every target is 8-bit Main with no reordered frames, whatever the source's bit depth.
+   *
+   * @param options - The pipeline's description: its hardware flags, the source's codec and frame rate, and its targets.
+   * @returns The decode args, the graph args, one output argument list per target, and whether the `fps` filter re-times each target's frames.
+   *
+   * @example
+   *
+   * ```ts
+   * // A camera's stream decoded once into a full-rate output and a smaller half-rate one, each written to its own pipe.
+   * const pipeline = ffmpegOpts.hevcPipeline({
+   *
+   *   inputCodec: "h264",
+   *   inputFps: 30,
+   *   targets: [
+   *
+   *     { bitrate: 2000, fps: 30, height: 1080, idrInterval: 4, peakBitrate: 3000, width: 1920 },
+   *     { bitrate: 500, fps: 15, height: 360, idrInterval: 4, peakBitrate: 750, width: 640 }
+   *   ]
+   * });
+   *
+   * const args = [ ...pipeline.decoderArgs, "-f", "mp4", "-i", "pipe:0", ...pipeline.graphArgs, ...(pipeline.outputArgs[0] ?? []), "-f", "mp4", "pipe:1",
+   *   ...(pipeline.outputArgs[1] ?? []), "-f", "mp4", "pipe:3" ];
+   * ```
+   */
+  public hevcPipeline(options: HevcPipelineOptions): HevcPipeline {
+
+    const resolved = this.#resolvePipelineState(options);
+    const hardwareEncoder = resolved.hardwareTranscoding ? this.#hevcHardwareEncoder : null;
+
+    // The pipeline's own state. It encodes on hardware only where the host has a hardware HEVC encoder, and it crops nothing, so the residency predicate and every helper
+    // that reads it answer for this pipeline rather than for an H.264 chain over the same instance.
+    const state: PipelineStateView = { ...resolved, crops: false, hardwareTranscoding: hardwareEncoder !== null };
+    const encoder = hardwareEncoder ?? "libx265";
+
+    // A hardware encode whose chain scales on the GPU takes that encoder's GPU scaler, and every other chain scales in software. A target below the input's rate is
+    // re-timed by the fps filter, and every other target keeps its frames' own times at the input's rate.
+    const scaler = ((hardwareEncoder !== null) && this.#scalesOnGpu(state)) ? HEVC_GPU_SCALER[hardwareEncoder] : "scale";
+    const plans = options.targets.map((target) => ({ retimed: target.fps < options.inputFps, target }));
+    const label = (index: number): string => "[hevc" + index.toString() + "]";
+
+    // Each target's own chain:
+    //
+    // fps=                              Lower a target below the input's rate to its own, ahead of its scaler so the scaler handles only the frames the target keeps.
+    // scale=, scale_vt=, vpp_qsv=       Fit the video inside the target's width and height, keeping its aspect ratio, never larger than the source, at even dimensions.
+    const chains = plans.map(({ retimed, target }) => [
+
+      ...(retimed ? ["fps=" + target.fps.toString()] : []),
+      fitScaler({ height: target.height, scaler, width: target.width })
+    ]);
+
+    // The graph reads the first video stream of the first input. Ahead of the targets' chains sit the one upload, when frames reach a hardware encode from system
+    // memory, and the split, which hands every target the same decoded frames so the source is decoded once. One target is the same graph without the split.
+    const lead = this.#getHardwareTransferFilters(state);
+    const graph = (plans.length > 1) ?
+      [
+
+        "[0:v:0]" + [ ...lead, "split=" + plans.length.toString() ].join(", ") + plans.map((_, index) => "[split" + index.toString() + "]").join(""),
+        ...chains.map((chain, index) => "[split" + index.toString() + "]" + chain.join(", ") + label(index))
+      ].join("; ") :
+      "[0:v:0]" + [ ...lead, ...chains.flat() ].join(", ") + label(0);
+
+    // Every target's output arguments end alike:
+    //
+    // -tag:v hvc1                       Mark the output's HEVC sample entry hvc1, the form Apple's players require. FFmpeg's own default for HEVC in MP4 is hev1.
+    // -fps_mode passthrough             Hand the encoder every frame the filter graph makes, stating the sync mode outright rather than leaving it to the default
+    //                                   FFmpeg picks by muxer.
+    // -enc_time_base:v filter           Encode in the filter graph's time base, so each frame keeps the time the graph gave it and a target at the input's rate keeps
+    //                                   the input's timescale. Without it FFmpeg encodes on the grid of the rate it guesses for the input, rounding each frame's time
+    //                                   onto it, which moves the frames of a camera whose frame times are uneven, and under the sync mode FFmpeg picks by default it
+    //                                   also drops a frame whose rounded time meets its neighbor's.
+    return {
+
+      decoderArgs: this.#decoderArgs(state),
+      graphArgs: [ ...this.#getHardwareDeviceInit(state), "-filter_complex", graph ],
+      outputArgs: plans.map(({ retimed, target }, index) => [
+
+        "-map", label(index),
+        ...this.#hevcEncoderArgs(encoder, target, retimed ? target.fps : options.inputFps),
+        "-tag:v", "hvc1",
+        "-fps_mode", "passthrough",
+        "-enc_time_base:v", "filter"
+      ]),
+      retimed: plans.map(({ retimed }) => retimed)
+    };
+  }
+
+  /**
+   * Emit the encode args of one HEVC target on its pipeline's encoder. Every arm encodes 8-bit Main with no reordered frames, aims at the target's bitrate and holds
+   * its peak bitrate as the ceiling, and places a keyframe every `idrInterval` seconds on a fixed interval and never at a scene cut.
+   *
+   * @param encoder - The pipeline's HEVC encoder.
+   * @param target  - The target to encode.
+   * @param fps     - The rate the target encodes at, which the pipeline never sets above the input's.
+   * @returns The target's encoder args.
+   */
+  #hevcEncoderArgs(encoder: HevcEncoder, target: HevcTarget, fps: number): string[] {
+
+    const gop = gopArg({ fps, idrInterval: target.idrInterval });
+
+    // Every arm controls its rate alike:
+    //
+    // -b:v                              The bitrate the encoder aims at.
+    // -maxrate                          The peak bitrate, which the encoder holds as its ceiling.
+    // -bufsize                          The rate-control buffer, sized at twice the target bitrate as it is for every other encoder here.
+    const rateControl = [ "-b:v", bitrateArg(target), "-maxrate", bitrateArg({ bitrate: target.peakBitrate }), "-bufsize", bufsizeArg(target) ];
+
+    switch(encoder) {
+
+      case "hevc_qsv":
+
+        // -codec:v hevc_qsv               Use the Intel Quick Sync Video HEVC encoder.
+        // -profile:v main                 Encode 8-bit Main. The Quick Sync scaler ahead of it hands its frames on in the 8-bit transfer format.
+        // -bf 0                           Disable B-frames, so no frame is reordered.
+        // -noautoscale                    Don't attempt to scale the video stream automatically.
+        // -g:v                            A keyframe every idrInterval seconds, as the frames per second * the interval in between keyframes.
+        // -adaptive_i 0                   Keep Quick Sync from inserting keyframes of its own, so they fall on the interval alone and never at a scene cut.
+        return [ "-codec:v", "hevc_qsv", "-profile:v", "main", "-bf", "0", "-noautoscale", "-g:v", gop, "-adaptive_i", "0", ...rateControl ];
+
+      case "hevc_videotoolbox":
+
+        // -codec:v hevc_videotoolbox      Use the VideoToolbox HEVC encoder on macOS.
+        // -allow_sw 1                     Let VideoToolbox fall back to its own software encoder where the hardware has no HEVC encoder.
+        // -realtime 1                     Ask VideoToolbox to encode at least as fast as the frames arrive.
+        // -profile:v main                 Encode 8-bit Main. VideoToolbox converts the frames of a 10-bit source itself.
+        // -bf 0                           Disable B-frames, so no frame is reordered.
+        // -noautoscale                    Don't attempt to scale the video stream automatically.
+        // -g:v                            A keyframe every idrInterval seconds, as the frames per second * the interval in between keyframes. VideoToolbox places none
+        //                                 at a scene cut.
+        return [ "-codec:v", "hevc_videotoolbox", "-allow_sw", "1", "-realtime", "1", "-profile:v", "main", "-bf", "0", "-noautoscale", "-g:v", gop, ...rateControl ];
+
+      case "libx265":
+
+        // -codec:v libx265                Use the libx265 software HEVC encoder.
+        // -preset superfast               A preset fast enough for a software encode of several targets to keep pace with a live camera, keeping more of x265's coding
+        //                                 tools than ultrafast does.
+        // -profile:v main                 Encode 8-bit Main.
+        // -pix_fmt yuv420p                Encode 8-bit 4:2:0. libx265 refuses Main on a 10-bit source, so a 10-bit source becomes 8-bit here, the conversion folded into
+        //                                 the target's scaler.
+        // -bf 0                           Disable B-frames, so no frame is reordered.
+        // -noautoscale                    Don't attempt to scale the video stream automatically.
+        // -g:v                            A keyframe every idrInterval seconds, as the frames per second * the interval in between keyframes.
+        // -keyint_min                     Hold the shortest distance between keyframes to the same interval, so they fall on it alone.
+        // -x265-params ...                Keep libx265 quiet below errors, make every keyframe an IDR frame rather than an open-GOP one, place no keyframe at a scene
+        //                                 cut, and state the rate the target encodes at. FFmpeg hands an encoder the rate it guesses for the input, and libx265 spends
+        //                                 its bitrate by the rate it is told, so the stated rate holds the bitrate whatever FFmpeg guesses.
+        return [ "-codec:v", "libx265", "-preset", "superfast", "-profile:v", "main", "-pix_fmt", "yuv420p", "-bf", "0", "-noautoscale", "-g:v", gop, "-keyint_min", gop,
+          "-x265-params", "log-level=error:open-gop=0:scenecut=0:fps=" + fps.toString(), ...rateControl ];
+    }
+  }
+
+  /**
+   * What the host's FFmpeg offers for transcoding a camera's stream to HEVC and Opus: the hardware HEVC encoder `hevcPipeline` uses by default, the software HEVC
+   * encoder, and whether libopus is there. The hardware encoder is named only where the pipeline would use it by default: this instance's resolved hardware
+   * transcoding is on and the host's FFmpeg advertises the encoder, `hevc_videotoolbox` on a Mac and `hevc_qsv` on a Quick Sync host. A Raspberry Pi names none. On a
+   * Quick Sync host that resolved state already rests on the Quick Sync runtime passing the codec probe's test run.
+   *
+   * The report reads what the host's FFmpeg advertises and runs no test encode of its own, as nothing does for the H.264 hardware encoders, so an advertised encoder is
+   * not proof that this chip can encode with it. A process whose encoder cannot start fails at once through the ending rule, and the plugin chooses what to do next. The
+   * Quick Sync and Intel Mac arms are untested on real hardware: their argument vectors are tested, and an Intel Mac's vector has run on Apple silicon. A Quick Sync
+   * encoder takes its rate from FFmpeg's reading of the input and has no setting of its own, so its bitrate follows that reading.
+   */
+  public get transcodingSupport(): TranscodingSupport {
+
+    return {
+
+      hevcHardwareEncoder: this.#hevcHardwareEncoder,
+      hevcSoftwareEncoder: this.#codecSupport.hasEncoder("hevc", "libx265") ? "libx265" : null,
+      opusEncoder: this.#codecSupport.hasEncoder("opus", "libopus")
+    };
+  }
+
+  // The hardware HEVC encoder this instance encodes on by default, or null where it encodes in software. `transcodingSupport` reports it and `hevcPipeline` encodes
+  // with it, so the report and the pipeline cannot disagree about which encoder a pipeline uses.
+  get #hevcHardwareEncoder(): TranscodingSupport["hevcHardwareEncoder"] {
+
+    if(!this.config.hardwareTranscoding) {
+
+      return null;
+    }
+
+    switch(this.#codecSupport.hostSystem) {
+
+      case "macOS.Apple":
+      case "macOS.Intel":
+
+        return this.#codecSupport.hasEncoder("hevc", "hevc_videotoolbox") ? "hevc_videotoolbox" : null;
+
+      case "raspbian":
+
+        return null;
+
+      default:
+
+        return this.#codecSupport.hasEncoder("hevc", "hevc_qsv") ? "hevc_qsv" : null;
+    }
   }
 
   /**

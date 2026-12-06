@@ -10,7 +10,7 @@
  * when an FFmpeg binary is discoverable on PATH. See `integration.helpers.ts` for the full gate semantics.
  */
 import { AudioRecordingCodecType, H264Level, H264Profile } from "./hap-enums.ts";
-import type { FfmpegOptionsConfig, VideoEncoderOptions } from "./options.ts";
+import type { FfmpegOptionsConfig, HevcPipelineOptions, HevcTarget, VideoEncoderOptions } from "./options.ts";
 import { after, before, describe, test } from "node:test";
 import { capturingLog, linesAt, makeScratchRoot, silentLog } from "../testing/index.ts";
 import type { CodecsInit } from "./codecs.helpers.ts";
@@ -85,6 +85,33 @@ const RASPBIAN_CODECS: CodecsInit = {
   hostSystem: "raspbian"
 };
 
+// Each platform preset with the HEVC and Opus encoders its host advertises beside its H.264 encoder: libx265 and libopus everywhere, and the platform's hardware HEVC
+// encoder where it has one. Each spread keeps the preset's own H.264 list, since configureHwAccel resolves hardware transcoding against it, and an `encoders` override
+// without it would turn hardware transcoding off.
+const VIDEOTOOLBOX_HEVC_CODECS: CodecsInit = {
+
+  ...VIDEOTOOLBOX_CODECS,
+  encoders: { ...VIDEOTOOLBOX_CODECS.encoders, hevc: [ "hevc_videotoolbox", "libx265" ], opus: ["libopus"] }
+};
+
+const QSV_HEVC_CODECS: CodecsInit = {
+
+  ...QSV_CODECS,
+  encoders: { ...QSV_CODECS.encoders, hevc: [ "hevc_qsv", "libx265" ], opus: ["libopus"] }
+};
+
+const RASPBIAN_HEVC_CODECS: CodecsInit = {
+
+  ...RASPBIAN_CODECS,
+  encoders: { ...RASPBIAN_CODECS.encoders, hevc: ["libx265"], opus: ["libopus"] }
+};
+
+const GENERIC_HEVC_CODECS: CodecsInit = {
+
+  encoders: { hevc: ["libx265"], opus: ["libopus"] },
+  hostSystem: "generic"
+};
+
 // Hardware-mode presets. Named combinations of the two plugin-level flags (`hardwareDecoding`, `hardwareTranscoding`) that the tests branch on. Software-only
 // mode is the default - `makeOptions(codecs)` with no second arg produces it - so it needs no preset. Tests use these three named presets instead of repeating
 // hardwareDecoding/hardwareTranscoding booleans per call site.
@@ -117,6 +144,12 @@ const SCALE_1080P = "scale=w=min(iw\\,1920):h=min(ih\\,1080):force_original_aspe
 const GPU_FIT_1080P = "w=2*trunc(min(2*round(min(ih\\,1080)*iw/ih/2)\\,min(iw\\,1920))/2):h=2*trunc(min(2*round(min(iw\\,1920)*ih/iw/2)\\,min(ih\\,1080))/2)";
 const SCALE_VT_1080P = "scale_vt=" + GPU_FIT_1080P;
 const VPP_QSV_1080P = "vpp_qsv=format=nv12:" + GPU_FIT_1080P;
+
+// The same scalers for a 640x360 request, which the HEVC pipeline rows give their smaller target.
+const SCALE_360P = "scale=w=min(iw\\,640):h=min(ih\\,360):force_original_aspect_ratio=decrease:force_divisible_by=2:in_range=auto:out_range=auto";
+const GPU_FIT_360P = "w=2*trunc(min(2*round(min(ih\\,360)*iw/ih/2)\\,min(iw\\,640))/2):h=2*trunc(min(2*round(min(iw\\,640)*ih/iw/2)\\,min(ih\\,360))/2)";
+const SCALE_VT_360P = "scale_vt=" + GPU_FIT_360P;
+const VPP_QSV_360P = "vpp_qsv=format=nv12:" + GPU_FIT_360P;
 
 // Assert an ordered `-key value` pair is present in the args array. FFmpeg option parsing is strictly positional, so the key and value must appear adjacently.
 function assertHasArg(args: readonly string[], key: string, value?: string): void {
@@ -2459,6 +2492,322 @@ describe("FfmpegOptions - post-construction config observability sweep", () => {
   }
 });
 
+describe("FfmpegOptions - opusEncoder", () => {
+
+  test("libopus in low-delay mode at 48 kHz, with the default channel count and packet time", () => {
+
+    const { options } = makeOptions(GENERIC_HEVC_CODECS);
+
+    assert.deepEqual(options.opusEncoder({ bitrate: 32 }), [ "-codec:a", "libopus", "-application", "lowdelay", "-frame_duration", "20", "-b:a", "32k", "-ac", "1", "-ar",
+      "48000" ]);
+  });
+
+  test("the channel count and packet time follow the options", () => {
+
+    const { options } = makeOptions(GENERIC_HEVC_CODECS);
+
+    assert.deepEqual(options.opusEncoder({ bitrate: 64, channels: 2, packetTime: 10 }), [ "-codec:a", "libopus", "-application", "lowdelay", "-frame_duration", "10",
+      "-b:a", "64k", "-ac", "2", "-ar", "48000" ]);
+  });
+
+  test("a host without libopus answers an empty array", () => {
+
+    const { options } = makeOptions({ encoders: { hevc: ["libx265"] }, hostSystem: "generic" });
+
+    assert.deepEqual(options.opusEncoder({ bitrate: 32 }), []);
+  });
+});
+
+describe("FfmpegOptions - hevcPipeline (golden)", () => {
+
+  // Whole answers for each arm, written out literally as the H.264 snapshots are. The targets are a full-size target at the input's rate and a smaller one at half of
+  // it, so every multi-target row shows the split, a chain that keeps its frames' times and a chain the fps filter re-times.
+  const FULL: HevcTarget = { bitrate: 2000, fps: 30, height: 1080, idrInterval: 4, peakBitrate: 3000, width: 1920 };
+  const HALF: HevcTarget = { bitrate: 500, fps: 15, height: 360, idrInterval: 4, peakBitrate: 750, width: 640 };
+  const PIPELINE: HevcPipelineOptions = { inputCodec: "hevc", inputFps: 30, targets: [ FULL, HALF ] };
+
+  // Each arm's encoder arguments for each target, its keyframe interval counted in frames at the rate the target encodes at.
+  const VIDEOTOOLBOX_FULL = [ "-codec:v", "hevc_videotoolbox", "-allow_sw", "1", "-realtime", "1", "-profile:v", "main", "-bf", "0", "-noautoscale", "-g:v", "120",
+    "-b:v", "2000k", "-maxrate", "3000k", "-bufsize", "4000k" ];
+  const VIDEOTOOLBOX_HALF = [ "-codec:v", "hevc_videotoolbox", "-allow_sw", "1", "-realtime", "1", "-profile:v", "main", "-bf", "0", "-noautoscale", "-g:v", "60",
+    "-b:v", "500k", "-maxrate", "750k", "-bufsize", "1000k" ];
+  const QSV_FULL = [ "-codec:v", "hevc_qsv", "-profile:v", "main", "-bf", "0", "-noautoscale", "-g:v", "120", "-adaptive_i", "0", "-b:v", "2000k", "-maxrate", "3000k",
+    "-bufsize", "4000k" ];
+  const QSV_HALF = [ "-codec:v", "hevc_qsv", "-profile:v", "main", "-bf", "0", "-noautoscale", "-g:v", "60", "-adaptive_i", "0", "-b:v", "500k", "-maxrate", "750k",
+    "-bufsize", "1000k" ];
+  const X265_FULL = [ "-codec:v", "libx265", "-preset", "superfast", "-profile:v", "main", "-pix_fmt", "yuv420p", "-bf", "0", "-noautoscale", "-g:v", "120",
+    "-keyint_min", "120", "-x265-params", "log-level=error:open-gop=0:scenecut=0:fps=30", "-b:v", "2000k", "-maxrate", "3000k", "-bufsize", "4000k" ];
+  const X265_HALF = [ "-codec:v", "libx265", "-preset", "superfast", "-profile:v", "main", "-pix_fmt", "yuv420p", "-bf", "0", "-noautoscale", "-g:v", "60",
+    "-keyint_min", "60", "-x265-params", "log-level=error:open-gop=0:scenecut=0:fps=15", "-b:v", "500k", "-maxrate", "750k", "-bufsize", "1000k" ];
+
+  // Every encoded target's output arguments end with its sample-entry tag and the timing arguments, on every arm.
+  const TAIL = [ "-tag:v", "hvc1", "-fps_mode", "passthrough", "-enc_time_base:v", "filter" ];
+
+  // The answers more than one row expects: VideoToolbox from frames kept on the GPU, VideoToolbox from a software decode, and libx265 from a software decode.
+  const VIDEOTOOLBOX_ON_GPU = {
+
+    decoderArgs: [ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" ],
+    graphArgs: [ "-filter_complex", "[0:v:0]split=2[split0][split1]; [split0]" + SCALE_VT_1080P + "[hevc0]; [split1]fps=15, " + SCALE_VT_360P + "[hevc1]" ],
+    outputArgs: [ [ "-map", "[hevc0]", ...VIDEOTOOLBOX_FULL, ...TAIL ], [ "-map", "[hevc1]", ...VIDEOTOOLBOX_HALF, ...TAIL ] ],
+    retimed: [ false, true ]
+  };
+
+  const VIDEOTOOLBOX_FROM_SOFTWARE_DECODE = {
+
+    decoderArgs: [],
+    graphArgs: [ "-init_hw_device", "videotoolbox=hw", "-filter_hw_device", "hw", "-filter_complex", "[0:v:0]format=nv12, hwupload, split=2[split0][split1]; [split0]" +
+      SCALE_VT_1080P + "[hevc0]; [split1]fps=15, " + SCALE_VT_360P + "[hevc1]" ],
+    outputArgs: [ [ "-map", "[hevc0]", ...VIDEOTOOLBOX_FULL, ...TAIL ], [ "-map", "[hevc1]", ...VIDEOTOOLBOX_HALF, ...TAIL ] ],
+    retimed: [ false, true ]
+  };
+
+  const X265_FROM_SOFTWARE_DECODE = {
+
+    decoderArgs: [],
+    graphArgs: [ "-filter_complex", "[0:v:0]split=2[split0][split1]; [split0]" + SCALE_1080P + "[hevc0]; [split1]fps=15, " + SCALE_360P + "[hevc1]" ],
+    outputArgs: [ [ "-map", "[hevc0]", ...X265_FULL, ...TAIL ], [ "-map", "[hevc1]", ...X265_HALF, ...TAIL ] ],
+    retimed: [ false, true ]
+  };
+
+  test("VideoToolbox on FFmpeg 8 with the frames on the GPU from its decoder through the split and scale_vt to hevc_videotoolbox", () => {
+
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline(PIPELINE), VIDEOTOOLBOX_ON_GPU);
+  });
+
+  test("Apple silicon on FFmpeg 8 with a software decode uploads once ahead of the split for every hardware encode", () => {
+
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline({ ...PIPELINE, hardwareDecoding: false }), VIDEOTOOLBOX_FROM_SOFTWARE_DECODE);
+  });
+
+  test("Apple silicon on FFmpeg 8 with a hardware decode and a software encode hands libx265 its frames in system memory", () => {
+
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline({ ...PIPELINE, hardwareTranscoding: false }), { ...X265_FROM_SOFTWARE_DECODE, decoderArgs: [ "-hwaccel", "videotoolbox" ] });
+  });
+
+  test("an Intel Mac takes the same VideoToolbox answer as Apple silicon", () => {
+
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0", hostSystem: "macOS.Intel" }, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline(PIPELINE), VIDEOTOOLBOX_ON_GPU);
+  });
+
+  test("Quick Sync keeps the frames on the GPU from the Quick Sync decoder through the split and vpp_qsv to hevc_qsv", () => {
+
+    const { options } = makeOptions(QSV_HEVC_CODECS, HW_TRANSCODE);
+
+    assert.deepEqual(options.hevcPipeline(PIPELINE), {
+
+      decoderArgs: [ "-hwaccel", "qsv", "-hwaccel_output_format", "qsv", "-codec:v", "hevc_qsv" ],
+      graphArgs: [ "-filter_complex", "[0:v:0]split=2[split0][split1]; [split0]" + VPP_QSV_1080P + "[hevc0]; [split1]fps=15, " + VPP_QSV_360P + "[hevc1]" ],
+      outputArgs: [ [ "-map", "[hevc0]", ...QSV_FULL, ...TAIL ], [ "-map", "[hevc1]", ...QSV_HALF, ...TAIL ] ],
+      retimed: [ false, true ]
+    });
+  });
+
+  test("Quick Sync with a software decode uploads once ahead of the split for every hardware encode", () => {
+
+    const { options } = makeOptions(QSV_HEVC_CODECS, HW_TRANSCODE);
+
+    assert.deepEqual(options.hevcPipeline({ ...PIPELINE, hardwareDecoding: false }), {
+
+      decoderArgs: [],
+      graphArgs: [ "-init_hw_device", "qsv=hw", "-filter_hw_device", "hw", "-filter_complex", "[0:v:0]hwupload, split=2[split0][split1]; [split0]" + VPP_QSV_1080P +
+        "[hevc0]; [split1]fps=15, " + VPP_QSV_360P + "[hevc1]" ],
+      outputArgs: [ [ "-map", "[hevc0]", ...QSV_FULL, ...TAIL ], [ "-map", "[hevc1]", ...QSV_HALF, ...TAIL ] ],
+      retimed: [ false, true ]
+    });
+  });
+
+  test("a Raspberry Pi has no hardware HEVC encoder, so it encodes with libx265 from a software decode", () => {
+
+    const { options } = makeOptions(RASPBIAN_HEVC_CODECS, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline(PIPELINE), X265_FROM_SOFTWARE_DECODE);
+  });
+
+  test("a generic host without Quick Sync encodes with libx265 from a software decode", () => {
+
+    const { options } = makeOptions(GENERIC_HEVC_CODECS, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline(PIPELINE), X265_FROM_SOFTWARE_DECODE);
+  });
+
+  test("a caller that turns hardware off on Apple silicon gets a software decode and libx265", () => {
+
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline({ ...PIPELINE, hardwareDecoding: false, hardwareTranscoding: false }), X265_FROM_SOFTWARE_DECODE);
+  });
+
+  test("a hardware decoder refusal the instance has recorded decodes in software and uploads for the hardware encodes", () => {
+
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+
+    options.markHardwareDecoderRefusal();
+
+    assert.deepEqual(options.hevcPipeline(PIPELINE), VIDEOTOOLBOX_FROM_SOFTWARE_DECODE);
+  });
+
+  test("a configured crop leaves the pipeline's answer exactly as it is without one, frames on the GPU included", () => {
+
+    // The H.264 decoder of the cropped instance hands its frames over in system memory, which shows the crop is live on that instance, while the HEVC pipeline
+    // applies no crop and so keeps its frames on the GPU.
+    const codecs = { ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" };
+    const { options: cropped } = makeOptions(codecs, { ...HW_FULL, crop: { height: 0.5, width: 0.5, x: 0.25, y: 0.25 } });
+    const { options: uncropped } = makeOptions(codecs, HW_FULL);
+
+    assert.deepEqual(cropped.videoDecoder({ inputCodec: "hevc" }), [ "-hwaccel", "videotoolbox" ]);
+    assert.deepEqual(cropped.hevcPipeline(PIPELINE), uncropped.hevcPipeline(PIPELINE));
+    assert.deepEqual(cropped.hevcPipeline(PIPELINE), VIDEOTOOLBOX_ON_GPU);
+  });
+
+  test("one target is the same graph without a split, from frames on the GPU and from a software decode", () => {
+
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline({ ...PIPELINE, targets: [FULL] }), {
+
+      decoderArgs: [ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" ],
+      graphArgs: [ "-filter_complex", "[0:v:0]" + SCALE_VT_1080P + "[hevc0]" ],
+      outputArgs: [[ "-map", "[hevc0]", ...VIDEOTOOLBOX_FULL, ...TAIL ]],
+      retimed: [false]
+    });
+
+    assert.deepEqual(options.hevcPipeline({ ...PIPELINE, hardwareDecoding: false, targets: [FULL] }), {
+
+      decoderArgs: [],
+      graphArgs: [ "-init_hw_device", "videotoolbox=hw", "-filter_hw_device", "hw", "-filter_complex", "[0:v:0]format=nv12, hwupload, " + SCALE_VT_1080P + "[hevc0]" ],
+      outputArgs: [[ "-map", "[hevc0]", ...VIDEOTOOLBOX_FULL, ...TAIL ]],
+      retimed: [false]
+    });
+  });
+
+  test("a target above the input's rate carries no rate filter and encodes at the input's rate", () => {
+
+    // The target above the input's rate encodes at the input's, so its keyframe interval in frames is the full target's.
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline({ ...PIPELINE, targets: [{ ...FULL, fps: 60 }] }), {
+
+      decoderArgs: [ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" ],
+      graphArgs: [ "-filter_complex", "[0:v:0]" + SCALE_VT_1080P + "[hevc0]" ],
+      outputArgs: [[ "-map", "[hevc0]", ...VIDEOTOOLBOX_FULL, ...TAIL ]],
+      retimed: [false]
+    });
+  });
+
+  test("targets below the input's rate, at a rate that divides it and at one that does not, each go through the fps filter", () => {
+
+    const { options } = makeOptions({ ...VIDEOTOOLBOX_HEVC_CODECS, ffmpegVersion: "8.0" }, HW_FULL);
+
+    assert.deepEqual(options.hevcPipeline({ ...PIPELINE, targets: [ HALF, { ...HALF, fps: 20 } ] }), {
+
+      decoderArgs: [ "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld" ],
+      graphArgs: [ "-filter_complex", "[0:v:0]split=2[split0][split1]; [split0]fps=15, " + SCALE_VT_360P + "[hevc0]; [split1]fps=20, " + SCALE_VT_360P + "[hevc1]" ],
+      outputArgs: [
+        [ "-map", "[hevc0]", ...VIDEOTOOLBOX_HALF, ...TAIL ],
+        [ "-map", "[hevc1]", "-codec:v", "hevc_videotoolbox", "-allow_sw", "1", "-realtime", "1", "-profile:v", "main", "-bf", "0", "-noautoscale", "-g:v", "80", "-b:v",
+          "500k", "-maxrate", "750k", "-bufsize", "1000k", ...TAIL ]
+      ],
+      retimed: [ true, true ]
+    });
+  });
+
+  test("the libx265 arm states the rate each target encodes at, the input's for a same-rate target and the fps filter's for a reduced one", () => {
+
+    // The first target asks for more than the input's rate, so it encodes at the input's, and the second goes through the fps filter at its own.
+    const { options } = makeOptions(GENERIC_HEVC_CODECS, HW_FULL);
+    const { outputArgs } = options.hevcPipeline({ inputCodec: "h264", inputFps: 25, targets: [ { ...FULL, fps: 30 }, HALF ] });
+
+    assert.deepEqual(outputArgs.map((args) => args[args.indexOf("-x265-params") + 1]),
+      [ "log-level=error:open-gop=0:scenecut=0:fps=25", "log-level=error:open-gop=0:scenecut=0:fps=15" ]);
+  });
+});
+
+describe("FfmpegOptions - transcodingSupport", () => {
+
+  const cases: { codecs: CodecsInit; expected: { hevcHardwareEncoder: string | null; hevcSoftwareEncoder: string | null; opusEncoder: boolean }; flags: MakeOptionsFlags;
+    name: string; }[] = [
+
+    { codecs: VIDEOTOOLBOX_HEVC_CODECS, expected: { hevcHardwareEncoder: "hevc_videotoolbox", hevcSoftwareEncoder: "libx265", opusEncoder: true }, flags: HW_FULL,
+      name: "Apple silicon" },
+    { codecs: { ...VIDEOTOOLBOX_HEVC_CODECS, hostSystem: "macOS.Intel" },
+      expected: { hevcHardwareEncoder: "hevc_videotoolbox", hevcSoftwareEncoder: "libx265", opusEncoder: true }, flags: HW_FULL, name: "an Intel Mac" },
+    { codecs: { ...VIDEOTOOLBOX_CODECS, encoders: { ...VIDEOTOOLBOX_CODECS.encoders, hevc: ["libx265"], opus: ["libopus"] } },
+      expected: { hevcHardwareEncoder: null, hevcSoftwareEncoder: "libx265", opusEncoder: true }, flags: HW_FULL, name: "a Mac whose FFmpeg has no hevc_videotoolbox" },
+    { codecs: QSV_HEVC_CODECS, expected: { hevcHardwareEncoder: "hevc_qsv", hevcSoftwareEncoder: "libx265", opusEncoder: true }, flags: HW_TRANSCODE,
+      name: "Quick Sync" },
+    { codecs: { ...QSV_CODECS, encoders: { ...QSV_CODECS.encoders, hevc: ["libx265"], opus: ["libopus"] } },
+      expected: { hevcHardwareEncoder: null, hevcSoftwareEncoder: "libx265", opusEncoder: true }, flags: HW_TRANSCODE, name: "Quick Sync whose FFmpeg has no hevc_qsv" },
+    { codecs: RASPBIAN_HEVC_CODECS, expected: { hevcHardwareEncoder: null, hevcSoftwareEncoder: "libx265", opusEncoder: true }, flags: HW_FULL, name: "a Raspberry Pi" },
+    { codecs: GENERIC_HEVC_CODECS, expected: { hevcHardwareEncoder: null, hevcSoftwareEncoder: "libx265", opusEncoder: true }, flags: HW_FULL,
+      name: "a generic host without Quick Sync" },
+    { codecs: VIDEOTOOLBOX_HEVC_CODECS, expected: { hevcHardwareEncoder: null, hevcSoftwareEncoder: "libx265", opusEncoder: true }, flags: HW_DECODE,
+      name: "Apple silicon with hardware transcoding off" },
+    { codecs: { hostSystem: "generic" }, expected: { hevcHardwareEncoder: null, hevcSoftwareEncoder: null, opusEncoder: false }, flags: HW_FULL,
+      name: "a host whose FFmpeg has neither libx265 nor libopus" }
+  ];
+
+  for(const { codecs, expected, flags, name } of cases) {
+
+    test(name + " reports " + JSON.stringify(expected), () => {
+
+      const { options } = makeOptions(codecs, flags);
+
+      assert.deepEqual(options.transcodingSupport, expected);
+    });
+  }
+
+  test("the hardware encoder the report names is the one the pipeline encodes with", () => {
+
+    const hosts: [ CodecsInit, MakeOptionsFlags ][] = [ [ VIDEOTOOLBOX_HEVC_CODECS, HW_FULL ], [ QSV_HEVC_CODECS, HW_TRANSCODE ], [ RASPBIAN_HEVC_CODECS, HW_FULL ] ];
+
+    for(const [ codecs, flags ] of hosts) {
+
+      const { options } = makeOptions({ ...codecs, ffmpegVersion: "8.0" }, flags);
+      const [args] = options.hevcPipeline({ inputCodec: "h264", inputFps: 30, targets: [{ bitrate: 500, fps: 30, height: 360, idrInterval: 4, peakBitrate: 750,
+        width: 640 }] }).outputArgs;
+
+      assert.equal(args?.[args.indexOf("-codec:v") + 1], options.transcodingSupport.hevcHardwareEncoder ?? "libx265");
+    }
+  });
+});
+
+describe("FfmpegOptions - HEVC and Opus leave the configuration alone", () => {
+
+  test("opusEncoder, hevcPipeline and transcodingSupport write nothing to config, which keeps describing H.264", () => {
+
+    // A host whose hardware HEVC encoder is missing is the case a write would tempt: the pipeline encodes in software there, while the H.264 configuration stays on
+    // hardware.
+    const hosts: [ CodecsInit, MakeOptionsFlags ][] = [
+
+      [ { ...VIDEOTOOLBOX_CODECS, encoders: { ...VIDEOTOOLBOX_CODECS.encoders, hevc: ["libx265"] }, ffmpegVersion: "8.0" }, HW_FULL ],
+      [ QSV_HEVC_CODECS, HW_TRANSCODE ]
+    ];
+
+    for(const [ codecs, flags ] of hosts) {
+
+      const { config, options } = makeOptions(codecs, flags);
+      const before = { ...config };
+
+      assert.equal(options.transcodingSupport.hevcSoftwareEncoder, "libx265");
+      options.opusEncoder({ bitrate: 32 });
+      options.hevcPipeline({ inputCodec: "hevc", inputFps: 30, targets: [{ bitrate: 500, fps: 15, height: 360, idrInterval: 4, peakBitrate: 750, width: 640 }] });
+      options.hevcPipeline({ hardwareDecoding: false, hardwareTranscoding: false, inputCodec: "h264", inputFps: 30, targets: [{ bitrate: 500, fps: 30, height: 360,
+        idrInterval: 4, peakBitrate: 750, width: 640 }] });
+
+      assert.deepEqual(config, before);
+      assert.equal(config.hardwareTranscoding, true);
+    }
+  });
+});
+
 describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegrationEnabled }, () => {
 
   // End-to-end integration tests that take arg lists emitted by streamEncoder and spawn the host's real FFmpeg binary to validate them. Unit-level snapshots elsewhere
@@ -2916,5 +3265,204 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
         await assertEightBitH264(t, preM3, PIPELINE, { sources: AV1_SOURCES });
         await assertEightBitH264(t, buildOptions({ hardwareDecoding: true, hardwareTranscoding: true }), PIPELINE, { sources: AV1_SOURCES });
       });
+  });
+
+  describe("HEVC and Opus outputs from 8-bit and 10-bit sources", () => {
+
+    /* Each row hands `hevcPipeline` one description, runs its answer against a synthesized 8-bit H.264 source and a 10-bit HEVC source with each target's sound
+     * encoded to Opus beside it, and reads every output back for what HAP-NodeJS's camera form takes: HEVC Main under hvc1, 8-bit 4:2:0 at the target's size, and
+     * Opus at 48 kHz. The sources carry AAC and a 90 kHz video timescale, which no FFmpeg default lands on, so the target at the input's rate keeps that timescale
+     * only when its frames keep their own times, and each target below the input's rate is read back at its own rate. The sources are synthesized once into a
+     * scratch directory, so the rows depend on no external asset.
+     */
+    const SOURCES = [
+
+      { codec: "h264", encoder: "libx264", file: "8bit.mp4", label: "8-bit H.264", source: [ "-pix_fmt", "yuv420p" ] },
+      { codec: "hevc", encoder: "libx265", file: "10bit.mp4", label: "10-bit HEVC", source: [ "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1" ] }
+    ];
+
+    // A target at the sources' rate and targets below it, at a rate that divides theirs and at one that does not, each smaller than the 640x360 sources. Beside each,
+    // what it reads back as: its size, and the timescale a same-rate target keeps from its source or the rate a reduced-rate target holds.
+    const TARGETS: { expected: { rate: string; size: string }; target: HevcTarget }[] = [
+
+      { expected: { rate: "90k tbn", size: "426x240" }, target: { bitrate: 300, fps: 30, height: 240, idrInterval: 1, peakBitrate: 400, width: 426 } },
+      { expected: { rate: "15 fps", size: "320x180" }, target: { bitrate: 150, fps: 15, height: 180, idrInterval: 1, peakBitrate: 200, width: 320 } },
+      { expected: { rate: "20 fps", size: "320x180" }, target: { bitrate: 150, fps: 20, height: 180, idrInterval: 1, peakBitrate: 200, width: 320 } }
+    ];
+
+    // The folder the sources are synthesized into. Every row reads it, so it outlives each of them: the suite's before hook makes it and its after hook disposes it.
+    let scratch: AsyncDisposable & { readonly path: string };
+
+    before(async () => {
+
+      scratch = await makeScratchRoot("hbpu-hevc-opus-");
+
+      for(const { codec, encoder, file, source } of SOURCES) {
+
+        if(realCodecs.hasEncoder(codec, encoder)) {
+
+          // eslint-disable-next-line no-await-in-loop
+          await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-f", "lavfi",
+            "-i", "sine=frequency=440:sample_rate=48000", "-t", "1", "-c:v", encoder, ...source, "-video_track_timescale", "90000", "-c:a", "aac",
+            join(scratch.path, file) ]);
+        }
+      }
+    });
+
+    after(async () => {
+
+      await scratch[Symbol.asyncDispose]();
+    });
+
+    // Read a file's video and audio stream lines back. With an input and no output, FFmpeg prints the input's stream layout and exits non-zero, which is all the
+    // read-back needs, so the rejection is where the layout comes from.
+    const readStreams = async (file: string): Promise<{ audio: string; video: string }> => {
+
+      const { stderr } = await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-i", file ]).catch((error: unknown) => error as { stderr: string });
+      const lines = stderr.split("\n");
+
+      return { audio: lines.find((line) => line.includes("Audio:")) ?? "", video: lines.find((line) => line.includes("Video:")) ?? "" };
+    };
+
+    // Run one pipeline description over each source, every target written to its own file, and read every output back. The arm the row means to exercise is checked
+    // first, so a row cannot pass on another arm than the one it names.
+    //
+    // encoder                           The HEVC encoder every target of the row's pipeline must name.
+    // flags                             The pipeline's hardware flags. Defaults to none, which takes the instance's resolved configuration.
+    // framesOnGpu                       Whether the row's pipeline keeps the decoded frames on the GPU.
+    const assertHevcOutputs = async (t: TestContext, options: FfmpegOptions, { encoder, flags = {}, framesOnGpu }: { encoder: string; framesOnGpu: boolean;
+      flags?: Pick<HevcPipelineOptions, "hardwareDecoding" | "hardwareTranscoding">; }): Promise<void> => {
+
+      for(const { codec, encoder: sourceEncoder, file, label } of SOURCES) {
+
+        if(!realCodecs.hasEncoder(codec, sourceEncoder)) {
+
+          t.diagnostic("host does not advertise " + sourceEncoder + ", so the " + label + " source cannot be synthesized");
+
+          continue;
+        }
+
+        const input = join(scratch.path, file);
+        const pipeline = options.hevcPipeline({ ...flags, inputCodec: codec, inputFps: 30, targets: TARGETS.map(({ target }) => target) });
+        const outputs = TARGETS.map((_, index) => join(scratch.path, "hevc-" + index.toString() + "-" + file));
+
+        assert.equal(pipeline.decoderArgs.includes("-hwaccel_output_format"), framesOnGpu, label + ": the decoded frames must be where the row expects them");
+
+        for(const args of pipeline.outputArgs) {
+
+          assertHasArg(args, "-codec:v", encoder);
+        }
+
+        // eslint-disable-next-line no-await-in-loop
+        await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-nostats", "-loglevel", "error", "-y", ...pipeline.decoderArgs, "-i", input, ...pipeline.graphArgs,
+          ...outputs.flatMap((output, index) => [ ...(pipeline.outputArgs[index] ?? []), "-map", "0:a:0", ...options.opusEncoder({ bitrate: 32 }), "-f", "mp4",
+            output ]) ]);
+
+        // eslint-disable-next-line no-await-in-loop
+        const source = await readStreams(input);
+
+        assert.ok(source.video.includes(", 90k tbn"), label + ": the source must carry a 90 kHz video timescale - got " + source.video);
+
+        for(const [ index, output ] of outputs.entries()) {
+
+          const expected = TARGETS[index]?.expected;
+
+          // eslint-disable-next-line no-await-in-loop
+          const { audio, video } = await readStreams(output);
+
+          assert.ok(video.includes("Video: hevc (Main) (hvc1 / "), label + ": the output must be HEVC Main under hvc1 - got " + video);
+          assert.match(video, /, yuv420p[(,]/, label + ": the output must be 8-bit 4:2:0 - got " + video);
+          assert.ok(video.includes(", " + (expected?.size ?? "")), label + ": the output must be " + (expected?.size ?? "") + " - got " + video);
+          assert.ok(video.includes(", " + (expected?.rate ?? "")), label + ": the output must read " + (expected?.rate ?? "") + " - got " + video);
+          assert.ok(audio.includes("Audio: opus") && audio.includes("48000 Hz"), label + ": the output's sound must be Opus at 48 kHz - got " + audio);
+        }
+      }
+    };
+
+    // Whether this host can exercise the VideoToolbox arms: the HEVC encoder, the accelerator, and the H.264 encoder that hardware transcoding resolves against.
+    const hasVideoToolbox = (): boolean => realCodecs.hasEncoder("hevc", "hevc_videotoolbox") && realCodecs.hasEncoder("h264", "h264_videotoolbox") &&
+      realCodecs.hasHwAccel("videotoolbox");
+
+    test("libx265 fed by a software decoder", async (t) => {
+
+      await assertHevcOutputs(t, buildOptions({ hardwareDecoding: false, hardwareTranscoding: false }), { encoder: "libx265", framesOnGpu: false });
+    });
+
+    test("libx265 fed by a VideoToolbox decoder (skipped when VideoToolbox is unavailable)", async (t) => {
+
+      if(!hasVideoToolbox()) {
+
+        t.skip("host does not advertise hevc_videotoolbox / h264_videotoolbox / videotoolbox");
+
+        return;
+      }
+
+      await assertHevcOutputs(t, buildOptions({ hardwareDecoding: true, hardwareTranscoding: true }), { encoder: "libx265", flags: { hardwareTranscoding: false },
+        framesOnGpu: false });
+    });
+
+    test("VideoToolbox decode and encode with the frames on the GPU through the split (skipped when VideoToolbox is unavailable)", async (t) => {
+
+      if(!hasVideoToolbox()) {
+
+        t.skip("host does not advertise hevc_videotoolbox / h264_videotoolbox / videotoolbox");
+
+        return;
+      }
+
+      await assertHevcOutputs(t, buildOptions({ hardwareDecoding: true, hardwareTranscoding: true }), { encoder: "hevc_videotoolbox", framesOnGpu: true });
+    });
+
+    test("software decode and VideoToolbox encode through one upload ahead of the split (skipped when VideoToolbox is unavailable)", async (t) => {
+
+      if(!hasVideoToolbox()) {
+
+        t.skip("host does not advertise hevc_videotoolbox / h264_videotoolbox / videotoolbox");
+
+        return;
+      }
+
+      await assertHevcOutputs(t, buildOptions({ hardwareDecoding: true, hardwareTranscoding: true }), { encoder: "hevc_videotoolbox", flags: { hardwareDecoding: false },
+        framesOnGpu: false });
+    });
+
+    test("an Intel Mac's VideoToolbox vector runs on this host's VideoToolbox (skipped when VideoToolbox is unavailable)", async (t) => {
+
+      if(!hasVideoToolbox()) {
+
+        t.skip("host does not advertise hevc_videotoolbox / h264_videotoolbox / videotoolbox");
+
+        return;
+      }
+
+      // An Intel Mac's capabilities, pointed at this host's FFmpeg binary: the row proves the vector an Intel Mac receives parses and encodes, and nothing about Intel
+      // hardware itself.
+      const intelMac = new FfmpegOptions({
+
+        codecSupport: makeCodecs({ encoders: { h264: ["h264_videotoolbox"], hevc: [ "hevc_videotoolbox", "libx265" ], opus: ["libopus"] },
+          ffmpegExec: realCodecs.ffmpegExec, ffmpegVersion: realCodecs.ffmpegVersion, hostSystem: "macOS.Intel", hwAccels: ["videotoolbox"] }),
+        hardwareDecoding: true,
+        hardwareTranscoding: true,
+        log: silentLog(),
+        name: (): string => "integration-test"
+      });
+
+      await assertHevcOutputs(t, intelMac, { encoder: "hevc_videotoolbox", framesOnGpu: true });
+    });
+
+    test("Quick Sync decode and encode, with the frames on the GPU and from a software decode (skipped when Quick Sync is unavailable)", async (t) => {
+
+      if(!realCodecs.hasEncoder("hevc", "hevc_qsv") || !realCodecs.hasHwAccel("qsv")) {
+
+        t.skip("host does not advertise hevc_qsv / qsv");
+
+        return;
+      }
+
+      const options = buildOptions({ hardwareDecoding: true, hardwareTranscoding: true });
+
+      await assertHevcOutputs(t, options, { encoder: "hevc_qsv", framesOnGpu: true });
+      await assertHevcOutputs(t, options, { encoder: "hevc_qsv", flags: { hardwareDecoding: false }, framesOnGpu: false });
+    });
   });
 });

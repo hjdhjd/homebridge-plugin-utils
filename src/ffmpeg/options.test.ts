@@ -15,6 +15,7 @@ import { after, before, describe, test } from "node:test";
 import { capturingLog, linesAt, makeScratchRoot, silentLog } from "../testing/index.ts";
 import type { CodecsInit } from "./codecs.helpers.ts";
 import { FfmpegCodecs } from "./codecs.ts";
+import { FfmpegExec } from "./exec.ts";
 import { FfmpegOptions } from "./options.ts";
 import { RPI4_HW_TRANSCODE_MAX_PIXELS } from "./settings.ts";
 import type { TestContext } from "node:test";
@@ -133,6 +134,9 @@ const BASE_ENCODER_OPTIONS: VideoEncoderOptions = {
   smartQuality: true,
   width: 1920
 };
+
+// The timing arguments every encoded output ends with, H.264 and HEVC alike, written out literally as every whole argument list below expects them.
+const TIMING_ARGS = [ "-fps_mode", "passthrough", "-enc_time_base:v", "filter" ];
 
 // Caller-supplied CPU-side filters used by the videoFilters boundary rows. Opaque to the encoder: it runs them after its scaler in caller order, always in system
 // memory. More than one entry, so the rows also lock in that the encoder joins them with ", ".
@@ -787,7 +791,8 @@ describe("FfmpegOptions - 10-bit sources", () => {
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3000k",
-      "-b:v", "3000k"
+      "-b:v", "3000k",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -956,36 +961,6 @@ describe("FfmpegOptions - streamEncoder (software path)", () => {
     assert.equal(args.includes("-crf"), false, "non-smart-quality path must not emit -crf");
   });
 
-  test("libx264 filter chain frontloads fps filter when output fps is lower than input fps", () => {
-
-    // When downsampling, the fps filter should come before the scale filter so the scaler does less work. We find the -filter:v arg and inspect its comma-separated
-    // order.
-    const { options } = makeOptions({ hostSystem: "generic" });
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, fps: 15, inputFps: 30 });
-    const filter = args[args.indexOf("-filter:v") + 1];
-
-    assert.ok(filter, "expected a filter chain");
-    const fpsIdx = filter.indexOf("fps=15");
-    const scaleIdx = filter.indexOf("scale=");
-
-    assert.ok((fpsIdx !== -1) && (scaleIdx !== -1), "filter chain must contain both fps and scale filters");
-    assert.ok(fpsIdx < scaleIdx, "fps filter must come before scale filter when downsampling");
-  });
-
-  test("libx264 filter chain puts pixel filters before fps filter when upsampling", () => {
-
-    // When upsampling (fps > inputFps), pixel operations should run on the smaller source frame set before the fps filter duplicates them. This is the mirror-image of
-    // the downsampling branch: different ordering, same rationale (do pixel work on the minimal frame count).
-    const { options } = makeOptions({ hostSystem: "generic" });
-    const chain = filterChain(options.streamEncoder({ ...BASE_ENCODER_OPTIONS, fps: 60, inputFps: 30 }));
-
-    const fpsIdx = chain.indexOf("fps=60");
-    const scaleIdx = chain.indexOf("scale=");
-
-    assert.ok((fpsIdx !== -1) && (scaleIdx !== -1), "filter chain must contain both fps and scale filters when upsampling");
-    assert.ok(scaleIdx < fpsIdx, "scale filter must come before fps filter when upsampling - got " + chain);
-  });
-
   test("libx264 fed by a hardware decode runs its whole chain on the CPU with no hwdownload", () => {
 
     // A hardware decoder feeding a software encode hands its frames over in system memory, so the libx264 chain needs no download ahead of its scale. Exercised on
@@ -997,16 +972,6 @@ describe("FfmpegOptions - streamEncoder (software path)", () => {
     assertHasArg(args, "-codec:v", "libx264");
     assert.equal(chain.includes("hwdownload"), false, "libx264 path with HW decode must emit no hwdownload - got " + chain);
     assert.ok(chain.startsWith("scale="), "the chain opens with the CPU-side scale - got " + chain);
-  });
-
-  test("libx264 filter chain omits fps filter when input and output fps match", () => {
-
-    const { options } = makeOptions({ hostSystem: "generic" });
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, fps: 30, inputFps: 30 });
-    const filter = args[args.indexOf("-filter:v") + 1];
-
-    assert.ok(filter, "the filter slot must be populated even when no fps filter is needed");
-    assert.equal(filter.includes("fps="), false, "matching fps must not produce an fps filter");
   });
 });
 
@@ -1163,48 +1128,95 @@ describe("FfmpegOptions - streamEncoder (hardware paths)", () => {
 
     assert.equal(args.includes("-init_hw_device"), false, "raspbian v4l2m2m hardware path must not emit -init_hw_device");
   });
+});
 
-  test("macOS.Apple hardware path emits -r <fps> when fps differs from inputFps", () => {
+describe("FfmpegOptions - frame-rate changes through the fps filter", () => {
 
-    // All hardware paths set the output framerate via -r rather than via filter, to maximize hardware pipeline efficiency. The arg is emitted only when fps !== inputFps.
-    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, fps: 15, inputFps: 30 });
+  /* On every H.264 arm the encoder takes every frame the filter graph makes, in the graph's time base, and FFmpeg refuses an output rate beside that, so every arm
+   * changes its frame rate through the fps filter, placed by one rule: a lowered rate leads the chain, ahead of crop, any transfer and the scaler; a raised rate
+   * follows the scaler, ahead of the caller's filters, a Quick Sync download and the upload that closes a chain on the CPU; and an equal rate adds none. Each case
+   * writes out its chain up to and including the scaler and what follows the scaler, and each rate composes them by that rule.
+   */
 
-    assertHasArg(args, "-r", "15");
-  });
+  // A caller filter that cannot be mistaken for the encoder's own fps filter, and the centered quarter-area crop with the filter it renders.
+  const callerFilters = ["hflip"];
+  const crop = { height: 0.5, width: 0.5, x: 0.25, y: 0.25 };
+  const cropFilter = "crop=w=iw*0.5:h=ih*0.5:x=iw*0.25:y=ih*0.25";
 
-  test("macOS.Apple hardware path omits -r when fps equals inputFps", () => {
+  const cases: { codecs: CodecsInit; flags: MakeOptionsFlags; name: string; pipeline?: Partial<VideoEncoderOptions>; scaling: string; tail: string }[] = [
 
-    const { options } = makeOptions(VIDEOTOOLBOX_CODECS, HW_FULL);
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, fps: 30, inputFps: 30 });
+    { codecs: { hostSystem: "generic" }, flags: {}, name: "libx264", scaling: SCALE_1080P, tail: "" },
+    { codecs: { hostSystem: "generic" }, flags: {}, name: "libx264 with caller filters", pipeline: { videoFilters: callerFilters }, scaling: SCALE_1080P,
+      tail: ", hflip" },
+    { codecs: VIDEOTOOLBOX_CODECS, flags: HW_FULL, name: "macOS.Apple with the frames on the GPU", scaling: SCALE_VT_1080P, tail: "" },
+    { codecs: VIDEOTOOLBOX_CODECS, flags: HW_FULL, name: "macOS.Apple from a software decode", pipeline: { hardwareDecoding: false },
+      scaling: "format=nv12, hwupload, " + SCALE_VT_1080P, tail: "" },
+    { codecs: VIDEOTOOLBOX_CODECS, flags: { ...HW_FULL, crop }, name: "macOS.Apple with a crop", scaling: cropFilter + ", format=nv12, hwupload, " + SCALE_VT_1080P,
+      tail: "" },
+    { codecs: VIDEOTOOLBOX_CODECS, flags: HW_FULL, name: "macOS.Apple with caller filters, the chain on the CPU", pipeline: { videoFilters: callerFilters },
+      scaling: SCALE_1080P, tail: ", hflip, format=nv12, hwupload" },
+    { codecs: { ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, flags: HW_FULL, name: "macOS.Intel with the frames on the GPU", scaling: SCALE_VT_1080P,
+      tail: "" },
+    { codecs: RASPBIAN_CODECS, flags: HW_FULL, name: "Raspberry Pi", scaling: "format=yuv420p, " + SCALE_1080P, tail: "" },
+    { codecs: RASPBIAN_CODECS, flags: HW_FULL, name: "Raspberry Pi with caller filters", pipeline: { videoFilters: callerFilters },
+      scaling: "format=yuv420p, " + SCALE_1080P, tail: ", hflip" },
+    { codecs: QSV_CODECS, flags: HW_TRANSCODE, name: "Quick Sync with the frames on the GPU", scaling: VPP_QSV_1080P, tail: "" },
+    { codecs: QSV_CODECS, flags: HW_TRANSCODE, name: "Quick Sync from a software decode", pipeline: { hardwareDecoding: false }, scaling: "hwupload, " + VPP_QSV_1080P,
+      tail: "" },
+    { codecs: QSV_CODECS, flags: HW_TRANSCODE, name: "Quick Sync with caller filters", pipeline: { videoFilters: callerFilters }, scaling: VPP_QSV_1080P,
+      tail: ", hwdownload, format=nv12, hflip" }
+  ];
 
-    assert.equal(args.includes("-r"), false, "matching fps must not emit -r on macOS hardware path");
-  });
+  // Each rate against the input's rate, with the chain the rule composes for it.
+  const rates: { chain: (scaling: string, tail: string) => string; fps: number; name: string }[] = [
 
-  test("macOS.Intel hardware path emits -r <fps> when fps differs from inputFps", () => {
+    { chain: (scaling, tail) => "fps=15, " + scaling + tail, fps: 15, name: "a lowered rate leads the chain" },
+    { chain: (scaling, tail) => scaling + ", fps=60" + tail, fps: 60, name: "a raised rate follows the scaler" },
+    { chain: (scaling, tail) => scaling + tail, fps: 30, name: "an equal rate adds no fps filter" }
+  ];
 
-    // macOS.Intel has its own copy of the `-r` conditional inside streamEncoder's switch case. An explicit emit test guards against a future refactor that accidentally
-    // drops the conditional from just the Intel branch; every other hardware platform already has its emit case locked in by a test.
-    const { options } = makeOptions({ ...VIDEOTOOLBOX_CODECS, hostSystem: "macOS.Intel" }, HW_FULL);
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, fps: 15, inputFps: 30 });
+  for(const { codecs, flags, name, pipeline, scaling, tail } of cases) {
 
-    assertHasArg(args, "-r", "15");
-  });
+    for(const rate of rates) {
 
-  test("raspbian hardware path emits -r <fps> when fps differs from inputFps", () => {
+      test(name + ": " + rate.name + ", and no output rate is set", () => {
 
-    const { options } = makeOptions(RASPBIAN_CODECS, HW_FULL);
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, fps: 20, inputFps: 30 });
+        const { options } = makeOptions(codecs, flags);
+        const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, ...pipeline, fps: rate.fps, inputFps: 30 });
 
-    assertHasArg(args, "-r", "20");
-  });
+        assert.equal(filterChain(args), rate.chain(scaling, tail));
+        assert.equal(args.includes("-r"), false, "no argument list sets an output rate - got " + JSON.stringify(args));
+      });
+    }
+  }
 
-  test("QSV hardware path emits -r <fps> when fps differs from inputFps", () => {
+  test("every H.264 argument list closes on the timing arguments an HEVC target's output closes on", () => {
 
-    const { options } = makeOptions(QSV_CODECS, HW_TRANSCODE);
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, fps: 25, inputFps: 30 });
+    // One definition holds the timing arguments, so on every host and every route into an H.264 encoder, the Raspberry Pi recording fallback among them, the H.264
+    // argument list closes exactly as each HEVC target's output does.
+    const target: HevcTarget = { bitrate: 2000, fps: 30, height: 1080, idrInterval: 4, peakBitrate: 3000, width: 1920 };
+    const hosts: { codecs: CodecsInit; flags: MakeOptionsFlags; name: string }[] = [
 
-    assertHasArg(args, "-r", "25");
+      { codecs: GENERIC_HEVC_CODECS, flags: {}, name: "software" },
+      { codecs: VIDEOTOOLBOX_HEVC_CODECS, flags: HW_FULL, name: "macOS.Apple" },
+      { codecs: { ...VIDEOTOOLBOX_HEVC_CODECS, hostSystem: "macOS.Intel" }, flags: HW_FULL, name: "macOS.Intel" },
+      { codecs: RASPBIAN_HEVC_CODECS, flags: HW_FULL, name: "Raspberry Pi" },
+      { codecs: QSV_HEVC_CODECS, flags: HW_TRANSCODE, name: "Quick Sync" }
+    ];
+
+    for(const { codecs, flags, name } of hosts) {
+
+      const { options } = makeOptions(codecs, flags);
+      const hevcTail = (options.hevcPipeline({ inputCodec: "h264", inputFps: 30, targets: [target] }).outputArgs[0] ?? []).slice(-TIMING_ARGS.length);
+
+      assert.deepEqual(hevcTail, TIMING_ARGS, name + ": the HEVC target's output ends with the timing arguments");
+
+      for(const args of [ options.streamEncoder(BASE_ENCODER_OPTIONS), options.recordEncoder(BASE_ENCODER_OPTIONS) ]) {
+
+        assert.deepEqual(args.slice(-TIMING_ARGS.length), hevcTail, name + ": the H.264 argument list closes as the HEVC target's output does - got " +
+          JSON.stringify(args));
+      }
+    }
   });
 });
 
@@ -1736,7 +1748,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-crf", "20"
+      "-crf", "20",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1760,7 +1773,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-crf", "20"
+      "-crf", "20",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1781,7 +1795,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-crf", "20"
+      "-crf", "20",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1802,7 +1817,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-q:v", "90"
+      "-q:v", "90",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1825,7 +1841,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-q:v", "90"
+      "-q:v", "90",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1850,7 +1867,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-b:v", "3000k",
       "-g:v", "60",
       "-bufsize", "6000k",
-      "-maxrate", "3064k"
+      "-maxrate", "3064k",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1871,7 +1889,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-b:v", "3000k",
       "-g:v", "60",
       "-bufsize", "6000k",
-      "-maxrate", "3064k"
+      "-maxrate", "3064k",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1890,7 +1909,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-b:v", "3000k",
       "-g:v", "60",
       "-bufsize", "6000k",
-      "-maxrate", "3064k"
+      "-maxrate", "3064k",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1909,7 +1929,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-global_quality", "20"
+      "-global_quality", "20",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -1928,7 +1949,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3000k",
-      "-b:v", "3000k"
+      "-b:v", "3000k",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -2017,7 +2039,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-crf", "20"
+      "-crf", "20",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -2039,7 +2062,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-crf", "20"
+      "-crf", "20",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -2067,7 +2091,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-q:v", "90"
+      "-q:v", "90",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -2088,7 +2113,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-global_quality", "20"
+      "-global_quality", "20",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -2109,7 +2135,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-b:v", "3000k",
       "-g:v", "60",
       "-bufsize", "6000k",
-      "-maxrate", "3064k"
+      "-maxrate", "3064k",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -2134,7 +2161,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-q:v", "90"
+      "-q:v", "90",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -2159,7 +2187,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-crf", "20"
+      "-crf", "20",
+      ...TIMING_ARGS
     ]);
   });
 
@@ -2181,7 +2210,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-q:v", "90"
+      "-q:v", "90",
+      ...TIMING_ARGS
     ];
 
     assert.deepEqual(options.streamEncoder(BASE_ENCODER_OPTIONS), baseline);
@@ -2202,7 +2232,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-global_quality", "20"
+      "-global_quality", "20",
+      ...TIMING_ARGS
     ];
 
     assert.deepEqual(options.streamEncoder(BASE_ENCODER_OPTIONS), baseline);
@@ -2225,7 +2256,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-g:v", "60",
       "-bufsize", "6000k",
       "-maxrate", "3064k",
-      "-crf", "20"
+      "-crf", "20",
+      ...TIMING_ARGS
     ];
 
     assert.deepEqual(options.streamEncoder(BASE_ENCODER_OPTIONS), baseline);
@@ -2383,7 +2415,7 @@ describe("FfmpegOptions - hevcPipeline (golden)", () => {
     "-keyint_min", "60", "-x265-params", "log-level=error:open-gop=0:scenecut=0:fps=15", "-b:v", "500k", "-maxrate", "750k", "-bufsize", "1000k" ];
 
   // Every encoded target's output arguments end with its sample-entry tag and the timing arguments, on every arm.
-  const TAIL = [ "-tag:v", "hvc1", "-fps_mode", "passthrough", "-enc_time_base:v", "filter" ];
+  const TAIL = [ "-tag:v", "hvc1", ...TIMING_ARGS ];
 
   // The answers more than one row expects: VideoToolbox from frames kept on the GPU, VideoToolbox from a software decode, and libx265 from a software decode.
   const VIDEOTOOLBOX_ON_GPU = {
@@ -3107,6 +3139,153 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
 
         await assertEightBitH264(t, preM3, PIPELINE, { sources: AV1_SOURCES });
         await assertEightBitH264(t, buildOptions({ hardwareDecoding: true, hardwareTranscoding: true }), PIPELINE, { sources: AV1_SOURCES });
+      });
+  });
+
+  describe("every frame of an unevenly timed source", () => {
+
+    /* A camera's frame times rarely sit on an even grid, and a camera's stream reaches FFmpeg through standard input, where FFmpeg guesses the input's rate from the
+     * first frames it reads. Each row encodes a source whose frames sit off their even grid by up to a quarter of a frame interval, fragmented one frame per fragment
+     * and fed through standard input, and writes MP4, which keeps the times the encoder hands it: the null muxer passes every frame through and would hide a frame
+     * FFmpeg drops. Each output's frames are counted from the file itself. At the input's rate the output keeps every frame, and at a lowered and a raised rate it
+     * carries the fps filter's count. The arm the row means to exercise is checked first, so a row cannot pass on another arm than the one it names.
+     */
+    const FRAMES = 240;
+
+    // Each rate's expected count. A raised rate doubles the source's frames and adds one, because the source's last frame ends just past the point where the doubled
+    // grid closes.
+    const RATES = [ { count: FRAMES, fps: 30 }, { count: FRAMES / 2, fps: 15 }, { count: (FRAMES * 2) + 1, fps: 60 } ];
+
+    // A HomeKit-shaped request smaller than the source, so every chain scales, and a caller filter that keeps every frame.
+    const PIPELINE: VideoEncoderOptions = { ...BASE_ENCODER_OPTIONS, height: 240, width: 426 };
+    const callerFilters = ["hflip"];
+
+    // The folder the outputs are written to and the source every row encodes, which outlive each row: the suite's before hook makes them and its after hook disposes
+    // the folder.
+    let scratch: AsyncDisposable & { readonly path: string };
+    let source: Buffer | undefined;
+
+    before(async (t) => {
+
+      scratch = await makeScratchRoot("hbpu-uneven-");
+
+      if(!realCodecs.hasEncoder("h264", "libx264")) {
+
+        return;
+      }
+
+      // settb=..., setpts=...             Move each frame of the test pattern off its grid point by up to a quarter of a frame interval on a 90 kHz time base, the
+      //                                   same way on every run.
+      // -fps_mode, -enc_time_base:v       Keep every frame at exactly that time.
+      // -movflags ...                     Fragment the stream one frame per fragment.
+      const { stdout } = await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-nostats", "-loglevel", "error", "-f", "lavfi", "-i",
+        "testsrc2=size=640x360:rate=30", "-frames:v", FRAMES.toString(), "-filter:v", "settb=1/90000, setpts='N*3000+random(0)*1440-720'", "-codec:v", "libx264", "-bf",
+        "0", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-enc_time_base:v", "1:90000", "-video_track_timescale", "90000", "-movflags",
+        "empty_moov+default_base_moof+frag_every_frame", "-f", "mp4", "pipe:1" ], { encoding: "buffer", maxBuffer: 1 << 26, signal: t.signal });
+
+      source = stdout;
+    });
+
+    after(async () => {
+
+      await scratch[Symbol.asyncDispose]();
+    });
+
+    // Count the video frames an output file holds, one framecrc line for each packet read back from the file.
+    const countFrames = async (row: AbortSignal, file: string): Promise<number> => {
+
+      const { stdout } = await execFileAsync(realCodecs.ffmpegExec, [ "-hide_banner", "-loglevel", "error", "-i", file, "-map", "0:v:0", "-codec", "copy", "-f",
+        "framecrc", "-" ], { maxBuffer: 1 << 24, signal: row });
+
+      return stdout.split("\n").filter((line) => (line.length > 0) && !line.startsWith("#")).length;
+    };
+
+    // Encode the source at each rate through one pipeline description, fed through standard input to an MP4 file, and count each output's frames.
+    //
+    // encoder                           The H.264 encoder the row's pipeline must name.
+    // framesOnGpu                       Whether the row's pipeline keeps the decoded frames on the GPU.
+    const assertEveryFrame = async (t: TestContext, options: FfmpegOptions, pipeline: VideoEncoderOptions,
+      { encoder, framesOnGpu }: { encoder: string; framesOnGpu: boolean }): Promise<void> => {
+
+      const input = source;
+
+      if(!input) {
+
+        t.skip("host does not advertise libx264, so the source cannot be synthesized");
+
+        return;
+      }
+
+      for(const { count, fps } of RATES) {
+
+        const rated: VideoEncoderOptions = { ...pipeline, fps };
+        const decoderArgs = options.videoDecoder(rated);
+        const encoderArgs = options.streamEncoder(rated);
+        const output = join(scratch.path, "uneven-" + fps.toString() + ".mp4");
+        const label = encoder + " at " + fps.toString() + " fps";
+
+        assert.equal(decoderArgs.includes("-hwaccel_output_format"), framesOnGpu, label + ": the decoded frames must be where the row expects them");
+        assertHasArg(encoderArgs, "-codec:v", encoder);
+
+        // eslint-disable-next-line no-await-in-loop
+        await using encode: FfmpegExec = new FfmpegExec(options, { args: [ "-hide_banner", "-nostats", "-loglevel", "error", "-y", ...decoderArgs, "-f", "mp4", "-i",
+          "pipe:0", ...encoderArgs, "-f", "mp4", output ], signal: t.signal, stdin: input });
+
+        // eslint-disable-next-line no-await-in-loop
+        const { exitCode, stderrLog } = await encode.result();
+
+        assert.equal(exitCode, 0, label + ": FFmpeg must encode the source - " + stderrLog.join(" "));
+
+        // eslint-disable-next-line no-await-in-loop
+        assert.equal(await countFrames(t.signal, output), count, label + ": the output must carry " + count.toString() + " frames");
+      }
+    };
+
+    // Whether this host can exercise the VideoToolbox rows at all.
+    const hasVideoToolbox = (): boolean => realCodecs.hasEncoder("h264", "h264_videotoolbox") && realCodecs.hasHwAccel("videotoolbox");
+
+    test("libx264 keeps every frame", async (t) => {
+
+      await assertEveryFrame(t, buildOptions({ hardwareDecoding: false, hardwareTranscoding: false }), PIPELINE, { encoder: "libx264", framesOnGpu: false });
+    });
+
+    test("VideoToolbox keeps every frame with the frames on the GPU (skipped when VideoToolbox is unavailable)", async (t) => {
+
+      if(!hasVideoToolbox()) {
+
+        t.skip("host does not advertise h264_videotoolbox / videotoolbox");
+
+        return;
+      }
+
+      await assertEveryFrame(t, buildOptions({ hardwareDecoding: true, hardwareTranscoding: true }), PIPELINE, { encoder: "h264_videotoolbox", framesOnGpu: true });
+    });
+
+    test("VideoToolbox keeps every frame after an upload ahead of scale_vt, from a software decode (skipped when VideoToolbox is unavailable)", async (t) => {
+
+      if(!hasVideoToolbox()) {
+
+        t.skip("host does not advertise h264_videotoolbox / videotoolbox");
+
+        return;
+      }
+
+      await assertEveryFrame(t, buildOptions({ hardwareDecoding: true, hardwareTranscoding: true }), { ...PIPELINE, hardwareDecoding: false },
+        { encoder: "h264_videotoolbox", framesOnGpu: false });
+    });
+
+    test("VideoToolbox keeps every frame after the upload that closes a chain on the CPU, with caller filters (skipped when VideoToolbox is unavailable)",
+      async (t) => {
+
+        if(!hasVideoToolbox()) {
+
+          t.skip("host does not advertise h264_videotoolbox / videotoolbox");
+
+          return;
+        }
+
+        await assertEveryFrame(t, buildOptions({ hardwareDecoding: true, hardwareTranscoding: true }), { ...PIPELINE, videoFilters: callerFilters },
+          { encoder: "h264_videotoolbox", framesOnGpu: false });
       });
   });
 

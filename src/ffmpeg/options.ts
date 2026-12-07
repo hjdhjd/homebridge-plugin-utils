@@ -364,7 +364,6 @@ interface HardwareStreamContext {
 
   bufsize: string;
   filterChain: string;
-  frameRateArg: readonly string[];
   gop: string;
   init: readonly string[];
   maxrate: string;
@@ -446,6 +445,36 @@ function fitScaler(options: Pick<VideoEncoderOptions, "height" | "width"> & { sc
 
       return "vpp_qsv=" + [ "format=" + GPU_TRANSFER_PIXEL_FORMAT, gpuFit ].join(":");
   }
+}
+
+// The timing arguments every encoded output ends with, each H.264 encode's and each HEVC target's alike:
+//
+// -fps_mode passthrough             Hand the encoder every frame the filter graph makes, stating the sync mode outright rather than leaving it to the default
+//                                   FFmpeg picks by muxer.
+// -enc_time_base:v filter           Encode in the filter graph's time base, so each frame keeps the time the graph gave it and an output at the input's rate keeps
+//                                   the input's timescale. Without it FFmpeg encodes on the grid of the rate it guesses for the input, rounding each frame's time
+//                                   onto it, which moves the frames of a camera whose frame times are uneven, and under the sync mode FFmpeg picks by default it
+//                                   also drops a frame whose rounded time meets its neighbor's.
+//
+// The two hold only together. FFmpeg refuses an output rate set with -r beside this sync mode, so every change of frame rate goes through the fps filter, which
+// `frameRateChain` places for an H.264 encode and `hevcPipeline` places for each of its targets. The filter time base without passthrough is worse than neither:
+// any other sync mode repeats frames toward that fine-grained time base, and an RTP output then runs away.
+const FRAME_TIMING_ARGS = Object.freeze([ "-fps_mode", "passthrough", "-enc_time_base:v", "filter" ]);
+
+/* The filter chain of an H.264 encode with its frame-rate change in place, by the one rule the software chain and every hardware chain follow. The options carry the
+ * output and input rates as `rates`, the chain up to and including its scaler as `scaling`, and whatever follows the scaler as `tail`.
+ *
+ * The encode hands its encoder every frame the filter graph makes (see `FRAME_TIMING_ARGS`), so FFmpeg's fps filter is where a rate changes. A lowered rate leads the
+ * chain, ahead of crop, any transfer and the scaler, so each of them handles only the frames the output keeps. A raised rate follows the scaler, so the chain's pixel
+ * work runs once per source frame before the filter repeats frames, and it sits ahead of everything after the scaler: the caller's filters, a Quick Sync download, and
+ * the upload that closes a chain running on the CPU. An unchanged rate adds no filter, so every frame keeps the time its source gave it.
+ */
+function frameRateChain(options: { rates: Pick<VideoEncoderOptions, "fps" | "inputFps">; scaling: readonly string[]; tail: readonly string[] }): string[] {
+
+  const { fps, inputFps } = options.rates;
+  const filter = ["fps=" + fps.toString()];
+
+  return [ ...((fps < inputFps) ? filter : []), ...options.scaling, ...((fps > inputFps) ? filter : []), ...options.tail ];
 }
 
 // The closed set of codecs this module's hardware decoder paths know how to emit args for. Carried as a discriminated string union so every handler downstream of
@@ -1398,12 +1427,14 @@ export class FfmpegOptions {
   }
 
   /**
-   * Compose the filter chain of a hardware encode, from the configured crop through the caller-supplied filters. Crop leads because it is a CPU-side filter and the
-   * scaler must see the cropped region, and the caller's filters follow the scaler. Where the frames start is the residency predicate's answer (see
+   * Compose the filter chain of a hardware encode: its pixel work from the configured crop through the caller-supplied filters, with a frame-rate change's fps filter
+   * where `frameRateChain` places it, ahead of everything for a lowered rate. Crop leads the pixel work because it is a CPU-side filter and the scaler must see the
+   * cropped region, and the caller's filters follow the scaler. Where the frames start is the residency predicate's answer (see
    * `decodedFramesOnGpu`), which keeps them in system memory whenever crop is configured, and where they cross between system memory and the GPU after that follows
    * from where the chain scales (see `scalesOnGpu`). A chain that scales on the GPU uploads ahead of its scaler when its frames reach it in system memory, and on Quick
    * Sync downloads after it when caller filters follow. A chain that scales on the CPU runs every filter in system memory, and the upload, where the platform has one,
-   * closes it. The caller's filters therefore need no bridge of their own.
+   * closes it. The caller's filters therefore need no bridge of their own. Each chain hands `frameRateChain` its part up to the scaler and its part after it, so a
+   * frame-rate change takes the same place here as on the software chain.
    *
    * Every HomeKit stream is 8-bit H.264, so each chain also decides where a 10-bit source becomes 8-bit. The Quick Sync scaler and the VideoToolbox upload fix the
    * transfer format, and Raspberry Pi's conversion fixes yuv420p. A VideoToolbox chain whose frames stay on the GPU from the decoder fixes no format, and relies on
@@ -1430,17 +1461,22 @@ export class FfmpegOptions {
           // On macOS we use the VideoToolbox scaler (scale_vt), which provides hardware-accelerated scaling. This is significantly more efficient than software
           // scaling and can handle higher throughput with lower CPU usage. scale_vt runs on the GPU, fits the frame by the same rule as the software scaler, and hands
           // its output straight to the encoder.
-          return [ ...this.#cropFilterSegment, ...upload, fitScaler({ height: options.height, scaler: "scale_vt", width: options.width }) ];
+          return frameRateChain({
+
+            rates: options,
+            scaling: [ ...this.#cropFilterSegment, ...upload, fitScaler({ height: options.height, scaler: "scale_vt", width: options.width }) ],
+            tail: []
+          });
         }
 
         // The chain runs on the CPU. The decoder hands its frames over in system memory, we scale in software, the caller's filters follow, and the upload closes the
         // chain.
-        return [ ...this.#cropFilterSegment, swScale, ...options.videoFilters, ...upload ];
+        return frameRateChain({ rates: options, scaling: [ ...this.#cropFilterSegment, swScale ], tail: [ ...options.videoFilters, ...upload ] });
 
       case "raspbian":
 
         // Raspberry Pi uses the standard software scaler. Hardware scaling capabilities vary by model, so we use the reliable software path.
-        return [ ...this.#cropFilterSegment, ...upload, swScale, ...options.videoFilters ];
+        return frameRateChain({ rates: options, scaling: [ ...this.#cropFilterSegment, ...upload, swScale ], tail: options.videoFilters });
 
       default:
 
@@ -1450,14 +1486,12 @@ export class FfmpegOptions {
         // format=nv12                   Hand the frames on in the transfer format, whatever the source's bit depth. The Quick Sync H.264 encoder takes only 8-bit
         //                               frames, and the download ahead of caller filters can only emit the format the scaler produced.
         // w=...:h=...                   Fit the video inside the requested width and height, keeping its aspect ratio, never larger than the source, at even dimensions.
-        return [
+        return frameRateChain({
 
-          ...this.#cropFilterSegment,
-          ...upload,
-          fitScaler({ height: options.height, scaler: "vpp_qsv", width: options.width }),
-          ...(options.videoFilters.length ? [ "hwdownload", "format=" + GPU_TRANSFER_PIXEL_FORMAT ] : []),
-          ...options.videoFilters
-        ];
+          rates: options,
+          scaling: [ ...this.#cropFilterSegment, ...upload, fitScaler({ height: options.height, scaler: "vpp_qsv", width: options.width }) ],
+          tail: [ ...(options.videoFilters.length ? [ "hwdownload", "format=" + GPU_TRANSFER_PIXEL_FORMAT ] : []), ...options.videoFilters ]
+        });
     }
   }
 
@@ -1466,38 +1500,17 @@ export class FfmpegOptions {
   // transcoding is not enabled or supported; reachable from outside only through the public `streamEncoder` / `recordEncoder` dispatchers.
   #defaultVideoEncoderOptions(options: ResolvedVideoEncoderOptions): string[] {
 
-    const videoFilters = [];
-
-    // fps=                              Use the fps filter to provide the frame rate requested by HomeKit. We only need to apply this filter if our input and output
-    //                                   frame rates aren't already identical.
-    const fpsFilter = ["fps=" + options.fps.toString()];
-
-    // Build our pixel-level filter chain. The universal rule across every encoder path in this class is that `crop` is a CPU-side filter and must operate on
-    // frames in system memory. A software encode never transfers: a hardware decoder feeding it hands its frames over in system memory, so the whole chain runs on
-    // the CPU from its first filter.
+    // Build our filter chain. The universal rule across every encoder path in this class is that `crop` is a CPU-side filter and must operate on frames in system
+    // memory. A software encode never transfers: a hardware decoder feeding it hands its frames over in system memory, so the whole chain runs on the CPU from its
+    // first filter, and the caller's filters follow the scaler with no download bridged in ahead of them. A frame-rate change takes the place `frameRateChain` gives
+    // it, the same place it takes on every hardware chain.
     //
     // crop=...                          Applied when `config.crop` is set. Uses relative iw/ih multipliers so the crop rectangle scales with source resolution;
     //                                   sized against the source frame and feeds the cropped region into the scaler so aspect-ratio math reflects the crop.
     // scale=w=...:h=...                 Fit the video inside HomeKit's requested width and height, keeping its aspect ratio, never larger than the source, at even
     //                                   dimensions.
-    const pixelFilters: string[] = [
-
-      ...this.#cropFilterSegment,
-      this.fitFilter(options)
-    ];
-
-    // Let's assemble our filter collection. If we're reducing our framerate, we want to frontload the fps filter so the downstream filters need to do less work. If we're
-    // increasing our framerate, we want to do pixel operations on the minimal set of source frames that we need, since we're just going to duplicate them.
-    if(options.fps < options.inputFps) {
-
-      videoFilters.push(...fpsFilter, ...pixelFilters);
-    } else {
-
-      videoFilters.push(...pixelFilters, ...(options.fps > options.inputFps ? fpsFilter : []));
-    }
-
-    // The caller's filters go at the tail. This libx264 chain is CPU-resident at its tail, so they need no download transfer bridged in ahead of them.
-    videoFilters.push(...options.videoFilters);
+    // fps=                              Provide the frame rate HomeKit requests, wherever it differs from the input's.
+    const videoFilters = frameRateChain({ rates: options, scaling: [ ...this.#cropFilterSegment, this.fitFilter(options) ], tail: options.videoFilters });
 
     // Default to the tried-and-true libx264. We use the following options by default:
     //
@@ -1549,11 +1562,15 @@ export class FfmpegOptions {
       encoderOptions.push("-b:v", bitrateArg(options));
     }
 
-    return encoderOptions;
+    // The timing arguments close the list, so each frame keeps the time the filter graph gave it.
+    return [ ...encoderOptions, ...FRAME_TIMING_ARGS ];
   }
 
   /**
    * Returns the video encoder options to use for HomeKit Secure Video (HKSV) event recording.
+   *
+   * The list ends with the encode's timing arguments, so each frame keeps the time its source gave it. A caller changes the output rate through `fps` and appends no
+   * `-r` or sync mode of its own: FFmpeg refuses the first beside the timing arguments, and the second repeats frames without bound.
    *
    * @param options          - Encoder options to use.
    * @returns Array of FFmpeg command-line arguments for video encoding.
@@ -1580,6 +1597,9 @@ export class FfmpegOptions {
   /**
    * Returns the video encoder options to use when transcoding for livestreaming.
    *
+   * The list ends with the encode's timing arguments, so each frame keeps the time its source gave it. A caller changes the output rate through `fps` and appends no
+   * `-r` or sync mode of its own: FFmpeg refuses the first beside the timing arguments, and the second repeats frames without bound.
+   *
    * @param options          - Encoder options to use.
    * @returns Array of FFmpeg command-line arguments for video encoding.
    *
@@ -1601,26 +1621,27 @@ export class FfmpegOptions {
 
     // Hardware path. Pre-compute shared state once and dispatch to the per-platform handler. Each handler owns its platform's full encoder story: codec selection,
     // profile encoding (string vs. numeric), level override, bitrate / quality-mode fork (-q:v / -b:v / -global_quality), and any platform-specific flags like
-    // -allow_sw / -realtime / -reset_timestamps. The dispatcher prepends the init-device args so that concern lives in one place.
+    // -allow_sw / -realtime / -reset_timestamps. The dispatcher prepends the init-device args and appends the timing arguments that close the list, so each of those
+    // concerns lives in one place.
     const context = this.#hardwareStreamContext(resolved);
 
     switch(this.#codecSupport.hostSystem) {
 
       case "macOS.Apple":
 
-        return [ ...context.init, ...this.#macOSAppleStreamEncoderArgs(resolved, context) ];
+        return [ ...context.init, ...this.#macOSAppleStreamEncoderArgs(resolved, context), ...FRAME_TIMING_ARGS ];
 
       case "macOS.Intel":
 
-        return [ ...context.init, ...this.#macOSIntelStreamEncoderArgs(resolved, context) ];
+        return [ ...context.init, ...this.#macOSIntelStreamEncoderArgs(resolved, context), ...FRAME_TIMING_ARGS ];
 
       case "raspbian":
 
-        return [ ...context.init, ...this.#raspbianStreamEncoderArgs(resolved, context) ];
+        return [ ...context.init, ...this.#raspbianStreamEncoderArgs(resolved, context), ...FRAME_TIMING_ARGS ];
 
       default:
 
-        return [ ...context.init, ...this.#qsvStreamEncoderArgs(resolved, context) ];
+        return [ ...context.init, ...this.#qsvStreamEncoderArgs(resolved, context), ...FRAME_TIMING_ARGS ];
     }
   }
 
@@ -1692,9 +1713,9 @@ export class FfmpegOptions {
    *
    * - `bufsize`, `gop`, `maxrate` are the pre-formatted rate-control strings every hardware handler splices directly into its `-bufsize` / `-g:v` / `-maxrate` args.
    *   Sourced from the module-scope `bufsizeArg` / `gopArg` / `maxrateArg` helpers so the software and hardware paths share one derivation of each.
-   * - `filterChain` is the comma-joined `-filter:v` value: crop first when configured (CPU-side filter), then the platform's scaler with whatever transfers put the
-   *   frames where each step needs them, and the caller's `videoFilters` after the scaler; see `hardwareFilterChain`.
-   * - `frameRateArg` materializes the `...(fps !== inputFps ? ["-r", fps] : [])` conditional once so every handler can splat it directly.
+   * - `filterChain` is the comma-joined `-filter:v` value: a lowered rate's fps filter first, then crop when configured (CPU-side filter), then the platform's
+   *   scaler with whatever transfers put the frames where each step needs them, a raised rate's fps filter after the scaler, and the caller's `videoFilters` after
+   *   that, the fps filter placed by `frameRateChain`; see `hardwareFilterChain`.
    * - `init` is the platform-specific hardware-device init args (`-init_hw_device` / `-filter_hw_device`, emitted whenever the chain uploads on macOS or on generic
    *   QSV hosts). Prepended by the dispatcher before the handler's output.
    */
@@ -1704,7 +1725,6 @@ export class FfmpegOptions {
 
       bufsize: bufsizeArg(options),
       filterChain: this.#hardwareFilterChain(options).join(", "),
-      frameRateArg: (options.fps !== options.inputFps) ? [ "-r", options.fps.toString() ] : [],
       gop: gopArg(options),
       init: this.#getHardwareDeviceInit(options),
       maxrate: maxrateArg(options)
@@ -1732,8 +1752,7 @@ export class FfmpegOptions {
       "-filter:v", context.filterChain,
       "-g:v", context.gop,
       "-bufsize", context.bufsize,
-      "-maxrate", context.maxrate,
-      ...context.frameRateArg
+      "-maxrate", context.maxrate
     ];
 
     if(options.smartQuality) {
@@ -1770,8 +1789,7 @@ export class FfmpegOptions {
       "-b:v", bitrateArg(options),
       "-g:v", context.gop,
       "-bufsize", context.bufsize,
-      "-maxrate", context.maxrate,
-      ...context.frameRateArg
+      "-maxrate", context.maxrate
     ];
   }
 
@@ -1795,8 +1813,7 @@ export class FfmpegOptions {
       "-b:v", bitrateArg(options),
       "-g:v", context.gop,
       "-bufsize", context.bufsize,
-      "-maxrate", context.maxrate,
-      ...context.frameRateArg
+      "-maxrate", context.maxrate
     ];
   }
 
@@ -1819,8 +1836,7 @@ export class FfmpegOptions {
       "-filter:v", context.filterChain,
       "-g:v", context.gop,
       "-bufsize", context.bufsize,
-      "-maxrate", context.maxrate,
-      ...context.frameRateArg
+      "-maxrate", context.maxrate
     ];
 
     if(options.smartQuality) {
@@ -1910,15 +1926,9 @@ export class FfmpegOptions {
       ].join("; ") :
       "[0:v:0]" + [ ...lead, ...chains.flat() ].join(", ") + label(0);
 
-    // Every target's output arguments end alike:
+    // Every target's output arguments end alike, with its sample-entry tag and the timing arguments every encoded output ends with (see `FRAME_TIMING_ARGS`):
     //
     // -tag:v hvc1                       Mark the output's HEVC sample entry hvc1, the form Apple's players require. FFmpeg's own default for HEVC in MP4 is hev1.
-    // -fps_mode passthrough             Hand the encoder every frame the filter graph makes, stating the sync mode outright rather than leaving it to the default
-    //                                   FFmpeg picks by muxer.
-    // -enc_time_base:v filter           Encode in the filter graph's time base, so each frame keeps the time the graph gave it and a target at the input's rate keeps
-    //                                   the input's timescale. Without it FFmpeg encodes on the grid of the rate it guesses for the input, rounding each frame's time
-    //                                   onto it, which moves the frames of a camera whose frame times are uneven, and under the sync mode FFmpeg picks by default it
-    //                                   also drops a frame whose rounded time meets its neighbor's.
     return {
 
       decoderArgs: this.#decoderArgs(state),
@@ -1928,8 +1938,7 @@ export class FfmpegOptions {
         "-map", label(index),
         ...this.#hevcEncoderArgs(encoder, target, retimed ? target.fps : options.inputFps),
         "-tag:v", "hvc1",
-        "-fps_mode", "passthrough",
-        "-enc_time_base:v", "filter"
+        ...FRAME_TIMING_ARGS
       ]),
       retimed: plans.map(({ retimed }) => retimed)
     };

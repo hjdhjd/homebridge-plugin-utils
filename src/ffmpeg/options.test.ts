@@ -2866,7 +2866,10 @@ describe("FfmpegOptions integration (real ffmpeg binary)", { skip: !ffmpegIntegr
      * and the encoder takes what it produces - the unit snapshots lock in the argument order but cannot tell a working chain from a broken one.
      */
     const options = buildOptions({ hardwareDecoding: true, hardwareTranscoding: true });
-    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false, videoFilters: CALLER_VIDEO_FILTERS });
+
+    // A small request keeps the caller filters' motion interpolation cheap, because the chain scales ahead of them. The chain's shape is what the row proves, and
+    // interpolating full-size frames would only slow it.
+    const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, hardwareDecoding: false, height: 180, videoFilters: CALLER_VIDEO_FILTERS, width: 320 });
     const result = await runFfmpeg(t.signal, args);
 
     assert.equal(result.exitCode, 0, "VideoToolbox + caller videoFilters args must be accepted by FFmpeg; stderr: " + result.stderr);

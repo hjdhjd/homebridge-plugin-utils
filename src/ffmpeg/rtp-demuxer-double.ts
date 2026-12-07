@@ -24,7 +24,7 @@
  */
 import { HbpuAbortError, composeSignals, isTimeoutReason, markHandled, onAbort } from "../util.ts";
 import type { RtpDemuxerFactory, RtpDemuxerHandle, RtpDemuxerInit } from "./rtp.ts";
-import { bindAnswerError, refusedBindError } from "./rtp-probe-socket-double.ts";
+import { bindAnswerError, refusedBindError } from "./rtp-bind-faults.ts";
 import type { TestSocketBind } from "./rtp-probe-socket-double.ts";
 import { inputPortError } from "./rtp-port.ts";
 

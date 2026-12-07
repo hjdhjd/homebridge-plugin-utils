@@ -5,7 +5,7 @@
  * kernel would grant, and a socket closed while its bind is pending.
  */
 import type { RtpProbeSocket, RtpProbeSocketFactory } from "./rtp.ts";
-import { TestProbeSocketFactory, refusedBindError, settle } from "../testing/index.ts";
+import { TestProbeSocketFactory, settle } from "../testing/index.ts";
 import { assertEachSubject, captureUncaughtExceptions, settlement } from "./process-parity.helpers.ts";
 import { describe, test } from "node:test";
 import { HbpuAbortError } from "../util.ts";
@@ -66,14 +66,6 @@ describe("TestProbeSocketFactory - binds and their answers", () => {
     assert.ok(error instanceof Error, "the refused bind raises an Error");
     assert.deepEqual({ code: error.code, message: error.message, port: error.port, syscall: error.syscall },
       { code: "EADDRINUSE", message: "bind EADDRINUSE 0.0.0.0:" + FIRST_PORT.toString(), port: FIRST_PORT, syscall: "bind" });
-  });
-
-  test("refusedBindError builds an Error carrying EADDRINUSE, bind and the port it is handed, its message naming the IPv4 any-address and that port", () => {
-
-    const { code, message, port, syscall } = refusedBindError(SECOND_PORT);
-
-    assert.deepEqual({ code, message, port, syscall }, { code: "EADDRINUSE", message: "bind EADDRINUSE 0.0.0.0:" + SECOND_PORT.toString(), port: SECOND_PORT,
-      syscall: "bind" });
   });
 
   test("each bind is answered inside the call, and with deferred on a later turn of the event loop, past the tick and microtask queues", async () => {

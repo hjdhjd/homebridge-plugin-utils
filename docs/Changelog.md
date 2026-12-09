@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.11.0 (2026-12-09)
+  * Breaking change: the FFmpeg options assume FFmpeg 8 or later, the release ffmpeg-for-homebridge ships, with no arguments shaped around an older one. If your users can point your plugin at an FFmpeg of their own, ask them for 8 or later when you rebuild against this release.
+  * New feature: HEVC and Opus transcoding for HomeKit's newer camera form in iOS 27. `planTranscode` tells you whether a camera's stream needs converting and how each output will be made, copying what already fits and encoding the rest, and `FfmpegTranscodeProcess` decodes the camera's fMP4 stream once and writes every output you ask for as HEVC and Opus fMP4...each segment carrying the time the camera captured it. How many outputs, at what size and bitrate, and on what hardware are your plugin's to choose. To stop reading an output, abort the signal you handed its `stream()`, since a reader waiting on a segment ends at once only that way. `transcodeProcessFactory` builds the process in production, and `TestTranscodeProcess` on the testing entry stands in for it in your tests.
+  * New feature: `hevcPipeline` and `opusEncoder` build the HEVC and Opus sides of an FFmpeg command line, encoding HEVC on the host's hardware where it can and with libx265 everywhere else, and `transcodingSupport` tells you which of those encoders the host's FFmpeg offers.
+  * New feature: `describeInitSegment` reads a camera's fMP4 stream from its initialization segment - its video codec, size and timescale, and its audio codec - and `readVideoSampleTimes` reads when each frame of a fragment plays. `readProducerReferenceTime` and `makeProducerReferenceTime` read and write the box that records when a fragment was captured.
+  * Improvement: an FFmpeg process can open further output pipes, and an fMP4 process can write several fMP4 outputs from one FFmpeg run, each with its own segment reader.
+  * Improvement: livestreams and recordings parse a camera's fMP4 stream with less work, joining a box that arrives in pieces just once.
+  * Fix: the H.264 livestream and recording encoders keep every frame of a camera whose frames arrive unevenly, where before such a camera could drop frames and stutter. Every frame-rate change goes through FFmpeg's `fps` filter, so don't add your own `-r` or `-fps_mode` after the arguments `streamEncoder` or `recordEncoder` hand you...FFmpeg refuses the first, and the second makes it repeat frames without end.
+  * Housekeeping.
+
 ## 2.10.0 (2026-12-01)
   * Breaking change: the Homebridge test double needs Homebridge 2.5.1 or later, and `loadHomebridge` tells you so when it finds an older one. Move your development dependency to Homebridge 2.5.1 when you rebuild against this release.
   * Breaking change: the test clock keeps its wall clock apart from its monotonic clock, as the platform does. Its timers run on `monotonic()`, which starts decades from `now()`, so a test that mixes the two fails rather than passing by chance, and `stepWall` jumps the wall clock forward or back without moving a timer, where `advance` only moves forward. Read `nextDeadline` against `clock.monotonic()` and turn a backward `advance` into `stepWall` when you rebuild against this release.

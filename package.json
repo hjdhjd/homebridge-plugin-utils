@@ -1,6 +1,6 @@
 {
   "name": "homebridge-plugin-utils",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "displayName": "Homebridge Plugin Utilities",
   "description": "Opinionated utilities to provide common capabilities and create rich configuration webUI experiences for Homebridge plugins.",
   "author": {
@@ -73,9 +73,9 @@
     "hblog": "dist/logclient/cli.js"
   },
   "devDependencies": {
-    "@homebridge/ciao": "1.4.1",
+    "@homebridge/ciao": "1.4.2",
     "@homebridge/hap-nodejs": "2.3.1",
-    "@stylistic/eslint-plugin": "6.0.1",
+    "@stylistic/eslint-plugin": "6.1.0",
     "@types/node": "26.6.11",
     "aedes": "1.0.2",
     "eslint": "9.39.2",
@@ -84,10 +84,10 @@
     "typedoc": "0.28.20",
     "typedoc-plugin-markdown": "4.14.1",
     "typescript": "5.9.3",
-    "typescript-eslint": "8.74.0"
+    "typescript-eslint": "8.75.0"
   },
   "dependencies": {
     "mqtt": "5.17.0",
-    "undici": "8.14.0"
+    "undici": "8.14.1"
   }
 }

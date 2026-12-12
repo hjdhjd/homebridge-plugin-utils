@@ -1062,14 +1062,30 @@ describe("FfmpegOptions - streamEncoder (hardware paths)", () => {
     assertHasArg(args, "-codec:v", "libx264");
   });
 
-  test("QSV without smart quality uses -b:v instead of -global_quality", () => {
+  test("QSV smart quality holds its quality under a ceiling of twice the target bitrate", () => {
 
-    // Mirror of the macOS / Intel smart-quality-off paths: when the caller opts out of smart quality, QSV switches from intelligent-constant-quality to a fixed average
-    // bitrate via -b:v.
+    // FFmpeg honors -global_quality beside a -maxrate only when a -b:v that differs from the ceiling comes with them. Drop the -b:v and it encodes at a fixed quantizer
+    // of its own; make the two equal and it encodes at constant bitrate. Either one discards the quality, so we check the relationship at more than one bitrate.
+    const { options } = makeOptions(QSV_CODECS, HW_TRANSCODE);
+
+    for(const { bitrate, ceiling, target } of [ { bitrate: 1000, ceiling: "2000k", target: "1936k" }, { bitrate: 2000, ceiling: "4000k", target: "3936k" } ]) {
+
+      const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, bitrate, smartQuality: true });
+
+      assertHasArg(args, "-global_quality", "20");
+      assertHasArg(args, "-maxrate", ceiling);
+      assertHasArg(args, "-b:v", target);
+    }
+  });
+
+  test("QSV without smart quality uses constant bitrate instead of -global_quality", () => {
+
+    // When the caller opts out of smart quality, QSV holds the target bitrate: -b:v equal to -maxrate selects constant bitrate.
     const { options } = makeOptions(QSV_CODECS, HW_TRANSCODE);
     const args = options.streamEncoder({ ...BASE_ENCODER_OPTIONS, smartQuality: false });
 
     assertHasArg(args, "-b:v", "3000k");
+    assertHasArg(args, "-maxrate", "3000k");
     assert.equal(args.includes("-global_quality"), false, "QSV with smartQuality=false must not emit -global_quality");
   });
 
@@ -1261,8 +1277,9 @@ describe("FfmpegOptions - recordEncoder", () => {
     assertHasArg(args, "-codec:v", "h264_qsv");
     assert.equal(args.includes("-global_quality"), false, "recordEncoder forces smartQuality=false, so QSV's -global_quality must not appear");
 
-    // With smartQuality forced off, QSV emits the -b:v bitrate arg instead of -global_quality.
+    // With smartQuality forced off, -maxrate equals -b:v, so QSV encodes at constant bitrate.
     assertHasArg(args, "-b:v", "3000k");
+    assertHasArg(args, "-maxrate", "3000k");
   });
 });
 
@@ -1914,7 +1931,7 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
     ]);
   });
 
-  test("generic QSV full HW with smart quality (global_quality + vpp_qsv)", () => {
+  test("generic QSV full HW with smart quality (global_quality under its ceiling + vpp_qsv)", () => {
 
     const { options } = makeOptions(QSV_CODECS, HW_TRANSCODE);
 
@@ -1928,7 +1945,8 @@ describe("FfmpegOptions - command-line snapshots (golden)", () => {
       "-filter:v", VPP_QSV_1080P,
       "-g:v", "60",
       "-bufsize", "6000k",
-      "-maxrate", "3064k",
+      "-maxrate", "6000k",
+      "-b:v", "5936k",
       "-global_quality", "20",
       ...TIMING_ARGS
     ]);
@@ -2112,7 +2130,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-filter:v", VPP_QSV_1080P + ", hwdownload, format=nv12" + callerTail,
       "-g:v", "60",
       "-bufsize", "6000k",
-      "-maxrate", "3064k",
+      "-maxrate", "6000k",
+      "-b:v", "5936k",
       "-global_quality", "20",
       ...TIMING_ARGS
     ]);
@@ -2231,7 +2250,8 @@ describe("FfmpegOptions - videoFilters boundary (caller-supplied CPU-side filter
       "-filter:v", VPP_QSV_1080P,
       "-g:v", "60",
       "-bufsize", "6000k",
-      "-maxrate", "3064k",
+      "-maxrate", "6000k",
+      "-b:v", "5936k",
       "-global_quality", "20",
       ...TIMING_ARGS
     ];

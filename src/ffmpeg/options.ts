@@ -164,8 +164,9 @@ export interface AudioEncoderOptions {
  * @property profile             - H.264 profile for output.
  * @property smartQuality        - Optional. Enables variable-bitrate quality-constrained encoding on encoders that support it - libx264 (`-crf 20`), Apple Silicon
  *                                 VideoToolbox (`-q:v 90`), and Intel QSV (`-global_quality 20`). Intel VideoToolbox and v4l2m2m have no quality-constraint mode and
- *                                 always emit a fixed `-b:v` regardless. In all cases, `smartQuality` also adds `HOMEKIT_STREAMING_HEADROOM` to `-maxrate`, giving the
- *                                 encoder a narrow band of variation above the target bitrate. Defaults to `true`.
+ *                                 always emit a fixed `-b:v` regardless. Intel QSV caps its quality at twice the target bitrate. Everywhere else, `smartQuality` adds
+ *                                 `HOMEKIT_STREAMING_HEADROOM` to `-maxrate`, giving the encoder a narrow band of variation above the target bitrate. Defaults to
+ *                                 `true`.
  * @property videoFilters        - Optional. Caller-supplied CPU-side video filters, run in caller order after the encoder's own crop and scale filters. They always
  *                                 run in system memory - the encoder's chain brings frames there ahead of them and hands their output on to a hardware encoder - so
  *                                 callers never reason about GPU residency. On VideoToolbox they move the whole chain onto the CPU, down to where the decoder hands
@@ -391,9 +392,9 @@ function maxrateArg(options: VideoEncoderOptions): string {
   return (options.bitrate + (options.smartQuality ? HOMEKIT_STREAMING_HEADROOM : 0)).toString() + "k";
 }
 
-// `-b:v` value, in kbps. Emitted on the libx264 / macOS.Intel / raspbian paths, on the smartQuality-off branches of every encoder that has a quality-constrained
-// mode, and on every HEVC target, which formats its peak bitrate through it too. Extracted here so every `-b:v` emission across the class flows through a single
-// formatter, matching the gop/bufsize/maxrate pattern.
+// `-b:v` value, in kbps. Emitted on the libx264 / macOS.Intel / QSV / raspbian paths, on the smartQuality-off branches of every encoder that has a quality-constrained
+// mode, and on every HEVC target. QSV's quality ceiling and an HEVC target's peak bitrate are formatted through it too. Extracted here so every `-b:v` emission across
+// the class flows through a single formatter, matching the gop/bufsize/maxrate pattern.
 function bitrateArg(options: Pick<VideoEncoderOptions, "bitrate">): string {
 
   return options.bitrate.toString() + "k";
@@ -1757,7 +1758,7 @@ export class FfmpegOptions {
 
     if(options.smartQuality) {
 
-      // -q:v 90 lets VideoToolbox vary bitrate to achieve target visual quality, capped by -maxrate. Apple Silicon-specific; pairs with the hardware encoder's ICQ mode.
+      // -q:v 90 lets VideoToolbox vary bitrate to achieve target visual quality, capped by -maxrate. Apple Silicon-specific.
       args.push("-q:v", "90");
     } else {
 
@@ -1820,9 +1821,11 @@ export class FfmpegOptions {
   /**
    * Emit hardware-encode args for Intel QSV using `h264_qsv`.
    *
-   * QSV supports its own quality-constraint mode via `-global_quality` (intelligent constant quality / ICQ), analogous to VideoToolbox's `-q:v` on Apple Silicon. When
-   * smart quality is off, falls back to `-b:v`. `-level:v 0` lets the QSV encoder pick its own level - the hardware encoder handles this better than honoring an
-   * explicit HomeKit-requested level.
+   * FFmpeg picks QSV's rate control from the combination of flags it is given. `-global_quality` beside a `-b:v` and a higher `-maxrate` selects quality-defined variable
+   * bitrate (QVBR), which holds a visual quality under a bitrate ceiling, analogous to VideoToolbox's `-q:v` on Apple Silicon. `-b:v` beside an equal `-maxrate` selects
+   * constant bitrate, which is what we use when smart quality is off. Both need `-b:v`...without it, a `-maxrate` makes FFmpeg discard the quality and the ceiling alike
+   * and encode at a fixed quantizer of its own. `-level:v 0` lets the QSV encoder pick its own level - the hardware encoder handles this better than honoring an explicit
+   * HomeKit-requested level.
    */
   #qsvStreamEncoderArgs(options: ResolvedVideoEncoderOptions, context: HardwareStreamContext): string[] {
 
@@ -1835,17 +1838,24 @@ export class FfmpegOptions {
       "-noautoscale",
       "-filter:v", context.filterChain,
       "-g:v", context.gop,
-      "-bufsize", context.bufsize,
-      "-maxrate", context.maxrate
+      "-bufsize", context.bufsize
     ];
 
     if(options.smartQuality) {
 
-      // -global_quality 20 is QSV's intelligent-constant-quality mode, analogous to -q:v 90 on Apple VT but scaled differently.
-      args.push("-global_quality", "20");
+      // We let a complex scene spend up to twice the target bitrate to hold its quality. The ceiling scales with the target, so a stream meant for a slow connection
+      // stays proportionately small.
+      const ceiling = 2 * options.bitrate;
+
+      // -maxrate                        The ceiling on the bitrate.
+      // -b:v                            QSV holds this as an average even while it targets a quality, so we set it just below the ceiling...at the target bitrate, a
+      //                                 scene that stays busy would settle back to it and lose the quality we're after. It can't equal the ceiling, which would select
+      //                                 constant bitrate.
+      // -global_quality 20              The visual quality to hold, from 1, the best, to 51.
+      args.push("-maxrate", bitrateArg({ bitrate: ceiling }), "-b:v", bitrateArg({ bitrate: ceiling - HOMEKIT_STREAMING_HEADROOM }), "-global_quality", "20");
     } else {
 
-      args.push("-b:v", bitrateArg(options));
+      args.push("-maxrate", context.maxrate, "-b:v", bitrateArg(options));
     }
 
     return args;

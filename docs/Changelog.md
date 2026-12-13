@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.11.2 (2026-12-13)
+  * Housekeeping.
+
 ## 2.11.1 (2026-12-12)
   * Fix: on Intel Quick Sync, H.264 livestreams honor `smartQuality`, where before FFmpeg ignored both the quality and the bitrate it was given and encoded at a fixed quality of its own. A stream now holds its quality through a busy scene by spending up to twice the bitrate your plugin asks for...turn `smartQuality` off for a stream that must stay within its bitrate. Recordings, which never use `smartQuality`, encode as before.
   * Housekeeping.

@@ -780,7 +780,7 @@ describe("BackpressureWriter - paced write teardown", () => {
       const origin = clock.monotonic();
       const stream = new PassThrough();
       const wire = wireOf(stream);
-      let outcome: Promise<unknown> = Promise.resolve();
+      let outcome: Promise<unknown>;
 
       {
 
@@ -1600,7 +1600,7 @@ describe("BackpressureWriter - paced write start and teardown", () => {
       const origin = clock.monotonic();
       const stream = new PassThrough();
       const wire = wireOf(stream);
-      let outcome: Promise<unknown> = Promise.resolve();
+      let outcome: Promise<unknown>;
 
       {
 

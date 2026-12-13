@@ -725,7 +725,7 @@ test("an await using scope has released the port by its next statement", async (
   await assertNoUnhandledRejections(async () => {
 
     const log = capturingLog();
-    let port = 0;
+    let port: number;
 
     {
 

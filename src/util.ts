@@ -1184,6 +1184,7 @@ export function parseJson({ remedy, subject, text }: { remedy?: string; subject:
 
     // The parser's own error is deliberately not attached as the cause. formatErrorMessage renders every message down a cause chain, so a cause would carry the
     // quoted text straight back out wherever this error is reported through it.
+    // eslint-disable-next-line preserve-caught-error
     throw new Error(subject + " is not valid JSON" + location + "." + ((remedy !== undefined) ? " " + remedy : ""));
   }
 }

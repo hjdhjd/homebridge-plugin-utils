@@ -53,6 +53,13 @@
     "sourceMap": true,
     "strict": true,
     "target": "ES2024",
+
+    /* Node's global types are named here rather than left to whatever automatic inclusion the compiler applies. Every family project runs on Node and needs
+     * `process`, `Buffer` and the `node:` modules in every file, including a lone file that a project service lints outside any project, where no dependency's own
+     * reference to Node's types is there to pull them in.
+     */
+    "types": [ "node" ],
+
     "verbatimModuleSyntax": true
   }
 }

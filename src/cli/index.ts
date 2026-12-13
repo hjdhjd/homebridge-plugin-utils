@@ -389,7 +389,7 @@ async function stampWebUiLoader({ absDest, loader, packageName, pluginRoot, spli
 
     const message = (error instanceof Error) ? error.message : String(error);
 
-    throw new Error("The webUI mirror succeeded but stamping the loader in " + indexPath + " failed: " + message + (message.endsWith(".") ? "" : "."));
+    throw new Error("The webUI mirror succeeded but stamping the loader in " + indexPath + " failed: " + message + (message.endsWith(".") ? "" : "."), { cause: error });
   }
 }
 

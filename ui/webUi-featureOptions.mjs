@@ -1603,7 +1603,7 @@ export class webUiFeatureOptions {
 
     // The cycle this call observed, captured when the drain settles rather than at entry, and the store this call drained (null until it drains one). The hold is
     // a fact about a store rather than about a cycle, which is what lets it be released on a store whose cycle has since died.
-    let observedSignal = null;
+    let observedSignal;
     let observedStore = null;
     let drained = null;
     let held = false;

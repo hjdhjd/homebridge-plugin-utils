@@ -252,7 +252,7 @@ export async function loadConfigFile(path: string, options: LoadConfigFileOption
       return undefined;
     }
 
-    throw new Error("Unable to read the config file " + path + ": " + formatErrorMessage(error) + ".");
+    throw new Error("Unable to read the config file " + path + ": " + formatErrorMessage(error) + ".", { cause: error });
   }
 
   // A parse failure is reported by where it happened, carrying no content from the file, so a credential stored in it can never reach the terminal through this

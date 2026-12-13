@@ -681,7 +681,7 @@ export class FfmpegOptions {
     // platform-specific autopromotion - in one contiguous block, so interdependencies (raspbian's GPU-mem gate affecting both capabilities, QSV's transcoding ->
     // decoding autopromote) read locally rather than scattered across shared decoding / transcoding switches. The returned platform label decorates the final
     // "enabled" log line so readers can distinguish the variant at a glance without re-deriving it from the host system.
-    let platformLabel = "";
+    let platformLabel: string;
 
     switch(this.#codecSupport.hostSystem) {
 

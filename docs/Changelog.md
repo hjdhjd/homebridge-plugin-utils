@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.11.1 (2026-12-12)
+  * Fix: on Intel Quick Sync, H.264 livestreams honor `smartQuality`, where before FFmpeg ignored both the quality and the bitrate it was given and encoded at a fixed quality of its own. A stream now holds its quality through a busy scene by spending up to twice the bitrate your plugin asks for...turn `smartQuality` off for a stream that must stay within its bitrate. Recordings, which never use `smartQuality`, encode as before.
+  * Housekeeping.
+
 ## 2.11.0 (2026-12-09)
   * Breaking change: the FFmpeg options assume FFmpeg 8 or later, the release ffmpeg-for-homebridge ships, with no arguments shaped around an older one. If your users can point your plugin at an FFmpeg of their own, ask them for 8 or later when you rebuild against this release.
   * New feature: HEVC and Opus transcoding for HomeKit's newer camera form in iOS 27. `planTranscode` tells you whether a camera's stream needs converting and how each output will be made, copying what already fits and encoding the rest, and `FfmpegTranscodeProcess` decodes the camera's fMP4 stream once and writes every output you ask for as HEVC and Opus fMP4...each segment carrying the time the camera captured it. How many outputs, at what size and bitrate, and on what hardware are your plugin's to choose. To stop reading an output, abort the signal you handed its `stream()`, since a reader waiting on a segment ends at once only that way. `transcodeProcessFactory` builds the process in production, and `TestTranscodeProcess` on the testing entry stands in for it in your tests.

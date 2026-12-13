@@ -1,6 +1,6 @@
 {
   "name": "homebridge-plugin-utils",
-  "version": "2.11.0",
+  "version": "2.11.1",
   "displayName": "Homebridge Plugin Utilities",
   "description": "Opinionated utilities to provide common capabilities and create rich configuration webUI experiences for Homebridge plugins.",
   "author": {
@@ -76,7 +76,7 @@
     "@homebridge/ciao": "1.4.2",
     "@homebridge/hap-nodejs": "2.3.1",
     "@stylistic/eslint-plugin": "6.1.0",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "aedes": "1.0.2",
     "eslint": "9.39.2",
     "happy-dom": "21.0.4",

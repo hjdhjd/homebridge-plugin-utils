@@ -27,3 +27,14 @@ body:
       description: Please describe alternative approaches you've explored or considered to address the requested feature.
     validations:
       required: true
+  - type: dropdown
+    id: ai-assistance
+    attributes:
+      label: AI assistance
+      description: Did you use AI to help with this report? It's fine either way...knowing up front helps me weigh what I'm reading.
+      options:
+        - "No"
+        - "Yes, to help write it"
+        - "Yes, to help analyze the problem, logs, or code"
+    validations:
+      required: true

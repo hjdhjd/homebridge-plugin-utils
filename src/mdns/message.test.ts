@@ -334,13 +334,13 @@ describe("parseDnsMessage - records", () => {
     assert.equal(other.kind, "other");
     assert.equal(text.kind, "txt");
 
-    // The kind was asserted just above, so each cast below narrows to that arm's own shape rather than testing it. The name is 9 bytes at offset 12 and the
-    // fixed fields are 10, so the first record's rdata begins at 31; the second name is a 2-byte pointer, so its rdata begins at 46 and its first string's
-    // bytes at 47.
-    assert.equal((other as { rdata: Buffer }).rdata.buffer, datagram.buffer);
-    assert.equal((other as { rdata: Buffer }).rdata.byteOffset, datagram.byteOffset + 31);
+    // The kind assertions just above narrow each record to its own arm, so the fields below are read directly. The name is 9 bytes at offset 12 and the fixed
+    // fields are 10, so the first record's rdata begins at 31; the second name is a 2-byte pointer, so its rdata begins at 46 and its first string's bytes at
+    // 47.
+    assert.equal(other.rdata.buffer, datagram.buffer);
+    assert.equal(other.rdata.byteOffset, datagram.byteOffset + 31);
 
-    const strings = (text as { strings: readonly Buffer[] }).strings;
+    const strings = text.strings;
 
     assert.equal(expectAt(strings, 0, "the first string").buffer, datagram.buffer);
     assert.equal(expectAt(strings, 0, "the first string").byteOffset, datagram.byteOffset + 47);
@@ -359,7 +359,7 @@ describe("parseDnsMessage - records", () => {
     const record = expectAt(message.answers, 0, "the SRV record");
 
     assert.equal(record.kind, "srv");
-    assert.deepEqual((record as { target: readonly string[] }).target, [ "host", "local" ]);
+    assert.deepEqual(record.target, [ "host", "local" ]);
   });
 
   test("P13: reads a whole service advertisement back with every name in full", () => {
@@ -635,8 +635,8 @@ describe("encodeDnsMessage - rdata", () => {
     const record = expectAt(message.answers, 0, "the TXT record");
 
     assert.equal(record.kind, "txt");
-    assert.deepEqual((record as { strings: readonly Buffer[] }).strings, [Buffer.alloc(0)]);
-    assert.equal(txtEntries(record as never).size, 0);
+    assert.deepEqual(record.strings, [Buffer.alloc(0)]);
+    assert.equal(txtEntries(record).size, 0);
   });
 
   test("E7: round-trips every address through the RFC 5952 presentation", () => {

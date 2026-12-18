@@ -18,6 +18,8 @@ ready/exit are [Promise](https://developer.mozilla.org/en-US/docs/Web/JavaScript
 Key features:
 
 - Spawn-on-construction. No `start()` step, no configure-then-run.
+- Further output pipes for a subclass whose command line writes more than one output, asked for through the constructor and read through `_outputPipes`. A process
+  that asks for none spawns with Node's default stdio.
 - [AbortSignal](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal)-driven teardown. Node's native `spawn({ signal, killSignal })` owns the kill path; no manual SIGKILL fallback timer.
 - `ready` promise resolves when FFmpeg produces its first stderr byte (the earliest reliable "we are actually running" signal).
 - `exited` promise resolves with the child's exit code and signal once it terminates. Rejects with `signal.reason` only when the child never started (e.g., `ENOENT`).
@@ -37,7 +39,8 @@ Base class providing FFmpeg process management with signal-driven lifecycle.
 
 Construction spawns the child immediately. The composed `this.signal` is the single source of truth for the process's lifetime: external `abort()`, a parent signal
 firing, a non-zero exit, a spawn failure, and (optionally) a startup-timeout all converge on the same signal. Subclasses register additional `"abort"` listeners on
-`this.signal` rather than overriding `abort()` or `[Symbol.asyncDispose]`.
+`this.signal` rather than overriding `abort()`, and a subclass with parts of its own extends `[Symbol.asyncDispose]` after the base's, awaiting its parts once the
+base's disposal has ended the process.
 
 #### Examples
 
@@ -79,7 +82,11 @@ controller.abort();
 ##### Constructor
 
 ```ts
-new FfmpegProcess(options, init?): FfmpegProcess;
+new FfmpegProcess(
+   options, 
+   init?, 
+   furtherOutputs?
+): FfmpegProcess;
 ```
 
 Construct and spawn a new FFmpeg process.
@@ -89,10 +96,11 @@ event for a spawn failure). There is no separate `start()` step.
 
 ###### Parameters
 
-| Parameter | Type | Description |
-| ------ | ------ | ------ |
-| `options` | [`FfmpegOptions`](options.md#ffmpegoptions) | Shared [FfmpegOptions](options.md#ffmpegoptions) configuration (codec support, logger, debug flag, name). |
-| `init?` | [`FfmpegProcessInit`](#ffmpegprocessinit) | Optional init options. See [FfmpegProcessInit](#ffmpegprocessinit). |
+| Parameter | Type | Default value | Description |
+| ------ | ------ | ------ | ------ |
+| `options` | [`FfmpegOptions`](options.md#ffmpegoptions) | `undefined` | Shared [FfmpegOptions](options.md#ffmpegoptions) configuration (codec support, logger, debug flag, name). |
+| `init?` | [`FfmpegProcessInit`](#ffmpegprocessinit) | `{}` | Optional init options. See [FfmpegProcessInit](#ffmpegprocessinit). |
+| `furtherOutputs?` | `number` | `0` | Optional. The number of output pipes the child is spawned with after its standard streams, for a subclass whose command line writes more than one output. Each is read through `_outputPipes`, and only a subclass can read one, so the count is a parameter here rather than a field of the public init. Defaults to none, and a process that asks for none is spawned with Node's default stdio. |
 
 ###### Returns
 
@@ -257,6 +265,7 @@ yet be built when the callback is asked.
 #### Extended by
 
 - [`FfmpegExecInit`](exec.md#ffmpegexecinit)
+- [`FfmpegTranscodeInit`](fmp4-transcode.md#ffmpegtranscodeinit)
 - [`FfmpegRecordingInit`](record.md#ffmpegrecordinginit)
 - [`FfmpegLivestreamInit`](record.md#ffmpeglivestreaminit)
 - [`FfmpegStreamingInit`](stream.md#ffmpegstreaminginit)

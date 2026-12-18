@@ -47,6 +47,13 @@ The design decisions are driven by my own needs as I continue to create, evolve,
 | [ffmpeg/exec-process-double](ffmpeg/exec-process-double.md) | An FFmpeg-free [ExecProcess](ffmpeg/exec.md#execprocess) test double. |
 | [ffmpeg/fmp4](ffmpeg/fmp4.md) | ISO BMFF (fMP4) box parsing utilities for working with fragmented MP4 data. |
 | [ffmpeg/fmp4-builders](ffmpeg/fmp4-builders.md) | Shared ISO BMFF (fMP4) byte-level construction builders. |
+| [ffmpeg/fmp4-capture-carry](ffmpeg/fmp4-capture-carry.md) | The capture-time carry a transcoding process dates its outputs through: what it reads of the input, the rule each output's anchor is set by, and why it stands down. |
+| [ffmpeg/fmp4-command-line](ffmpeg/fmp4-command-line.md) | The pieces every fMP4 command line is built from: the arguments that open it, from the global flags through the input, and the arguments that end each output it writes, through that output's pipe. |
+| [ffmpeg/fmp4-transcode](ffmpeg/fmp4-transcode.md) | One FFmpeg process that decodes a plugin's fMP4 stream once and writes each output it asks for as HEVC and Opus fMP4, for HomeKit's newer camera form. |
+| [ffmpeg/fmp4-transcode-channel](ffmpeg/fmp4-transcode-channel.md) | The hand-off of one transcoding output to its reader, as `TranscodeOutputChannel` makes it. |
+| [ffmpeg/fmp4-transcode-plan](ffmpeg/fmp4-transcode-plan.md) | Whether a camera's fMP4 stream needs converting for HomeKit's newer camera form, and what converting it takes. |
+| [ffmpeg/fmp4-transcode-process-double](ffmpeg/fmp4-transcode-process-double.md) | An FFmpeg-free [TranscodeProcess](ffmpeg/fmp4-transcode.md#transcodeprocess) test double. |
+| [ffmpeg/fmp4-transcode-setup](ffmpeg/fmp4-transcode-setup.md) | What a transcoding process builds from once its plan admits it, and the rule each output of a transcode is planned by. |
 | [ffmpeg/hap-enums](ffmpeg/hap-enums.md) | Mirrors HAP protocol const enum values that HomeKit camera plugins need at value-side runtime. `verbatimModuleSyntax` disallows value imports of ambient const enums, so the numeric and string contracts from hap-nodejs must be re-declared at value-side. Centralizing the mirrors here gives every consumer a single import path and a single update point if upstream `hap-nodejs` ever changes a value. |
 | [ffmpeg/livestream-process-double](ffmpeg/livestream-process-double.md) | An FFmpeg-free [LivestreamProcess](ffmpeg/record.md#livestreamprocess) test double. |
 | [ffmpeg/mp4-assembler](ffmpeg/mp4-assembler.md) | AsyncDisposable fMP4 segment assembler. |
@@ -58,6 +65,7 @@ The design decisions are driven by my own needs as I continue to create, evolve,
 | [ffmpeg/record](ffmpeg/record.md) | fMP4 FFmpeg processes for HomeKit Secure Video (HKSV) events and livestreaming. |
 | [ffmpeg/recording-process-double](ffmpeg/recording-process-double.md) | Reusable test doubles for the recording dependency-inversion boundary. |
 | [ffmpeg/rtp](ffmpeg/rtp.md) | Signal-driven RTP/RTCP demultiplexing, FFmpeg keepalive heartbeat, and UDP port reservation for FFmpeg-based HomeKit livestreaming. |
+| [ffmpeg/rtp-bind-faults](ffmpeg/rtp-bind-faults.md) | The bind faults every socket double the package ships shares: the check a scripted answer is read through, and the error a refused bind raises. |
 | [ffmpeg/rtp-demuxer-double](ffmpeg/rtp-demuxer-double.md) | A socket-free [RtpDemuxerHandle](ffmpeg/rtp.md#rtpdemuxerhandle) test double. |
 | [ffmpeg/rtp-parser](ffmpeg/rtp-parser.md) | Pure stateful byte-to-record parser for RTP and RTCP datagrams multiplexed on a single UDP port per RFC 5761. |
 | [ffmpeg/rtp-port](ffmpeg/rtp-port.md) | The port rule the two-way audio demuxer shares with its doubles. |
@@ -108,6 +116,7 @@ The design decisions are driven by my own needs as I continue to create, evolve,
 | [testing/runtime-floor](testing/runtime-floor.md) | The shared machinery behind an engines-keyed conformance guard. |
 | [testing/type-assertions](testing/type-assertions.md) | The type-level assertion helpers a suite states an exact-type claim with. |
 | [timer-registry](timer-registry.md) | A lifetime-bounded registry of callback timers. |
+| [token-lifecycle](token-lifecycle.md) | A holder for a plugin's OAuth access and refresh tokens that leaves every request and what a failure means to the plugin. |
 | [transport-error](transport-error.md) | One kind-tagged reading of whatever a transport threw. |
 | [util](util.md) | TypeScript Utilities. |
 | [wakeable-wait](wakeable-wait.md) | A wait a second party can end early under a stated reason, while the lifetime signal stays terminal. |

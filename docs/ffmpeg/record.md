@@ -11,18 +11,18 @@ fMP4 FFmpeg processes for HomeKit Secure Video (HKSV) events and livestreaming.
 This module defines an abstract base [FfmpegFMp4Process](#abstract-ffmpegfmp4process) and its concrete fMP4-mode specializations,
 [FfmpegRecordingProcess](#ffmpegrecordingprocess) for HKSV event recording (stdin pipe input, transcoded output) and
 [FfmpegLivestreamProcess](#ffmpeglivestreamprocess) for fMP4 livestreaming (RTSP input, codec copy). The base exists **solely to centralize
-composition wiring** - it owns the internal [Mp4SegmentAssembler](mp4-assembler.md#mp4segmentassembler), delegates `getInitSegment` / `segments` to it,
-and propagates assembler teardown reasons up to the process. It contains no pipeline logic and no command-line assembly;
+composition wiring** - it owns an [Mp4SegmentAssembler](mp4-assembler.md#mp4segmentassembler) for each output pipe, delegates `getInitSegment` / `segments` to the first output's,
+and propagates each assembler's teardown reasons up to the process. It contains no pipeline logic and no command-line assembly;
 the byte-to-segment pipeline lives in the assembler so this base stays composition-only.
 
-Both concrete subclasses:
+The recording and the livestream:
 
 - Spawn FFmpeg on construction and expose the inherited `signal`, `ready`, `exited`, `stdin`, `stderr`, `stderrLog`,
   `abort()`, and `[Symbol.asyncDispose]`.
-- Narrow the inherited public `stdout` to `never`, because the assembler owns the stream and a concurrent external reader
-  would race.
+- Write one output, to standard output, whose public `stdout` the base narrows to `never`, because that output's assembler owns the stream and a concurrent
+  external reader would race.
 - Build their FFmpeg arg vector via the pure helper `buildFMp4CommandLine`, which takes fully-resolved options plus
-  mode-specific hook values and returns the vector. Neither subclass calls `super()` until the arg vector is finalized,
+  mode-specific hook values and returns the vector. Each calls `super()` only once its arg vector is finalized,
   so the constructor-before-super contract is respected.
 
 The command-line hook values that differ per mode:
@@ -38,6 +38,11 @@ The command-line hook values that differ per mode:
 | `fragmentArgs`           | `[]`                                       | `-frag_duration <segmentLength * 1000>` |
 | `metadataLabel`          | `"HKSV Event"`                             | `"Livestream Buffer"`                   |
 
+The arguments that open a command line - the global flags, the decode arguments and the input - come from one function, `fMp4InputPrefix`, and the arguments
+that end an output - its fragment cadence, the muxer flags, its metadata and its sound, through the pipe it is written to - from another, `fMp4OutputTail`,
+each in the internal module `ffmpeg/fmp4-command-line`. `buildFMp4CommandLine` calls the tail once, for standard output, and a command line writing several
+outputs, as the transcoding process's does, calls it once for each, with that output's pipe.
+
 The shared pipeline primitive ([Mp4SegmentAssembler](mp4-assembler.md#mp4segmentassembler)) also means this module avoids template-method coupling between
 the base and the concrete subclasses: no abstract hook methods, no mode-specific state on the base. The base is pure lifecycle
 composition; the subclasses are pure args builders, and the recording also hands its base the ending callbacks that state its known-error line and its quiet
@@ -47,17 +52,19 @@ timeout.
 
 ### `abstract` FfmpegFMp4Process
 
-Abstract base for FFmpeg processes that produce fragmented MP4 segments on their stdout. Owns the composition wiring between the process's stdout and an internal
-[Mp4SegmentAssembler](mp4-assembler.md#mp4segmentassembler), plus the bridge that propagates assembler teardown to the process when the assembler aborts for reasons the process's own exit handler
-cannot discover on its own (watchdog timeout, source stream error).
+Abstract base for FFmpeg processes that produce fragmented MP4 segments on their output pipes, standard output first. Owns the composition wiring between each
+output pipe and an [Mp4SegmentAssembler](mp4-assembler.md#mp4segmentassembler) of its own, plus the bridge that propagates an assembler's teardown to the process when it aborts for reasons the
+process's own exit handler cannot discover on its own (watchdog timeout, source stream error), so a timeout or a failure on any output ends the process and a
+clean end of one output waits for the process's own exit.
 
 This base deliberately contains **no pipeline logic** and **no command-line assembly**. The byte-to-segment pipeline lives in [Mp4SegmentAssembler](mp4-assembler.md#mp4segmentassembler), and each
-concrete subclass builds its own FFmpeg arg vector. The base exists solely to consolidate the composition shape - internal assembler field, the delegating public
-methods, and the bridge registration - that would otherwise duplicate across every fMP4 subclass. The constructor takes only `segmentTimeout` as a mode-specific knob
-and holds no mode-specific state, so the base avoids template-method coupling with its subclasses.
+concrete subclass builds its own FFmpeg arg vector. The base exists solely to consolidate the composition shape - the assembler per output, the delegating public
+methods over the first output's assembler, and the bridge registration - that would otherwise duplicate across every fMP4 subclass. The constructor takes only
+`segmentTimeout` and the output count as mode-specific knobs and holds no mode-specific state, so the base avoids template-method coupling with its subclasses. A
+process of one output, the default, asks its base for no further pipe and reads its one output through the public members here.
 
-Subclasses must call `super(options, init, segmentTimeout?)` from their constructor, having already folded their subclass-specific init into a base-compatible
-[FfmpegProcessInit](process.md#ffmpegprocessinit) (typically by spreading their own init and setting `args` to their built command line).
+Subclasses must call `super(options, init, segmentTimeout?, outputCount?)` from their constructor, having already folded their subclass-specific init into a
+base-compatible [FfmpegProcessInit](process.md#ffmpegprocessinit) (typically by spreading their own init and setting `args` to their built command line).
 
 #### See
 
@@ -70,6 +77,7 @@ Subclasses must call `super(options, init, segmentTimeout?)` from their construc
 
 #### Extended by
 
+- [`FfmpegTranscodeProcess`](fmp4-transcode.md#ffmpegtranscodeprocess)
 - [`FfmpegRecordingProcess`](#ffmpegrecordingprocess)
 - [`FfmpegLivestreamProcess`](#ffmpeglivestreamprocess)
 
@@ -82,7 +90,7 @@ Subclasses must call `super(options, init, segmentTimeout?)` from their construc
 | <a id="signal"></a> `signal` | `public readonly` | [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) | The composed abort signal representing this process's lifetime. Aborts exactly once when the child exits, the parent signal fires, or `abort()` is called; the reason encoded on `signal.reason` names the cause (see [HbpuAbortReason](../util.md#hbpuabortreason)). Subclasses and external callers attach `"abort"` listeners to this signal when they need scope-bound teardown hooks of their own. | - | [`FfmpegProcess`](process.md#ffmpegprocess).[`signal`](process.md#signal) |
 | <a id="stderr"></a> `stderr` | `public readonly` | [`Readable`](https://nodejs.org/api/stream.html#class-streamreadable) | Readable standard error stream. Primarily useful to callers who want to observe stderr in addition to the accumulated [FfmpegProcess.stderrLog](process.md#stderrlog); most callers should prefer `stderrLog` since the class already buffers lines for them. | - | [`FfmpegProcess`](process.md#ffmpegprocess).[`stderr`](process.md#stderr) |
 | <a id="stdin"></a> `stdin` | `public readonly` | [`Writable`](https://nodejs.org/api/stream.html#class-streamwritable) | Writable standard input stream for the FFmpeg process. | - | [`FfmpegProcess`](process.md#ffmpegprocess).[`stdin`](process.md#stdin) |
-| <a id="stdout"></a> `stdout` | `public readonly` | `never` | stdout is consumed internally by the assembler. The public type is narrowed to `never` so TypeScript callers cannot accidentally attach a concurrent reader. | [`FfmpegProcess`](process.md#ffmpegprocess).[`stdout`](process.md#stdout) | - |
+| <a id="stdout"></a> `stdout` | `public readonly` | `never` | stdout is consumed internally by the first output's assembler. The public type is narrowed to `never` so TypeScript callers cannot accidentally attach a concurrent reader. | [`FfmpegProcess`](process.md#ffmpegprocess).[`stdout`](process.md#stdout) | - |
 
 #### Accessors
 
@@ -112,8 +120,8 @@ get aborted(): boolean;
 get bufferedSegments(): number;
 ```
 
-The number of assembled media segments buffered in the internal assembler but not yet pulled through [FfmpegFMp4Process.segments](#segments) - the consumer's catch-up
-reserve when the FFmpeg source stalls. Delegates to [Mp4SegmentAssembler.bufferedSegments](mp4-assembler.md#bufferedsegments).
+The number of assembled media segments buffered in the first output's assembler but not yet pulled through [FfmpegFMp4Process.segments](#segments) - the consumer's
+catch-up reserve when the FFmpeg source stalls. Delegates to [Mp4SegmentAssembler.bufferedSegments](mp4-assembler.md#bufferedsegments).
 
 ###### Returns
 
@@ -250,8 +258,8 @@ same reason.
 getInitSegment(): Promise<Buffer<ArrayBufferLike>>;
 ```
 
-Resolve with the fMP4 initialization segment (typically `ftyp` + `moov`) once it appears on stdout. Rejects with `this.signal.reason` if the process aborts before
-the initialization segment completes.
+Resolve with the first output's fMP4 initialization segment (typically `ftyp` + `moov`) once it appears on stdout. Rejects with `this.signal.reason` if the
+process aborts before the initialization segment completes.
 
 ###### Returns
 
@@ -382,7 +390,7 @@ Construct and spawn a new fMP4 livestream process.
 | <a id="signal-1"></a> `signal` | `public readonly` | [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) | The composed abort signal representing this process's lifetime. Aborts exactly once when the child exits, the parent signal fires, or `abort()` is called; the reason encoded on `signal.reason` names the cause (see [HbpuAbortReason](../util.md#hbpuabortreason)). Subclasses and external callers attach `"abort"` listeners to this signal when they need scope-bound teardown hooks of their own. | [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`signal`](#signal) |
 | <a id="stderr-1"></a> `stderr` | `public readonly` | [`Readable`](https://nodejs.org/api/stream.html#class-streamreadable) | Readable standard error stream. Primarily useful to callers who want to observe stderr in addition to the accumulated [FfmpegProcess.stderrLog](process.md#stderrlog); most callers should prefer `stderrLog` since the class already buffers lines for them. | [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`stderr`](#stderr) |
 | <a id="stdin-1"></a> `stdin` | `public readonly` | [`Writable`](https://nodejs.org/api/stream.html#class-streamwritable) | Writable standard input stream for the FFmpeg process. | [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`stdin`](#stdin) |
-| <a id="stdout-1"></a> `stdout` | `public readonly` | `never` | stdout is consumed internally by the assembler. The public type is narrowed to `never` so TypeScript callers cannot accidentally attach a concurrent reader. | [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`stdout`](#stdout) |
+| <a id="stdout-1"></a> `stdout` | `public readonly` | `never` | stdout is consumed internally by the first output's assembler. The public type is narrowed to `never` so TypeScript callers cannot accidentally attach a concurrent reader. | [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`stdout`](#stdout) |
 
 #### Accessors
 
@@ -412,8 +420,8 @@ get aborted(): boolean;
 get bufferedSegments(): number;
 ```
 
-The number of assembled media segments buffered in the internal assembler but not yet pulled through [FfmpegFMp4Process.segments](#segments) - the consumer's catch-up
-reserve when the FFmpeg source stalls. Delegates to [Mp4SegmentAssembler.bufferedSegments](mp4-assembler.md#bufferedsegments).
+The number of assembled media segments buffered in the first output's assembler but not yet pulled through [FfmpegFMp4Process.segments](#segments) - the consumer's
+catch-up reserve when the FFmpeg source stalls. Delegates to [Mp4SegmentAssembler.bufferedSegments](mp4-assembler.md#bufferedsegments).
 
 ###### Returns
 
@@ -558,8 +566,8 @@ same reason.
 getInitSegment(): Promise<Buffer<ArrayBufferLike>>;
 ```
 
-Resolve with the fMP4 initialization segment (typically `ftyp` + `moov`) once it appears on stdout. Rejects with `this.signal.reason` if the process aborts before
-the initialization segment completes.
+Resolve with the first output's fMP4 initialization segment (typically `ftyp` + `moov`) once it appears on stdout. Rejects with `this.signal.reason` if the
+process aborts before the initialization segment completes.
 
 ###### Returns
 
@@ -712,7 +720,7 @@ Construct and spawn a new HKSV recording process.
 | <a id="signal-2"></a> `signal` | `public readonly` | [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) | The composed abort signal representing this process's lifetime. Aborts exactly once when the child exits, the parent signal fires, or `abort()` is called; the reason encoded on `signal.reason` names the cause (see [HbpuAbortReason](../util.md#hbpuabortreason)). Subclasses and external callers attach `"abort"` listeners to this signal when they need scope-bound teardown hooks of their own. | [`RecordingProcess`](#recordingprocess).[`signal`](#signal-5) [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`signal`](#signal) |
 | <a id="stderr-2"></a> `stderr` | `public readonly` | [`Readable`](https://nodejs.org/api/stream.html#class-streamreadable) | Readable standard error stream. Primarily useful to callers who want to observe stderr in addition to the accumulated [FfmpegProcess.stderrLog](process.md#stderrlog); most callers should prefer `stderrLog` since the class already buffers lines for them. | [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`stderr`](#stderr) |
 | <a id="stdin-2"></a> `stdin` | `public readonly` | [`Writable`](https://nodejs.org/api/stream.html#class-streamwritable) | Writable standard input stream for the FFmpeg process. | [`RecordingProcess`](#recordingprocess).[`stdin`](#stdin-3) [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`stdin`](#stdin) |
-| <a id="stdout-2"></a> `stdout` | `public readonly` | `never` | stdout is consumed internally by the assembler. The public type is narrowed to `never` so TypeScript callers cannot accidentally attach a concurrent reader. | [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`stdout`](#stdout) |
+| <a id="stdout-2"></a> `stdout` | `public readonly` | `never` | stdout is consumed internally by the first output's assembler. The public type is narrowed to `never` so TypeScript callers cannot accidentally attach a concurrent reader. | [`FfmpegFMp4Process`](#abstract-ffmpegfmp4process).[`stdout`](#stdout) |
 
 #### Accessors
 
@@ -742,8 +750,8 @@ get aborted(): boolean;
 get bufferedSegments(): number;
 ```
 
-The number of assembled media segments buffered in the internal assembler but not yet pulled through [FfmpegFMp4Process.segments](#segments) - the consumer's catch-up
-reserve when the FFmpeg source stalls. Delegates to [Mp4SegmentAssembler.bufferedSegments](mp4-assembler.md#bufferedsegments).
+The number of assembled media segments buffered in the first output's assembler but not yet pulled through [FfmpegFMp4Process.segments](#segments) - the consumer's
+catch-up reserve when the FFmpeg source stalls. Delegates to [Mp4SegmentAssembler.bufferedSegments](mp4-assembler.md#bufferedsegments).
 
 ###### Returns
 
@@ -907,8 +915,8 @@ same reason.
 getInitSegment(): Promise<Buffer<ArrayBufferLike>>;
 ```
 
-Resolve with the fMP4 initialization segment (typically `ftyp` + `moov`) once it appears on stdout. Rejects with `this.signal.reason` if the process aborts before
-the initialization segment completes.
+Resolve with the first output's fMP4 initialization segment (typically `ftyp` + `moov`) once it appears on stdout. Rejects with `this.signal.reason` if the
+process aborts before the initialization segment completes.
 
 ###### Returns
 
@@ -1160,7 +1168,7 @@ filters, the hardware-acceleration flags, and the audio transcode decision - liv
 | <a id="codec-3"></a> `codec` | `string` | The codec for the input video stream. Valid values are `av1`, `h264`, and `hevc` (`h265` is accepted as an alias for `hevc`). Defaults to `h264`. | [`FMp4BaseOptions`](#fmp4baseoptions).[`codec`](#codec-1) |
 | <a id="enableaudio-2"></a> `enableAudio` | `boolean` | Indicates whether to enable audio or not. Defaults to `true`. | [`FMp4BaseOptions`](#fmp4baseoptions).[`enableAudio`](#enableaudio) |
 | <a id="fps"></a> `fps` | `number` | The video frames per second for the session. Defaults to 30. | - |
-| <a id="hardwaredecoding"></a> `hardwareDecoding` | `boolean` | Enable hardware-accelerated video decoding if available. Defaults to what was specified in `ffmpegOptions` when FFmpeg is at least 8.x; on an older FFmpeg the default is always `false` regardless of what `ffmpegOptions` specifies. | - |
+| <a id="hardwaredecoding"></a> `hardwareDecoding` | `boolean` | Enable hardware-accelerated video decoding if available. Defaults to what was specified in `ffmpegOptions`. | - |
 | <a id="hardwaretranscoding"></a> `hardwareTranscoding` | `boolean` | Enable hardware-accelerated video transcoding if available. Defaults to what was specified in `ffmpegOptions`. | - |
 | <a id="probesize"></a> `probesize` | `number` | Number of bytes to analyze for stream information. Defaults to 5,000,000 bytes (mirrors FFmpeg's own default probesize). | - |
 | <a id="timeshift"></a> `timeshift` | `number` | Timeshift offset for event-based recording (in milliseconds). Defaults to 0. | - |

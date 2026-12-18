@@ -20,11 +20,15 @@ a warning Homebridge logged on an API double, or a warning or an error HAP raise
 The loader resolves Homebridge from the caller's location and requires hap-nodejs from Homebridge's own entry point, because the copy a plugin's handlers meet at
 runtime is the one Homebridge loads, and a plugin's tree can hold another. HAP recognizes a status error by `instanceof` against its own copy's class, so a
 suite running on any other copy sees a handler's status turn into a generic communication failure. The same resolution reaches the classes: Homebridge's
-`exports` field opens only its index, which exports `PlatformAccessory` and `Logger` as types alone and Homebridge's API class and bridge service not at all, so
-the loader imports `dist/platformAccessory.js`, `dist/api.js`, `dist/bridgeService.js` and `dist/logger.js` by file URL from Homebridge's own directory, which
-package exports do not govern. The accessory, API and bridge service modules import hap-nodejs themselves, and it resolves to the very module the loader
-required, so the classes and the namespace a suite holds share one HAP. A Homebridge release that moves one of those files or renames its export stops the
-loader with a sentence naming what it looked for, at load rather than at the first accessory.
+`exports` field opens none of the modules the double runs, and its index exports `PlatformAccessory` and `Logger` as types alone and Homebridge's API class and
+bridge service not at all, so the loader imports `dist/platformAccessory.js`, `dist/api.js`, `dist/bridgeService.js` and `dist/logger.js` by file URL from
+Homebridge's own directory, which package exports do not govern. The accessory, API and bridge service modules import hap-nodejs themselves, and it resolves to
+the very module the loader required, so the classes and the namespace a suite holds share one HAP. A Homebridge release that moves one of those files or renames
+its export stops the loader with a sentence naming what it looked for, at load rather than at the first accessory.
+
+The double runs on Homebridge 2.5.1 or later, the first release whose bridge service, and the hap-nodejs release it requires, behave as this module states, so
+the loader refuses an older release by the version Homebridge's own manifest carries, before it requires hap-nodejs, rather than let a suite run on a double
+whose statements its Homebridge contradicts.
 
 This module reaches Homebridge and hap-nodejs only inside [loadHomebridge](#loadhomebridge), and only from the caller's tree: every other reference to them is a type,
 so importing the testing entry point loads neither.
@@ -46,8 +50,8 @@ const platform = new ExamplePlatform(log, config, api as unknown as API);
 ```
 
 Every accessory the API double makes records what HAP raises on it. Value changes are heard on each service's own `characteristic-change` event, which HAP
-raises whether the accessory is bridged or not, rather than on the accessory, which HAP raises its change event on only while the accessory is bridged, and
-which the bridge's removal strips of every listener. Characteristic warnings are heard on the accessory, where a listener also keeps HAP from printing them.
+raises whether the accessory is bridged or not, rather than on the accessory, which HAP raises its change event on only while the accessory is bridged.
+Characteristic warnings are heard on the accessory, where a listener also keeps HAP from printing them.
 HAP's name check is the exception: it prints straight to the console from the accessory and service constructors, outside the warning channel, so no
 listener captures it.
 
@@ -60,9 +64,10 @@ listener captures it.
 The failure of one of [TestHomebridgeApi](#testhomebridgeapi)'s calls, or of its construction, during which Homebridge's server logged a warning or an error: an Error whose
 message quotes those lines and which carries them.
 
-Homebridge carries on past what it warns of, skipping a duplicate registration, orphaning an accessory it cannot restore or failing to save its cache, so a plugin
-that triggers one of those runs on under Homebridge with only a line in the log to show for it. The double throws instead, once Homebridge has finished the call,
-so a suite meets the warning where the call was made.
+Homebridge carries on past what it warns of: it skips a duplicate registration, leaves out an accessory its bridge refuses, ignores an update of an accessory it
+does not cache, drops a cached accessory whose UUID its bridge already holds, orphans an accessory it cannot restore, and leaves an accessory it cannot save out
+of what it writes, the accessory staying in the service's cache. A plugin that triggers one of those runs on under Homebridge with only a line in the log to show
+for it. The double throws instead, once Homebridge has finished the call, so a suite meets the warning where the call was made.
 
 The throw takes nothing from the double's held set: each line stays held by the API whose call logged it until a test takes it through
 [TestHomebridgeApi.takeServerWarnings](#takeserverwarnings), and [assertNoServerWarnings](#assertnoserverwarnings) fails a test that left one, a warning plugin code caught included.
@@ -170,17 +175,24 @@ plugin.
 [TestPlatformAccessory](#testplatformaccessory) accessories, each listed in `accessories` as it is made. Each API double builds a `HomebridgeAPI` and a `BridgeService` of its own
 from the runtime, composed rather than extended, because Homebridge's API carries a `user` whose storage path is the machine's real Homebridge folder. The
 accessory calls go through that API, which checks and stamps what it is handed with Homebridge's own refusals and sentences, to that service, which caches,
-saves, skips a duplicate with a warning, bridges, unregisters and restores as Homebridge's server does, and each call Homebridge accepted is recorded in `calls`.
-Around Homebridge's own code the double adds what a suite needs:
+saves, bridges, unregisters and restores as Homebridge's server does, with the server's own skips and refusals and their lines: it skips a duplicate UUID with a
+warning, refuses with an error an accessory its bridge will not take, ignores with a warning an update of an accessory it does not cache, and drops with a
+warning a cached accessory whose UUID its bridge holds when a restore reaches it. Each accessory call is recorded in `calls` once Homebridge's code returns from
+it. Around Homebridge's own code the double adds what a suite needs:
 
   - The service keeps its accessory cache in a temporary folder of its own, made under the system temp folder and removed when the process exits. A process a
     signal kills, as a runner's timeout or a Ctrl-C kills one, runs no exit listener and leaves its folders there.
-  - The service starts with its cache marked loaded, the state Homebridge's startup load of an empty cache leaves, so it saves its cache on every registration,
-    update and unregister, as Homebridge's server does.
+  - The service starts with its cache marked loaded, the state Homebridge's startup load of an empty cache leaves, so it saves its cache as Homebridge's server
+    does. The service writes the first save a registration, update or unregister asks for at once and postpones the rest within a second to a timer of its own,
+    whose save would log outside every call, where its line is dropped. So at the end of each of the double's calls and restores, a nested one's included, the
+    double writes a save the service postponed during it, through the service's own save, and an accessory that cannot be saved is reported in the first call
+    whose save meets it, which for a restored accessory is the next call that saves the cache. The service's timer then finds nothing to write, and the double
+    arms no timer of its own.
   - Homebridge's plugin manager is a stand-in that answers every plugin identifier with a plugin answering that identifier and, for a platform name, the platform
     a restore named for it or a platform whose `configureAccessory` does nothing.
   - Nothing publishes on the network: the service's publish listener is removed, so a publish passes the API's checks and stamp, is recorded and goes no further,
-    and the external port service the service holds has no `requestPort`, so a publish that reached it would fail rather than take a port.
+    and the external port service the service holds has no `requestPort`, so a publish that reached it would log Homebridge's error that it got no port, inside
+    the call, which would throw it.
   - Homebridge's internal logger writes nothing to the console. Each line it logs during one of the double's calls, or during the double's construction, is
     recorded in `serverLog`, and a line it logs outside every call is dropped.
 
@@ -188,9 +200,11 @@ The double is strict. When the outermost of its calls ends as Homebridge ends it
 inside it, the call throws a [HomebridgeServerWarning](#homebridgeserverwarning) quoting those lines, after Homebridge has finished and after the call is recorded, and so does the
 construction. A call made inside another, such as a registration from inside the `configureAccessory` a restore calls, records its lines and returns, so
 Homebridge's restore loop runs on as it does under Homebridge, and the outermost call throws them. The throw reaches the code that made the call: a suite's own
-call, a suite's `emit` of a lifecycle event whose listener made the call before returning, or plugin code that catches it. A call Homebridge refuses outright,
-for an accessory that is not a `PlatformAccessory` or by HAP's refusal at the bridge, throws that refusal unchanged and is not recorded, and a line Homebridge
-logged before the refusal stays in `serverLog`.
+call, a suite's `emit` of a lifecycle event whose listener made the call before returning, or plugin code that catches it. A call Homebridge's or HAP's code
+throws out of passes that throw through unchanged and is not recorded, such as the API's `TypeError` for an accessory that is not a `PlatformAccessory`, or HAP's
+refusal of the second removal when an unregister names one bridged accessory twice, which leaves the accessory out of the cache and off the bridge with no save
+asked for. A call whose plugin code throws, such as a restore whose `configureAccessory` throws, passes that throw through unchanged, and the lines Homebridge
+logged before it stay in `serverLog`, held.
 
 The double also holds every warn and error line Homebridge logged on it until a test takes it, so a warning plugin code caught still fails the test that drew
 it. [TestHomebridgeApi.takeServerWarnings](#takeserverwarnings) takes the lines, and [assertNoServerWarnings](#assertnoserverwarnings) fails the test when any is left, called by
@@ -207,8 +221,10 @@ An accessory stays off the bridge until it is registered or restored, as under H
 an accessory before it expects the helper to save it. The helper gathers its saves into a window, so a suite counting the `update` entries in `calls` first steps
 its `TestClock` by [ACCESSORY\_SAVE\_WINDOW\_MS](../accessory-persistence.md#accessory_save_window_ms) or calls the helper's `flush()`.
 
-The class is an `EventEmitter`, as Homebridge's API is, so a plugin subscribes to `didFinishLaunching` and `shutdown` on it and a suite emits them. A suite
-injects a failure into an accessory call with `t.mock.method` on the instance.
+The class is an `EventEmitter`, as Homebridge's API is, so a plugin subscribes to `didFinishLaunching` and `shutdown` on it and a suite emits them. It lifts
+Node's limit on listeners per event, as Homebridge's API does, because every platform subscribes to the lifecycle events. A suite's `emit` of `shutdown` stops
+at the first listener that throws and hands that throw to the suite, where Homebridge calls each shutdown listener on its own and logs a throw, so the double
+is stricter there. A suite injects a failure into an accessory call with `t.mock.method` on the instance.
 
 #### Example
 
@@ -272,7 +288,7 @@ Create an API double over a runtime [loadHomebridge](#loadhomebridge) resolved.
 | Property | Modifier | Type | Default value | Description |
 | ------ | ------ | ------ | ------ | ------ |
 | <a id="accessories"></a> `accessories` | `public readonly` | [`TestPlatformAccessory`](#testplatformaccessory)\<`UnknownContext`\>[] | `[]` | Every accessory made through [TestHomebridgeApi.platformAccessory](#platformaccessory), in the order it was made. |
-| <a id="calls"></a> `calls` | `public readonly` | [`TestHomebridgeApiCall`](#testhomebridgeapicall)[] | `[]` | Every accessory call a plugin made on this API and Homebridge accepted, in arrival order, each tagged by `kind`. A call is recorded once Homebridge has handled it and before a warning Homebridge logged during it throws, so a call Homebridge refuses outright, for an accessory that is not a `PlatformAccessory` or by HAP's refusal at the bridge, throws that refusal and records nothing. A restore is Homebridge's act rather than the plugin's, so it records nothing. |
+| <a id="calls"></a> `calls` | `public readonly` | [`TestHomebridgeApiCall`](#testhomebridgeapicall)[] | `[]` | Every accessory call a plugin made on this API that Homebridge's code returned from, in arrival order, each tagged by `kind`. A call is recorded once Homebridge's code returns from it and before a warning Homebridge logged during it throws, so a call Homebridge's or HAP's code throws out of records nothing and passes that throw through unchanged, such as the API's `TypeError` for an accessory that is not a `PlatformAccessory`, or HAP's refusal of the second removal when an unregister names one bridged accessory twice. A restore is Homebridge's act rather than the plugin's, so it records nothing. |
 | <a id="hap"></a> `hap` | `public readonly` | `__module` | `undefined` | The runtime's HAP namespace, the one a plugin reaches as `api.hap`. |
 | <a id="platformaccessory"></a> `platformAccessory` | `public readonly` | [`TestPlatformAccessoryConstructor`](#testplatformaccessoryconstructor) | `undefined` | Homebridge's `PlatformAccessory`, extended so that each accessory it makes records its changes and warnings and joins [TestHomebridgeApi.accessories](#accessories). It is generic over the context as Homebridge's own class is, so `new api.platformAccessory<Context>(...)` types the accessory's context. |
 
@@ -293,9 +309,10 @@ then, and a line Homebridge logs outside every call of the double is dropped.
 
 A characteristic warning an accessory raises during a call reaches this log through the printer Homebridge attaches to each accessory it registers or restores,
 which logs a `"warn-message"` warning at info, an `"error-message"` warning at error, and a `"debug-message"` warning and a warning's stack at debug, so of
-those only an `"error-message"` warning throws. The printer logs a slow read or write at info and a timeout at error as well, but HAP reports each from a timer
-while a controller's request is out, and reports a warning an async handler raises once the handler's promise settles, so none of those lands inside a call.
-A warning raised outside every call, such as one a trigger draws, is dropped here and still recorded in the accessory's `warnings`.
+those only an `"error-message"` warning throws. The printer stays on the accessory after an unregister, so a warning a once-registered accessory raises inside
+a call logs here too. The printer logs a slow read or write at info and a timeout at error as well, but HAP reports each from a timer while a controller's
+request is out, and reports a warning an async handler raises once the handler's promise settles, so none of those lands inside a call. A warning raised
+outside every call, such as one a trigger draws, is dropped here and still recorded in the accessory's `warnings`.
 
 An `"error-message"` warning raised inside a call on an accessory Homebridge registered or restored is therefore held twice, as this log's line and in the
 accessory's `warnings`, and a test that expects it takes the line and the warning. [assertNoServerWarnings](#assertnoserverwarnings) describes which warnings fail the check
@@ -316,8 +333,9 @@ readonly [`HomebridgeServerLogLine`](#homebridgeserverlogline)[]
 publishExternalAccessories(pluginIdentifier, accessories): void;
 ```
 
-Publish accessories outside the bridge through Homebridge's API, which checks each accessory and stamps it with the plugin identifier, logging at info when the
-identifier is not a qualified plugin name, and the call is recorded. The service's publish listener is removed, so nothing is bridged, cached or advertised.
+Publish accessories outside the bridge through Homebridge's API, which checks every accessory before it stamps any with the plugin identifier, logging at info
+when the identifier is not a qualified plugin name, and the call is recorded. The service's publish listener is removed, so nothing is bridged, cached or
+advertised.
 
 ###### Parameters
 
@@ -344,8 +362,9 @@ registerPlatformAccessories(
 ): void;
 ```
 
-Register accessories through Homebridge's API and bridge service: the API checks each accessory and stamps it with the plugin identifier and platform name,
-and the service skips, with a warning, each accessory whose UUID it already caches or bridges, caches and bridges the rest, and saves its cache.
+Register accessories through Homebridge's API and bridge service: the API checks every accessory before it stamps any with the plugin identifier and platform
+name, and the service skips, with a warning, each accessory whose UUID it already caches or bridges, refuses, with an error, an accessory its bridge will not
+take, which it neither caches nor bridges, caches and bridges the rest, and saves its cache.
 
 ###### Parameters
 
@@ -371,16 +390,18 @@ restorePlatformAccessories(options): void;
 
 Restore cached accessories, as Homebridge's server does at startup, through Homebridge's own restore loop. Each accessory of the batch is stamped with the plugin
 identifier and platform name, as the cache Homebridge loads holds it, the platform becomes the active platform of the platform name, and the service's cache
-holds the batch alone while the loop runs. For each accessory of the batch the cache still holds when its turn comes, by identity, Homebridge writes its
-FirmwareRevision placeholder of `"0"` through `setCharacteristic`, hands the accessory to the platform's `configureAccessory`, and bridges it once that call
-returns, so an accessory an earlier `configureAccessory` unregistered, or swapped for a new instance of its UUID through an update, is skipped. An accessory
-HAP refuses to bridge has been configured already, and Homebridge warns, orphans it out of the cache and restores the rest, so the restore throws that warning
-once the loop ends. However the loop ends, the accessories the cache held before the restore, less the batch, then return to the cache ahead of what the loop
-left there.
+holds the batch alone while the loop runs. The loop skips an accessory of the batch the cache does not hold, by identity, when its turn comes, such as one an
+earlier `configureAccessory` unregistered, or swapped for a new instance of its UUID through an update. It drops, with a warning, an accessory whose UUID the
+bridge already holds, before any placeholder or `configureAccessory`. Otherwise it writes its FirmwareRevision placeholder of `"0"` through
+`setCharacteristic`, hands the accessory to the platform's `configureAccessory`, and bridges it once that call returns, unless that call unregistered it,
+which leaves it off the bridge and out of the cache. An accessory HAP refuses to bridge has been configured already, and Homebridge warns, orphans it out of
+the cache and restores the rest, so the restore throws that warning once the loop ends. However the loop ends, the accessories the cache held before the
+restore, less the batch, then return to the cache ahead of what the loop left there.
 
 A call made from inside `configureAccessory` acts on a cache holding the batch alone, as Homebridge's own cache holds its restored accessories and nothing a
 plugin registered since: a registration of a UUID an accessory of the batch carries is skipped as a duplicate, an unregister leaves an accessory outside the
-batch cached, an update leaves an accessory outside the batch that shares a UUID with one it is handed cached beside it, and a save writes the batch alone.
+batch cached, an update naming an accessory outside the batch is ignored with Homebridge's warning, that accessory staying cached, and a save writes the batch
+alone.
 
 The platform sees the placeholder, which a revision it writes replaces, on an accessory not yet on the bridge, and HAP raises a change for the placeholder's
 write, so `changes` records it. Homebridge restores accessories without the plugin asking, so no call is recorded.
@@ -427,9 +448,11 @@ unregisterPlatformAccessories(
 ```
 
 Unregister accessories through Homebridge's API and bridge service: the API checks each accessory, and the service removes each from its cache by identity
-and from the bridge, and saves its cache. HAP refuses to remove an accessory the bridge does not hold, and that refusal reaches the caller, as it does from
-Homebridge, with the cache already updated and no call recorded. The bridge's removal strips the accessory of every listener, as it does under Homebridge,
-and the double hears the accessory's warnings again afterward.
+and from the bridge, and saves its cache, and the call is recorded once that returns. The service passes over an accessory its bridge does not hold, silently.
+
+The service hands HAP each accessory its bridge held when the call began as many times as the call names it, so an unregister naming one bridged accessory
+twice throws HAP's refusal of the second removal unchanged and records nothing, the accessory already out of the cache and off the bridge, and no save asked
+for.
 
 ###### Parameters
 
@@ -453,12 +476,11 @@ and the double hears the accessory's warnings again afterward.
 updatePlatformAccessories(accessories): void;
 ```
 
-Save accessories through Homebridge's API and bridge service: the service puts the accessories it is handed in place of every cached accessory sharing a UUID
-with one of them, caches the rest, registered or not, and saves its cache, and the call is recorded.
+Save accessories through Homebridge's API and bridge service: the service puts each accessory it is handed in place of the cached accessory sharing its UUID,
+ignores, with a warning, one whose UUID it does not cache, and saves its cache, and the call is recorded.
 
-Homebridge's save writes an accessory only once a registration or a restore has stamped it with its plugin and platform, and it writes the whole cache, so an
-update of an accessory never registered or restored leaves one in the cache that no save can write, as it does under Homebridge: that update, and every call
-that saves while that accessory stays cached, logs Homebridge's error and throws.
+Homebridge's save writes an accessory only once a registration or a restore has stamped it with its plugin and platform, so an unstamped instance an update
+swaps in for a cached accessory is one no save can write, as under Homebridge: Homebridge logs its error once, in the call whose save meets it, which throws.
 
 ###### Parameters
 
@@ -479,15 +501,17 @@ that saves while that accessory stays cached, logs Homebridge's error and throws
 ### HomebridgeBridgeService
 
 The part of Homebridge's bridge service that [TestHomebridgeApi](#testhomebridgeapi) reaches on the `BridgeService` it builds: the accessory cache, the mark its save checks,
-and its restore loop. Homebridge's declaration keeps the cache and the mark private, so no compile-time check reaches them, and the double's own suite is what
-fails when a release renames one of them.
+its restore loop, and the mark of a save it postponed with the save that writes it. Homebridge's declaration keeps the cache and each mark private, so no
+compile-time check reaches them: the double checks the postponed save's mark and the save once it builds the service, and its own suite is what fails when a
+release renames another.
 
 #### Properties
 
-| Property | Type | Description |
-| ------ | ------ | ------ |
-| <a id="cachedaccessoriesfileloaded"></a> `cachedAccessoriesFileLoaded` | `boolean` | Whether the service has tried to load its accessory cache from disk, which its save checks before it writes, so a cache never loaded is never overwritten. |
-| <a id="cachedplatformaccessories"></a> `cachedPlatformAccessories` | `PlatformAccessory`\<`UnknownContext`\>[] | The accessory cache: what a registration skips as a duplicate, what a save writes, and what the restore loop restores. |
+| Property | Modifier | Type | Description |
+| ------ | ------ | ------ | ------ |
+| <a id="cachedaccessoriesfileloaded"></a> `cachedAccessoriesFileLoaded` | `public` | `boolean` | Whether the service has tried to load its accessory cache from disk, which its save checks before it writes, so a cache never loaded is never overwritten. |
+| <a id="cachedplatformaccessories"></a> `cachedPlatformAccessories` | `public` | `PlatformAccessory`\<`UnknownContext`\>[] | The accessory cache: what a registration skips as a duplicate, what a save writes, and what the restore loop restores. |
+| <a id="cachesavepending"></a> `cacheSavePending` | `readonly` | `boolean` | Whether the service holds a save it postponed: a registration, update or unregister asks for a save, and one asked for while the timer the service's last immediate save armed still runs is left to that timer rather than written at once. |
 
 #### Methods
 
@@ -498,6 +522,19 @@ restoreCachedPlatformAccessories(): void;
 ```
 
 Restore every accessory the cache holds, as Homebridge's server does at startup.
+
+###### Returns
+
+`void`
+
+##### saveCachedPlatformAccessoriesOnDisk()
+
+```ts
+saveCachedPlatformAccessoriesOnDisk(): void;
+```
+
+Save the accessory cache at once, clearing the mark of a postponed save, so the service's timer later finds nothing to write. It logs an error, once, for each
+accessory it cannot save, and leaves that accessory out of what it writes.
 
 ###### Returns
 
@@ -815,8 +852,10 @@ type TestHomebridgeApiCall =
 };
 ```
 
-One entry of [TestHomebridgeApi.calls](#calls): an accessory call a plugin made and Homebridge accepted, tagged by `kind`, carrying a copy of the accessories it
-was handed and, where Homebridge's own signature takes them, the plugin identifier and the platform name.
+One entry of [TestHomebridgeApi.calls](#calls): an accessory call a plugin made that Homebridge's code returned from, tagged by `kind`, carrying a copy of the
+accessories it was handed and, where Homebridge's own signature takes them, the plugin identifier and the platform name. A call Homebridge's or HAP's code throws
+out of has no entry, such as one the API refuses with a `TypeError` for an accessory that is not a `PlatformAccessory`, or an unregister naming one bridged
+accessory twice, whose second removal HAP refuses.
 
 ***
 
@@ -848,7 +887,8 @@ warnings before it fails, so one leak fails one test rather than every test afte
 test has ended, from a timer, fails the next test's check.
 
 An accessory's record holds every warning it raised, registered or not and inside one of the double's calls or outside every call, while the server log holds
-a warning only as the line Homebridge's printer logs for an accessory it registered or restored, during a call. The failing kinds are `"warn-message"`,
+a warning only as the line Homebridge's printer logs for an accessory it registered or restored, during a call. The printer stays on the accessory after an
+unregister, so a once-registered accessory's warning inside a call logs that line too. The failing kinds are `"warn-message"`,
 `"error-message"`, `"timeout-read"` and `"timeout-write"`, which report a defect in the plugin, such as a value HAP refused or corrected, a handler that threw
 or a handler that never answered. A slow read or write and a `"debug-message"` warning are taken and pass, because Homebridge treats them as advice: it prints
 a slow request at info, and not at all for an accessory published outside the bridge, and a debug message only while its debug is on.
@@ -983,6 +1023,11 @@ Resolve Homebridge from a caller's tree and load the hap-nodejs copy and the cla
 Homebridge is resolved from `from` the way a `require` there would resolve it, hap-nodejs is required from Homebridge's resolved entry point, and each class is
 imported by file URL from the module in the same directory that defines it, `PlatformAccessory` first. A step that fails rejects with an Error naming what it
 looked for and where, the original failure as its `cause`, and so does a module that loads without its class among its exports.
+
+Between the resolution and the require, the loader reads the version from the manifest one directory above Homebridge's entry point, as Homebridge's own
+`dist/version.js` reads it, and rejects a release older than 2.5.1, the first whose bridge service and hap-nodejs behave as the double states, with a sentence
+naming the version it found and Homebridge's directory. A prerelease of the floor's own release counts as older, as semver orders one, and a version that does
+not open with major, minor and patch numbers, or a manifest carrying none, is refused the same way.
 
 #### Parameters
 

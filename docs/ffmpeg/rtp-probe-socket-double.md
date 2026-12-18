@@ -12,7 +12,7 @@ A socket-free probe-socket test double for the RTP port allocator.
 where the package's own sockets would: every bind answers what the suite scripted, so a refused bind, a collision with a port the pool already holds, a spent
 attempt budget and an abort while a bind is pending are each set up directly rather than waited for on a crowded host. This module ships a
 [TestProbeSocketFactory](#testprobesocketfactory) that answers each bind from its script and records the port every bind asked for, so a suite reads the allocator's probing back
-in order, and the error a refused bind answers, built here once for every socket double the package ships.
+in order. It reads its scripted answers through the bind check every socket double the package ships shares, and a refused bind raises the error they share.
 
 Signatures come from the allocator's own exported types, imported for their types alone, and the module imports nothing from the testing entry point that
 re-exports it, so loading the double loads neither a socket nor the entry point.

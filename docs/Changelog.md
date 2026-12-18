@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.12.0 (2026-12-17)
+  * New feature: `TokenLifecycle`, which keeps your plugin's OAuth tokens for a cloud API. You supply the requests that renew a token and sign in, and `acquire` hands you a token to send, renewing it shortly before it expires, signing in when a renewal is refused, and asking only once however many of your calls need a token at the same moment. A renewal that fails for a network fault, a rate limit or a server error keeps the token you hold while it's still good, `invalidate` drops one the service refuses, `onRefreshToken` lets you save each new refresh token before it's used, and `signInHold` pauses sign-ins after a refused one so repeated attempts can't lock the account. The endpoints, the error handling and what to log stay your plugin's. Build your token endpoint's dispatcher with `retry: false`...on the default retry policy, a refused sign-in reaches you without the reply that says why.
+  * New feature: `isSettled` on the testing entry, which tells your tests whether a promise has settled without awaiting it, so a test can check that a deadline or a save is still pending without hanging on it.
+  * Housekeeping.
+
 ## 2.11.2 (2026-12-13)
   * Housekeeping.
 

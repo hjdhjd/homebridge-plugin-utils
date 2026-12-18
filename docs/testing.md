@@ -455,6 +455,40 @@ assert.equal(listener.boundPort, port, "the listener must take exactly the port 
 
 ***
 
+### isSettled()
+
+```ts
+function isSettled(promise): Promise<boolean>;
+```
+
+Answer whether `promise` has settled, resolved or rejected, once one [settle](#settle) turn has let every continuation already released run.
+
+This is how a test proves something is still waiting at a boundary - a deadline a millisecond short, a caller parked on a save - without awaiting the promise and
+hanging on it. It attaches a handler for each outcome, so a rejection it observes is handled rather than reported as unhandled, and a promise that settles later
+still reaches whoever awaits it.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| ------ | ------ | ------ |
+| `promise` | [`Promise`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise)\<`unknown`\> | The promise to look at. |
+
+#### Returns
+
+[`Promise`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise)\<`boolean`\>
+
+`true` when the promise has resolved or rejected, `false` while it is still pending.
+
+#### Example
+
+```ts
+clock.advance(GRACE_MS - 1);
+
+assert.equal(await isSettled(ending), false, "the end is still waiting a millisecond short of the grace");
+```
+
+***
+
 ### linesAt()
 
 ```ts
@@ -888,6 +922,9 @@ await directly: a datagram the kernel delivers on the loopback interface, a log 
 parsed. A deadline that fails loudly is what makes those waits honest...a fixed sleep passes on the absence of evidence, and it pays its full duration on every
 run whether or not the state settled in the first millisecond.
 
+The deadline is measured on the platform's monotonic clock, through `performance.now()`, so a wall-clock step while the wait polls - a suite's mocked `Date`, or
+the host's clock being set - neither ends the wait early nor holds it past its bound.
+
 #### Parameters
 
 | Parameter | Type | Description |
@@ -1106,6 +1143,12 @@ Re-exports [makeOtherRecord](mdns/message-builders.md#makeotherrecord)
 
 ***
 
+### makePrftBox
+
+Re-exports [makePrftBox](ffmpeg/fmp4-builders.md#makeprftbox)
+
+***
+
 ### makePtrRecord
 
 Re-exports [makePtrRecord](mdns/message-builders.md#makeptrrecord)
@@ -1133,6 +1176,12 @@ Re-exports [makeServiceRecords](mdns/message-builders.md#makeservicerecords)
 ### makeSrvRecord
 
 Re-exports [makeSrvRecord](mdns/message-builders.md#makesrvrecord)
+
+***
+
+### makeTfdtBox
+
+Re-exports [makeTfdtBox](ffmpeg/fmp4-builders.md#maketfdtbox)
 
 ***
 
@@ -1427,6 +1476,18 @@ Re-exports [TestStreamingProcess](ffmpeg/streaming-process-double.md#teststreami
 ### TestStreamingProcessFactory
 
 Re-exports [TestStreamingProcessFactory](ffmpeg/streaming-process-double.md#teststreamingprocessfactory)
+
+***
+
+### TestTranscodeProcess
+
+Re-exports [TestTranscodeProcess](ffmpeg/fmp4-transcode-process-double.md#testtranscodeprocess)
+
+***
+
+### TestTranscodeProcessFactory
+
+Re-exports [TestTranscodeProcessFactory](ffmpeg/fmp4-transcode-process-double.md#testtranscodeprocessfactory)
 
 ***
 

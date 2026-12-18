@@ -27,6 +27,12 @@ nearest of them. A timer per record would cost dozens of handles to answer the q
 [MdnsBrowser.settled](#settled) lives here although the promise serves the consumer of the discovery surface: a second clock timer up there would cost what this
 design refuses. An entry whose subject has been rescheduled is skipped by its generation rather than removed, so the heap never needs a delete.
 
+The timeline runs on the monotonic clock: every deadline, each cached record's arrival and expiry, and the holds are `clock.monotonic()` readings, and the one
+timer is armed for the difference between the nearest deadline and the reading taken as it is armed. The platform's timer counts on that same clock, so the
+timer and the deadline it was armed for never disagree, and a step of the wall clock - the network time sync after a host boots, or an operator setting the
+time - neither expires a cached record whose lifetime the step exceeds nor freezes the schedule for the size of a backward step. The cost is accepted by
+design: on a host whose monotonic clock stops while the host is suspended, a record cached before a suspend outlives it by whatever remained of its lifetime.
+
 **One synchronous sink.** The browser's consumer is the discovery surface alone, and it is handed each transition as the browser derives it. That is what
 makes [MdnsBrowser.services](#services) a live reading of what the network has said rather than a view of what some consumer's loop has reached, and it leaves
 asynchrony to exactly one place: the stream the plugin iterates.

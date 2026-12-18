@@ -13,9 +13,10 @@ The module exports two complementary surfaces:
   - **Pure functional core.** Catalog and config indices ([CatalogIndex](#catalogindex), [ConfigIndex](#configindex)) carry every derived view of the catalog and configured options;
     pure builders ([buildCatalogIndex](#buildcatalogindex), [buildConfigIndex](#buildconfigindex)) construct them from raw inputs; pure transforms ([applySetOption](#applysetoption),
     [applyClearOption](#applyclearoption), [normalizeConfiguredOptions](#normalizeconfiguredoptions)) compute new configured-options arrays without mutation; pure queries ([resolveScope](#resolvescope),
-    [getDefaultValue](#getdefaultvalue), [isValueOption](#isvalueoption), [hasValueContent](#hasvaluecontent), [optionExists](#optionexists), [isDependencyMet](#isdependencymet-1), [expandOption](#expandoption-1),
-    [enumerateConfiguredEntries](#enumerateconfiguredentries)) answer scope-aware questions over those indices. This is the single source of truth for option-array semantics, consumed
-    wherever immutable state is the discipline (reducer-driven UIs, server-side renderers, time-travel debuggers, future consumers we have not built yet).
+    [resolveValueDefault](#resolvevaluedefault), [resolveValueList](#resolvevaluelist), [getDefaultValue](#getdefaultvalue), [isValueOption](#isvalueoption), [hasValueContent](#hasvaluecontent), [optionExists](#optionexists),
+    [isDependencyMet](#isdependencymet-1), [expandOption](#expandoption-1), [enumerateConfiguredEntries](#enumerateconfiguredentries)) answer scope-aware questions over those indices. This is the single
+    source of truth for option-array semantics, consumed wherever immutable state is the discipline (reducer-driven UIs, server-side renderers, time-travel
+    debuggers, future consumers we have not built yet).
 
   - **Imperative class façade.** [FeatureOptions](#featureoptions) bundles a [CatalogIndex](#catalogindex), a configured-options array, and a [ConfigIndex](#configindex) into one object whose
     mutating methods (`setOption` / `clearOption` / the setters) delegate to the pure transforms internally. This is the legacy-friendly surface used by every
@@ -52,7 +53,7 @@ value-centric option holding a single value at a device or controller scope only
 given" - so it reduces that request to clearing the scope.
 
 An option declaring [FeatureOptionEntry.multiple](#multiple) is the exception, because for a list "on, with nothing selected" is a selection like any other and has
-to be tellable from the bare enable that resolves the registered default. Its zero-length payload therefore reads canonically at either scope, so
+to be tellable from the bare enable that resolves the option's default. Its zero-length payload therefore reads canonically at either scope, so
 `Enable.Motion.SmartDetect=` and `Enable.Motion.SmartDetect.ABC123=` each store the empty selection. The exception reaches the empty payload alone: an all-"="
 payload is base64-padding-shaped and stays with the legacy reading for every option.
 
@@ -164,6 +165,38 @@ catalog-build time, and the webUI's projection applies it to whatever a source r
 
 ***
 
+### FeatureOptionTable
+
+A table of choice options on the settings page, declared on a [FeatureCategoryEntry](#featurecategoryentry). Its columns are options of the category sharing one list of choices,
+and its rows are that list's members, a list option's cells checkboxes and a single choice's cells radio buttons, so several options over one list read as one
+grid. The table renders where the first of its options the page offers would render, and its options render nowhere else.
+
+A table is layout and nothing more: each option keeps its own enable state, stored entry, scope resolution and documentation row, and a configuration reads
+exactly as it would without the table.
+
+#### Properties
+
+| Property | Type | Description |
+| ------ | ------ | ------ |
+| <a id="columns"></a> `columns` | readonly \[[`FeatureOptionTableColumn`](#featureoptiontablecolumn), [`FeatureOptionTableColumn`](#featureoptiontablecolumn)\] | The columns, in the order the table lays them out. |
+| <a id="description-2"></a> `description` | `string` | The table's caption. |
+| <a id="rowlabel"></a> `rowLabel` | `string` | The heading over the column of row labels, naming what the rows are. |
+
+***
+
+### FeatureOptionTableColumn
+
+One column of a [FeatureOptionTable](#featureoptiontable): an option of the table's category and the short heading its column shows.
+
+#### Properties
+
+| Property | Type | Description |
+| ------ | ------ | ------ |
+| <a id="label-1"></a> `label` | `string` | The heading the column shows above its cells, beside the option's enable checkbox. The option's full description shows beneath the table, opening with this heading. |
+| <a id="option-4"></a> `option` | `string` | The option the column lays out, named relative to the category as `group` names a parent. |
+
+***
+
 ### LogFeatureArgs
 
 Arguments for [FeatureOptions.logFeature](#logfeature). Carries the option and the labels its line reads under, the plugin's logger, and the owners the caller is
@@ -176,9 +209,9 @@ configuring - a device, a controller, or a device beneath its controller - each 
 | <a id="controller-2"></a> `controller?` | [`LogFeatureOwner`](#logfeatureowner) | Optional. The controller being configured, or the one above the device being configured. A line naming the controller's level writes through its logger. |
 | <a id="device-2"></a> `device?` | [`LogFeatureOwner`](#logfeatureowner) | Optional. The device being configured. A line naming the device's level writes through its logger, under `label`. |
 | <a id="kindlabel"></a> `kindLabel?` | `string` | Optional. The label a controller or global line carries, naming the setting for every device it governs rather than for the one in hand - "Motion sensors" beside a device's "Motion sensor". Defaults to `label`. |
-| <a id="label-1"></a> `label` | `string` | Human-readable label that prefixes a device line, and a controller or global line when no `kindLabel` is given. It should be a noun phrase like "Motion sensor" or "Read-only mode" so the rendered line reads naturally ("Motion sensor enabled." / "Read-only mode disabled."). |
+| <a id="label-2"></a> `label` | `string` | Human-readable label that prefixes a device line, and a controller or global line when no `kindLabel` is given. It should be a noun phrase like "Motion sensor" or "Read-only mode" so the rendered line reads naturally ("Motion sensor enabled." / "Read-only mode disabled."). |
 | <a id="log"></a> `log` | [`HomebridgePluginLogging`](util.md#homebridgepluginlogging) | The plugin's logger, which a global line writes through. Every line is INFO-level; debug-level enumeration of the full feature surface is a separate concern handled by the caller. |
-| <a id="option-4"></a> `option` | `string` | Feature option to announce (same key shape as [FeatureOptions.test](#test); case-insensitive). |
+| <a id="option-5"></a> `option` | `string` | Feature option to announce (same key shape as [FeatureOptions.test](#test); case-insensitive). |
 
 ***
 
@@ -207,7 +240,7 @@ One entry that left a [FeatureOptionEntry.multiple](#multiple) option's configur
 | ------ | ------ | ------ |
 | <a id="entries"></a> `entries` | readonly \[`string`, `string`\] | The entries present in the earlier snapshot's list and absent from the later one, in the earlier list's order. Never empty - [removedListEntries](#removedlistentries) emits a record only when at least one entry was removed. |
 | <a id="id-5"></a> `id` | `string` | The scope identifier the entries were configured at, in the same form [ConfiguredOptionEntry.id](#id-2) uses - the empty string for the global scope. |
-| <a id="option-5"></a> `option` | `string` | The catalog option whose list lost the entries, in the catalog's own casing. |
+| <a id="option-6"></a> `option` | `string` | The catalog option whose list lost the entries, in the catalog's own casing. |
 
 ***
 
@@ -695,6 +728,67 @@ The removals, one record per option-and-scope pair that lost at least one entry.
 
 ***
 
+### resolveValueDefault()
+
+```ts
+function resolveValueDefault(args): string | undefined;
+```
+
+Answer a value option's default text at an identity: the selection of the option its [FeatureOptionEntry.defaultFrom](#defaultfrom) names when that selection is not
+empty, and its own declared `defaultValue` otherwise. What an option follows is its entry in the catalog's [CatalogIndex.followedOptions](#followedoptions), the expanded
+name the catalog build composed, so the read composes no name of its own, and an option declaring no `defaultFrom` answers its declaration, as
+[FeatureOptions.valueDefault](#valuedefault) does, for one registry miss more.
+
+The followed option's selection is read as a plugin reads it - [resolveValueList](#resolvevaluelist) with `defaultWhenUnset`, at the same identity and over the caller's
+domain - so a followed option that is disabled, or whose selection is empty or names nothing the domain offers, hands the answer back to `defaultValue`, and one
+that follows another option in turn answers through that one. The selection comes back in the list grammar, a single choice's as its one member. This is the
+one statement of the default every read answers: [FeatureOptions.value](#value) for an option nobody configured, [FeatureOptions.valueList](#valuelist) at its
+`defaultWhenUnset` substitution, and the settings page's preview and the default its commits compare against.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| ------ | ------ | ------ |
+| `args` | \{ `catalog`: [`CatalogIndex`](#catalogindex); `configIndex`: [`ConfigIndex`](#configindex); `controller?`: `string`; `device?`: `string`; `domain?`: readonly `string`[]; `option`: `string`; \} | - |
+| `args.catalog` | [`CatalogIndex`](#catalogindex) | The catalog index. |
+| `args.configIndex` | [`ConfigIndex`](#configindex) | The configured-options lookup index. |
+| `args.controller?` | `string` | Optional controller scope identifier. |
+| `args.device?` | `string` | Optional device scope identifier. |
+| `args.domain?` | readonly `string`[] | Optional. The values the option offers in this context, the domain a followed selection is read against. See [ValueListArgs.domain](#domain-1). |
+| `args.option` | `string` | The option key (case-insensitive). |
+
+#### Returns
+
+`string` \| `undefined`
+
+The default text, or `undefined` for an option that is not value-centric and for one the catalog does not carry.
+
+***
+
+### resolveValueList()
+
+```ts
+function resolveValueList(args): readonly string[];
+```
+
+Answer what a picker option's stored value selects, resolved through the scope hierarchy: the pure form of [FeatureOptions.valueList](#valuelist), which delegates
+here, so a reducer-driven consumer holding the catalog and configured-options indices reads a list exactly as a plugin does. See that method for the readings
+each domain gives and for what `defaultWhenUnset` changes.
+
+#### Parameters
+
+| Parameter | Type | Description |
+| ------ | ------ | ------ |
+| `args` | [`ValueListArgs`](#valuelistargs) & \{ `catalog`: [`CatalogIndex`](#catalogindex); `configIndex`: [`ConfigIndex`](#configindex); \} | - |
+
+#### Returns
+
+readonly `string`[]
+
+The selected values, or an empty list when the option resolves to none.
+
+***
+
 ### scopeSafeId()
 
 ```ts
@@ -749,7 +843,7 @@ it can never disagree - including about the [ALL\_CHOICES](#all_choices) wildcar
 Matching folds case, and a match answers in the domain's spelling: a stored "medium" selects a domain's "Medium" and reads back as "Medium", because the domain
 is the authority on how the values it offers are spelled. The fold is matching-only - nothing stored is rewritten - and it lives at this chokepoint alone,
 which is the honest scope to state: [FeatureOptions.value](#value) and the readers built on it are handed no domain, so they answer stored or declared text
-verbatim.
+verbatim, and a followed default in the spelling the followed option's own read gives it.
 
 An entry no member of the domain folds to is reported rather than discarded, in the text it was stored as, since the domain has no spelling to offer for a
 value it does not carry. A device that stops offering a value the user chose earlier - a detection type a firmware update withdrew, a relay output a smaller
@@ -1112,8 +1206,9 @@ Return the effective value of a value-centric option for a plugin that still car
 
 One rule decides it, and it is one rule because a setting a user can reach in two places needs a single statement of which one answers. A configured option
 rules in every state it can be in - enabled with a value, disabled, or enabled with no value at all - because configuring an option is the user saying what
-they want, so `fallback` never outranks an entry the user wrote. An option nobody has configured yields to the property. The catalog's registered default
-closes the chain, so an unconfigured option with no property beside it answers exactly what [value](#value) answers.
+they want, so `fallback` never outranks an entry the user wrote. An option nobody has configured yields to the property. The option's default, as
+[resolveValueDefault](#resolvevaluedefault) answers it, closes the chain, so an unconfigured option with no property beside it answers exactly what
+[value](#value) answers.
 
 Configured-ness here is the resolution's own scope rather than [exists](#exists). The walk honors the entry's declared scopes, so an entry
 written where the option does not apply cannot make it configured for an identity it never reaches; `exists` reads the configured entries alone and is blind to
@@ -1134,7 +1229,7 @@ engine's.
 
 [`Nullable`](util.md#nullable)\<`string` \| `undefined`\>
 
-The configured entry's value, the fallback, or the registered default, in the vocabulary described above.
+The configured entry's value, the fallback, or the option's default, in the vocabulary described above.
 
 ###### Example
 
@@ -1374,11 +1469,13 @@ plugin emits the same shape from one place. If the convention ever evolves, ever
 
 The caller names the owners it is configuring - a device, a controller, a device beneath its controller, or no owner at all - and the call reads the option at
 each level they reach through [FeatureOptions.test](#test) and [FeatureOptions.value](#value): the device as it resolves beneath its controller, the controller on
-its own, the global level, and the catalog default above them all. The walk runs lowest first, comparing each level with the one above it, and the first level
-that differs from what it inherits is where the setting was made, so that level names the line. A device line writes through the device's logger under
+its own, the global level, and the option's default above them all. The walk runs lowest first, comparing each level with the one above it, and the first
+level that differs from what it inherits is where the setting was made, so that level names the line. A device line writes through the device's logger under
 `label`; a controller line writes through the controller's logger and a global line through the plugin's, each under `kindLabel` when the caller supplies one.
 A level that restates the one above it - a device entry equal to the global one - is not where the setting was made and names nothing, and a call where every
-level matches the catalog default is silent.
+level matches the option's default is silent. A level that sets nothing resolves the default `value` answers there, so an option declaring
+[FeatureOptionEntry.defaultFrom](#defaultfrom) that nobody configured follows the option it names at every level, and reads as set only where what it follows
+differs from the level above.
 
 Each line is written once. A written line is remembered by its level, its owner, the option, and the label it carried, so the devices a global or controller
 setting governs announce it once between them and a repeated call stays silent. Changing the catalog or the configured options - through any setter, or through
@@ -1599,6 +1696,10 @@ value(
 
 Return the value associated with a value-centric feature option, traversing the scope hierarchy.
 
+An option nobody configured at any scope answers its default, as [resolveValueDefault](#resolvevaluedefault) answers it with no domain: the selection of the option its
+[FeatureOptionEntry.defaultFrom](#defaultfrom) names, in the spelling that option's own read gives it, and its registered default otherwise, which
+[FeatureOptions.valueDefault](#valuedefault) goes on answering whatever the option follows.
+
 ###### Parameters
 
 | Parameter | Type | Description |
@@ -1625,9 +1726,9 @@ valueDefault(option): string | undefined;
 Return the value-centric default an option's catalog declaration registers, rendered as a string.
 
 The value-axis companion to [defaultValue](#defaultvalue), which answers the boolean axis. This reports the declaration alone - no scope
-resolution, no expansion - so an [ALL\_CHOICES](#all_choices) default comes back as the wildcard itself and reading it against a domain stays
-[valueList](#valuelist)'s job. A declared-empty default answers the empty string, which is the declaration as written and a different
-answer from the `undefined` that says there is no value-centric default here at all.
+resolution, no expansion, and no followed default, which [resolveValueDefault](#resolvevaluedefault) answers - so an [ALL\_CHOICES](#all_choices) default comes back as the wildcard
+itself and reading it against a domain stays [valueList](#valuelist)'s job. A declared-empty default answers the empty string, which is
+the declaration as written and a different answer from the `undefined` that says there is no value-centric default here at all.
 
 ###### Parameters
 
@@ -1647,9 +1748,9 @@ Returns the registered default rendered as a string, or `undefined` for an optio
 valueList(args): readonly string[];
 ```
 
-Return what a picker option's stored value selects, resolved through the scope hierarchy. The list read that pairs with [value](#value),
-which stays the single resolution: this method asks it what the option resolves to and then reads that text against a domain, rather than walking the
-hierarchy a second time.
+Return what a picker option's stored value selects, resolved through the scope hierarchy. The list read that pairs with [value](#value):
+it delegates to [resolveValueList](#resolvevaluelist), which renders the resolution through the same reading `value` does and then reads that text against a domain, so
+the two can never disagree about what an option resolves to.
 
 The domain decides how much reading happens. Supply one - the values the device actually reports - and the result is the members of that domain the stored
 value selects, in domain order, with an [ALL\_CHOICES](#all_choices) default expanded and any value the device no longer offers dropped. Supply none and an option
@@ -1659,9 +1760,10 @@ stored text answers for itself: a `multiple` option's entries as the user's orde
 An option that resolves to nothing reads as the empty list - disabled at some scope, enabled with no value, emptied on purpose, unknown to the catalog, or
 not value-centric at all. There is no separate "nothing here" answer to check for, so a caller iterates the result and is done.
 
-Asking for `defaultWhenUnset` changes exactly one of those readings: an option enabled at an explicit scope with nothing stored answers its registered
-default, read against the same domain and expanded the same way a stored value would be. The others hold - an emptied selection is a choice the user made
-and stays empty, and a disabled option has no value to substitute for.
+An option nobody configured reads its default, and asking for `defaultWhenUnset` extends that to exactly one more of the readings above: an option enabled at
+an explicit scope with nothing stored answers its default too. In each case the default is [resolveValueDefault](#resolvevaluedefault)'s - the followed option's selection for
+an option declaring [FeatureOptionEntry.defaultFrom](#defaultfrom), its registered default otherwise - read against the same domain and expanded the same way a stored
+value would be. The others hold - an emptied selection is a choice the user made and stays empty, and a disabled option has no value to substitute for.
 
 ###### Parameters
 
@@ -1702,14 +1804,17 @@ directly hold it as state and reuse it across every dispatch that does not touch
 | ------ | ------ | ------ | ------ |
 | <a id="categories-1"></a> `categories` | `readonly` | readonly [`FeatureCategoryEntry`](#featurecategoryentry)\<`unknown`\>[] | The raw category list, preserved for callers that need to iterate it (rendering, validation, log enumeration). |
 | <a id="defaults"></a> `defaults` | `readonly` | `Readonly`\<`Record`\<`string`, `boolean`\>\> | Lowercased-key map from canonical option name (the form [expandOption](#expandoption-1) produces) to its catalog-declared default. |
+| <a id="followedoptions"></a> `followedOptions` | `readonly` | `Readonly`\<`Record`\<`string`, `string`\>\> | Lowercased-key map from the canonical name of an option declaring [FeatureOptionEntry.defaultFrom](#defaultfrom) to the expanded name of the option it follows, composed at catalog build from the category-relative name the link declares, so every read of a followed default finds that option in O(1) and none composes its name again. The value keeps the catalog's own casing, as `groupParents` does. Empty for a catalog declaring no `defaultFrom`. |
 | <a id="groupparents-1"></a> `groupParents` | `readonly` | `Readonly`\<`Record`\<`string`, `string`\>\> | Lowercased-key reverse index from a child option's canonical name to its parent group's expanded name. The value keeps the catalog's own casing, which is the spelling scope resolution and the webUI read it back as. |
 | <a id="groups-1"></a> `groups` | `readonly` | `Readonly`\<`Record`\<`string`, readonly `string`[]\>\> | Forward index from a parent group's expanded name to its child options' expanded names. |
+| <a id="includedoptions"></a> `includedOptions` | `readonly` | `Readonly`\<`Record`\<`string`, `string`\>\> | Lowercased-key map from the canonical name of an option declaring [FeatureOptionEntry.includes](#includes) to the expanded name of the option whose selection it includes, composed and cased as `followedOptions` is. Empty for a catalog declaring no `includes`. |
 | <a id="multipleoptionnames"></a> `multipleOptionNames` | `readonly` | readonly `string`[] | Every [FeatureOptionEntry.multiple](#multiple) option's expanded name, in the catalog's own casing and declaration order, precomputed so a consumer asking which options store a list needs no second walk of the categories and options maps. |
 | <a id="options-1"></a> `options` | `readonly` | `Readonly`\<`Record`\<`string`, readonly [`FeatureOptionEntry`](#featureoptionentry)[]\>\> | The raw options map, preserved alongside categories for the same reason. |
 | <a id="optionsbyname"></a> `optionsByName` | `readonly` | `Readonly`\<`Record`\<`string`, [`FeatureOptionEntry`](#featureoptionentry)\>\> | Lowercased-key map from canonical option name to the raw catalog entry, the general per-option lookup for any consumer that needs the entry itself rather than one of the derivations beside it. Keyed exactly as `valueOptions` is, so one key discipline serves every registry on the index. It is named for what it holds because `entries` already means a category's projected rows in the webUI's vocabulary. |
 | <a id="renderers"></a> `renderers` | `readonly` | `Readonly`\<`Record`\<`string`, (`value`) => `string`\>\> | Lowercased-key map from canonical option name to its resolved value renderer (built-in or inline function). Built-in names that fail to resolve throw at index-build time rather than degrading silently at log time. |
 | <a id="scopes"></a> `scopes` | `readonly` | `Readonly`\<`Record`\<`string`, readonly [`FeatureOptionScope`](#featureoptionscope)[]\>\> | Lowercased-key map from canonical option name to the scope levels its catalog entry declares. An option that declares nothing has no key here, which is how the absent-means-every-level default stays free: the lookup returns `undefined` and every consumer reads that as "no restriction." See [FeatureOptionEntry.scopes](#scopes-1). |
 | <a id="sortedvalueoptionnames"></a> `sortedValueOptionNames` | `readonly` | readonly `string`[] | The keys of `valueOptions`, sorted longest-first, cached so the parser can do its greedy-prefix match without re-sorting on every Enable-entry parse. |
+| <a id="tablecolumns"></a> `tableColumns` | `readonly` | `Readonly`\<`Record`\<`string`, \{ `column`: [`FeatureOptionTableColumn`](#featureoptiontablecolumn); `table`: [`FeatureOptionTable`](#featureoptiontable); \}\>\> | Lowercased-key map from the canonical name of an option a [FeatureCategoryEntry.tables](#tables) declaration lays out to its column and its table, each the declaration itself held by reference as `optionsByName` holds entries, so the settings page finds an option's table and the heading its column shows in O(1). Empty for a catalog declaring no table. |
 | <a id="valueoptions"></a> `valueOptions` | `readonly` | `Readonly`\<`Record`\<`string`, `number` \| `string` \| `undefined`\>\> | Lowercased-key map from canonical option name to its declared default value. The presence of a key in this map is the SSOT for "this option is value-centric." |
 
 ***
@@ -1758,6 +1863,7 @@ Entry describing a feature option category.
 | <a id="description"></a> `description` | `string` | Description of the category. |
 | <a id="meta"></a> `meta?` | `TMeta` | Optional. An opaque, plugin-private annotation channel the core never interprets, mirroring [FeatureOptionEntry.meta](#meta-1) so the category side carries the same typed extension path; the documentation renderer forwards it to the category-scope closure, and the core treats it as `unknown` throughout. |
 | <a id="name"></a> `name` | `string` | Name of the category. |
+| <a id="tables"></a> `tables?` | readonly [`FeatureOptionTable`](#featureoptiontable)[] | Optional. The [FeatureOptionTable](#featureoptiontable)s the settings page lays this category's choice options out in. Every column names a choice option of this category declaring no `style`, the columns of one table declare the same `choices` (one source name, or inline lists equal in value, label and order), an option heads one column of one table, and no heading, caption or row label is empty; [buildCatalogIndex](#buildcatalogindex) refuses anything else. The generated documentation reads the same with or without them. |
 
 ***
 
@@ -1790,11 +1896,13 @@ const options: Record<string, FeatureOptionEntry[]> = {
 
 | Property | Type | Description |
 | ------ | ------ | ------ |
-| <a id="choices"></a> `choices?` | `string` \| readonly [`FeatureOptionChoice`](#featureoptionchoice)[] | Optional. The list of values this option offers, which makes its editor a picker rather than a free-text field. A string names a source the plugin's webUI registers in its `ui.choices` bag; an array is a fixed list declared inline. Either way the editor offers the list and the configuration stores the chosen value, or values for a `multiple` option. Storage, scope resolution, and [FeatureOptions.value](#value) never consult it, and parsing consults it at one point alone: a legacy `Enable.Option.segment` entry reads its single trailing segment against the declaration, an inline member as the value and any other legal identifier as the scope it names, so declaring `choices` changes how such an entry parses. A source resolver receives the controller, the device (undefined at global and controller scope), and the option, and returns the list for that context; it must be a pure, cheap function of those three, since it runs on every projection recompute - the same cadence as the webUI's `validOption`. A string naming a source no resolver answers to fails the webUI at catalog load. An inline list is validated here at catalog build, members and default alike; a source-backed default cannot be, because the domain it draws on exists only on the page that holds the device record. |
+| <a id="choices"></a> `choices?` | `string` \| readonly [`FeatureOptionChoice`](#featureoptionchoice)[] | Optional. The list of values this option offers, which makes its editor a picker rather than a free-text field. A string names a source the plugin's webUI registers in its `ui.choices` bag; an array is a fixed list declared inline. Either way the editor offers the list and the configuration stores the chosen value, or values for a `multiple` option. Storage and scope resolution never consult it, [FeatureOptions.value](#value) reads it only through a followed default (see `defaultFrom`), and parsing consults it at one point alone: a legacy `Enable.Option.segment` entry reads its single trailing segment against the declaration, an inline member as the value and any other legal identifier as the scope it names, so declaring `choices` changes how such an entry parses. A source resolver receives the controller, the device (undefined at global and controller scope), and the option, and returns the list for that context; it must be a pure, cheap function of those three, since it runs on every projection recompute - the same cadence as the webUI's `validOption`. A string naming a source no resolver answers to fails the webUI at catalog load. An inline list is validated here at catalog build, members and default alike; a source-backed default cannot be, because the domain it draws on exists only on the page that holds the device record. |
 | <a id="default"></a> `default` | `boolean` | Default enabled/disabled state for this feature option. |
-| <a id="defaultvalue-1"></a> `defaultValue?` | `string` \| `number` | Optional. Default value for value-based feature options. |
+| <a id="defaultfrom"></a> `defaultFrom?` | `string` | Optional. Another choice option in this category, named relative to the category as `group` names its parent, whose selection is this option's default. While this option stores no selection of its own, every read that answers its default answers that option's selection, read as a plugin reads it at the same identity and over the same domain (see [resolveValueDefault](#resolvevaluedefault)), and `defaultValue` answers whenever that selection is empty. [FeatureOptions.valueList](#valuelist), [FeatureOptions.value](#value) and the settings page all follow it, while [FeatureOptions.valueDefault](#valuedefault) keeps answering the declaration. An option that is off by default follows while it is off, and enabling it stores the selection it shows at that moment, so from then on it stays put. The option it names declares the same `choices`, a single choice follows no `multiple` one, and no chain of links leads back to where it started; [buildCatalogIndex](#buildcatalogindex) refuses anything else. |
+| <a id="defaultvalue-1"></a> `defaultValue?` | `string` \| `number` | Optional. Default value for value-based feature options. On an option declaring `defaultFrom`, the default that answers whenever the option it follows selects nothing. |
 | <a id="description-1"></a> `description` | `string` | Description of the feature option for display or documentation. |
 | <a id="group"></a> `group?` | `string` | Optional. Grouping/category for the feature option. |
+| <a id="includes"></a> `includes?` | `string` | Optional. Another choice option in this category, named as `defaultFrom` names one, whose selection this option always includes. It states a rule the plugin enforces: the settings page shows that option's selected members ticked and locked in this option's list and the generated documentation states the rule, while no read applies it - [FeatureOptions.valueList](#valuelist) answers this option's own selection, and a disabled option still reads empty. The page never writes an included member into this option's stored list and never removes one the list already holds. Declared on a `multiple` option whose `choices` match the named option's; [buildCatalogIndex](#buildcatalogindex) refuses anything else. |
 | <a id="inputsize"></a> `inputSize?` | `number` | Optional. Width, in characters, of a field the user TYPES a value into. Defaults to 5. Every such field reads it - the free-text field, the masked field a `secret` declares, and the field a list editor takes its next entry in - while a control that OFFERS a list sizes itself to the members it holds and reads nothing here. |
 | <a id="meta-1"></a> `meta?` | `TMeta` | Optional. An opaque, plugin-private annotation channel the core never interprets. HBPU's types deliberately cannot see inside `TMeta`; the value is carried verbatim through the catalog and forwarded to the documentation renderer's closures (the only surface that knows its concrete shape). This mirrors the OpenAPI `x-*` extension discipline, made type-safe: a plugin parameterizes the entry with its own annotation type, the core treats it as `unknown`, and the round-trip stays structurally unchanged rather than a naming convention. |
 | <a id="multiple"></a> `multiple?` | `boolean` | Optional. True declares the option's value a LIST rather than a single value, stored in the shared list grammar as one comma-joined string ([parseValueList](#parsevaluelist) and [formatValueList](#formatvaluelist) are the pair that reads and writes it). With `choices` the editor is a checkbox group over the offered list; without them it is a free-form list the user builds entry by entry. With `choices` the default may be [ALL\_CHOICES](#all_choices), standing for every member of the option's domain. The engine sees one string throughout, which [FeatureOptions.valueList](#valuelist) is the read that splits, and the declaration reaches the grammar in one place: a list can be explicitly empty, so a zero-length payload stores that selection at either scope rather than reading as no value at all. |
@@ -1847,7 +1955,7 @@ and optional value for value-centric options.
 | ------ | ------ | ------ |
 | <a id="enabled-3"></a> `enabled` | `boolean` | True to enable, false to disable. |
 | <a id="id-6"></a> `id?` | `string` | Optional device or controller scope identifier. Omit to address the global scope. An identifier carrying a period or an equals sign, or one whose composed address names another catalog option, is refused rather than written - see [composeScopeId](#composescopeid), which composes a controller-qualified identifier under the same rule. |
-| <a id="option-6"></a> `option` | `string` | Feature option to set (case-insensitive). |
+| <a id="option-7"></a> `option` | `string` | Feature option to set (case-insensitive). |
 | <a id="value-5"></a> `value?` | `string` \| `number` | Optional value for value-centric options. Honored only when `enabled` is true and the option is value-centric. Free-form at either scope: the composed entry carries it behind a payload delimiter, trimmed of surrounding whitespace, and it persists only when content survives the trim (see [hasValueContent](#hasvaluecontent)). At a device or controller scope an enable without value content reduces to clearing the scope, because a scoped entry storing a single value always carries one. Supplying the empty string for a [FeatureOptionEntry.multiple](#multiple) option is the one value without content that persists: it is the explicit empty selection, and it composes at either scope. Omitting `value` entirely says nothing about the selection and keeps the plain enable, for every option alike. |
 
 ***
@@ -1862,10 +1970,10 @@ stored value read against.
 | Property | Type | Description |
 | ------ | ------ | ------ |
 | <a id="controller-3"></a> `controller?` | `string` | Optional controller scope identifier. |
-| <a id="defaultwhenunset"></a> `defaultWhenUnset?` | `boolean` | Optional. Read an option that is enabled at an explicit scope with nothing stored as its registered default rather than as the empty list. It reaches that one state and no other: a disabled option, an option the catalog does not carry, and one that is not value-centric all still read empty, and a `multiple` option whose selection the user emptied stays empty, since emptying it was a choice the user made rather than a value they omitted. |
+| <a id="defaultwhenunset"></a> `defaultWhenUnset?` | `boolean` | Optional. Read an option that is enabled at an explicit scope with nothing stored as its default, the one [resolveValueDefault](#resolvevaluedefault) answers, rather than as the empty list. It reaches that one state and no other: a disabled option, an option the catalog does not carry, and one that is not value-centric all still read empty, and a `multiple` option whose selection the user emptied stays empty, since emptying it was a choice the user made rather than a value they omitted. |
 | <a id="device-3"></a> `device?` | `string` | Optional device scope identifier. |
 | <a id="domain-1"></a> `domain?` | readonly `string`[] | Optional. The values the option offers in this context, which a plugin derives from whatever the device reported. Supplying it is what lets the read drop a stored value the device no longer offers and expand an [ALL\_CHOICES](#all_choices) default. Omit it for an option whose catalog entry declares its choices inline, since the entry already holds them, and for a raw read of what the user stored. |
-| <a id="option-7"></a> `option` | `string` | Feature option to read (case-insensitive). |
+| <a id="option-8"></a> `option` | `string` | Feature option to read (case-insensitive). |
 
 ***
 
@@ -2057,7 +2165,7 @@ addressing it is dropped and resolution falls back to inheritance. The surviving
 also modernizes anything still in the legacy form.
 
 An option declaring [FeatureOptionEntry.multiple](#multiple) reads a SUPPLIED empty value as content-bearing rather than as nothing given: the empty selection is a
-state the list can be in, told apart from the bare enable that resolves the registered default, so it composes the bare-delimiter entry at either scope. This
+state the list can be in, told apart from the bare enable that resolves the option's default, so it composes the bare-delimiter entry at either scope. This
 turns on the caller supplying the value, not on what the value says: omit `value` and a list behaves like every other option, composing the bare entry
 globally and reducing to a clear at a scope.
 
@@ -2094,11 +2202,16 @@ function buildCatalogIndex(categories, options): CatalogIndex;
 ```
 
 Build the catalog-derived index from raw categories + options. The result carries the raw inputs alongside every derivation needed for O(1) catalog queries -
-defaults, value-options registry, groups (both directions), renderers, the raw-entry lookup, and the longest-first cache the entry parser consumes. Throws when a
-built-in formatter name on a `render` declaration does not resolve, and on any picker declaration the engine cannot honor (see [FeatureOptionEntry.choices](#choices)
-and [FeatureOptionEntry.multiple](#multiple)), and when two entries expand to the same lowercased name, and when a `group` names a parent no option registers,
-refusing a broken parent/child relation at load time rather than leaving a child with no resolvable ancestor, surfacing the misconfiguration at load time
-rather than degrading a display path in silence.
+defaults, value-options registry, groups (both directions), renderers, the raw-entry lookup, the link registries, the table registry, and the longest-first
+cache the entry parser consumes. Throws when a built-in formatter name on a `render` declaration does not resolve, and on any picker declaration the engine
+cannot honor (see [FeatureOptionEntry.choices](#choices) and [FeatureOptionEntry.multiple](#multiple)), and when two entries expand to the same lowercased name, and when a
+`group` names a parent no option registers, refusing a broken parent/child relation at load time rather than leaving a child with no resolvable ancestor,
+surfacing the misconfiguration at load time rather than degrading a display path in silence. A link between options is refused on the same terms (see
+[FeatureOptionEntry.defaultFrom](#defaultfrom) and [FeatureOptionEntry.includes](#includes)): one naming no option or its own, one on or naming an option without choices,
+one between options whose choices differ, an `includes` on an option that is not `multiple`, a `defaultFrom` on a single choice naming a `multiple` one, and
+links that lead back to where they started. A table is refused too (see [FeatureCategoryEntry.tables](#tables)): a column naming no option of its category, an
+option laid out more than once, in one table or across tables, a column option without choices or with a presentation style, columns whose choices differ, and
+an empty column label, description or row label.
 
 The index is the catalog-side input to every other pure helper in this module. Build it once per catalog; reuse it across every configured-options mutation
 because the catalog is unchanged across those mutations. Categories without an entry in the options map are skipped silently (a plugin defines a category for

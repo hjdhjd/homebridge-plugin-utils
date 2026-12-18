@@ -389,25 +389,11 @@ of truth for every getter and predicate on the class - the instance is a thin ac
 | <a id="cpugeneration-1"></a> `cpuGeneration` | `readonly` | `number` | Detected CPU generation for Intel Linux hosts and Apple Silicon macOS hosts; `0` when unknown. |
 | <a id="ffmpegexec-1"></a> `ffmpegExec` | `readonly` | `string` | The path or command used to invoke FFmpeg. |
 | <a id="ffmpegversion-1"></a> `ffmpegVersion` | `readonly` | `string` | FFmpeg version string as reported by `ffmpeg -version`; `"unknown"` when the version line was absent. |
-| <a id="ffmpegversionparts"></a> `ffmpegVersionParts` | `readonly` | [`FfmpegVersionParts`](#ffmpegversionparts-1) | Pre-parsed numeric triple derived from `ffmpegVersion`; produced by [parseFfmpegVersionParts](#parseffmpegversionparts). |
+| <a id="ffmpegversionparts"></a> `ffmpegVersionParts` | `readonly` | [`VersionParts`](../util.md#versionparts) | Pre-parsed numeric triple derived from `ffmpegVersion`; produced by [parseFfmpegVersionParts](#parseffmpegversionparts). |
 | <a id="gpumem-1"></a> `gpuMem` | `readonly` | `number` | Raspberry Pi GPU memory in megabytes (from `vcgencmd get_mem gpu`); `0` on non-RPi hosts. |
 | <a id="hostsystem-1"></a> `hostSystem` | `readonly` | `string` | `"generic"`, `"macOS.Apple"`, `"macOS.Intel"`, or `"raspbian"`. |
 | <a id="hwaccels"></a> `hwAccels` | `readonly` | `ReadonlySet`\<`string`\> | Advertised and capability-validated hardware accelerator names in lowercase. |
 | <a id="verbose-1"></a> `verbose` | `readonly` | `boolean` | Controls verbose logging behavior propagated to consumers. |
-
-***
-
-### FfmpegVersionParts
-
-A parsed FFmpeg version, split into its numeric triple. Produced by [parseFfmpegVersionParts](#parseffmpegversionparts); consumed by [ffmpegVersionAtLeast](#ffmpegversionatleast).
-
-#### Properties
-
-| Property | Type | Description |
-| ------ | ------ | ------ |
-| <a id="major"></a> `major` | `number` | The leading integer (e.g., 6, 7, 8, 10). 0 when the version string doesn't begin with a digit. |
-| <a id="minor"></a> `minor` | `number` | The second numeric segment. 0 when absent or non-numeric. |
-| <a id="patch"></a> `patch` | `number` | The third numeric segment. 0 when absent or non-numeric. |
 
 ***
 
@@ -426,6 +412,19 @@ Options for configuring FFmpeg probing.
 
 ***
 
+### FfmpegVersionParts
+
+```ts
+type FfmpegVersionParts = VersionParts;
+```
+
+A parsed FFmpeg version, split into its numeric triple. Produced by [parseFfmpegVersionParts](#parseffmpegversionparts); consumed by [ffmpegVersionAtLeast](#ffmpegversionatleast).
+
+`major` holds the version's leading integer, such as 6, 7, 8 or 10, and is 0 when the version string does not begin with a digit. `minor` and `patch` hold its
+second and third numeric segments, each 0 when that segment is absent or not numeric.
+
+***
+
 ### ffmpegVersionAtLeast()
 
 ```ts
@@ -438,14 +437,14 @@ function ffmpegVersionAtLeast(
 ```
 
 Return `true` when `parts` represents an FFmpeg version at least as new as the requested major/minor/patch. Compares major, then minor, then patch - the canonical
-semver ordering. This is the single source of truth for version-gating comparisons across the library; both the `FfmpegCodecs.ffmpegAtLeast` instance method and the
-test-side fixtures delegate here so the boundary logic lives in one implementation.
+semver ordering - through [versionAtLeast](../util.md#versionatleast), the library's one comparison of a version triple, which this delegates to. The
+`FfmpegCodecs.ffmpegAtLeast` instance method and the test-side fixtures delegate here, so every FFmpeg gate shares that one implementation.
 
 #### Parameters
 
 | Parameter | Type | Default value | Description |
 | ------ | ------ | ------ | ------ |
-| `parts` | [`FfmpegVersionParts`](#ffmpegversionparts-1) | `undefined` | A parsed version triple as produced by [parseFfmpegVersionParts](#parseffmpegversionparts). |
+| `parts` | [`VersionParts`](../util.md#versionparts) | `undefined` | A parsed version triple as produced by [parseFfmpegVersionParts](#parseffmpegversionparts). |
 | `major` | `number` | `undefined` | The minimum major version to accept. |
 | `minor?` | `number` | `0` | The minimum minor version, when major is equal. Defaults to `0`. |
 | `patch?` | `number` | `0` | The minimum patch version, when major and minor are equal. Defaults to `0`. |
@@ -573,7 +572,7 @@ The version string, or `"unknown"` if the version line is absent.
 ### parseFfmpegVersionParts()
 
 ```ts
-function parseFfmpegVersionParts(version): FfmpegVersionParts;
+function parseFfmpegVersionParts(version): VersionParts;
 ```
 
 Parse an FFmpeg version string into its numeric triple. Splits on `.` and `-` so real-world version strings parse correctly across release tarballs ("8.1.1"),
@@ -589,7 +588,7 @@ check where the requested major is >= 1.
 
 #### Returns
 
-[`FfmpegVersionParts`](#ffmpegversionparts-1)
+[`VersionParts`](../util.md#versionparts)
 
 The parsed numeric triple.
 

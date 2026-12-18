@@ -326,6 +326,21 @@ Options accepted by [retry](#retry).
 
 ***
 
+### VersionParts
+
+A version's numeric triple, `major.minor.patch`, the shape [versionAtLeast](#versionatleast) compares. Each consumer parses its own version strings into it, by whatever rule
+its source's versions follow.
+
+#### Properties
+
+| Property | Type | Description |
+| ------ | ------ | ------ |
+| <a id="major"></a> `major` | `number` | The leading number. |
+| <a id="minor"></a> `minor` | `number` | The second number. |
+| <a id="patch"></a> `patch` | `number` | The third number. |
+
+***
+
 ### WatchdogInit
 
 Construction-time options for [Watchdog](#watchdog).
@@ -1962,6 +1977,46 @@ toStartCase("élan vital");
 ```
 
 Returns: `This Is A Test` and `Élan Vital`.
+
+***
+
+### versionAtLeast()
+
+```ts
+function versionAtLeast(
+   parts, 
+   major, 
+   minor?, 
+   patch?
+): boolean;
+```
+
+Answer whether a version's numeric triple is at least the requested major, minor and patch: major first, then minor, then patch, the ordering semver gives
+release versions. This is the library's one comparison of a version triple, which each gate on a triple delegates to, so the boundary logic lives in one
+implementation. A prerelease or a build suffix is outside the triple, and a caller whose versions carry one decides how it orders.
+
+#### Parameters
+
+| Parameter | Type | Default value | Description |
+| ------ | ------ | ------ | ------ |
+| `parts` | [`VersionParts`](#versionparts) | `undefined` | The version's numeric triple. |
+| `major` | `number` | `undefined` | The minimum major version to accept. |
+| `minor?` | `number` | `0` | The minimum minor version, when the majors are equal. Defaults to `0`. |
+| `patch?` | `number` | `0` | The minimum patch version, when the majors and minors are equal. Defaults to `0`. |
+
+#### Returns
+
+`boolean`
+
+True when `parts` is at least the requested version, false otherwise.
+
+#### Example
+
+```ts
+versionAtLeast({ major: 2, minor: 5, patch: 1 }, 2, 5, 1);  // true - 2.5.1 >= 2.5.1
+versionAtLeast({ major: 2, minor: 10, patch: 0 }, 2, 5, 1); // true - 2.10.0 >= 2.5.1, compared as numbers
+versionAtLeast({ major: 2, minor: 5, patch: 0 }, 2, 5, 1);  // false - 2.5.0 < 2.5.1
+```
 
 ***
 

@@ -17,8 +17,8 @@ import { MQTT_AVAILABILITY_OFFLINE, MQTT_AVAILABILITY_ONLINE, MQTT_AVAILABILITY_
 import { MQTT_CONNECT_HANDLER_CANCELLED, MQTT_UNSAID_WORDS_WARNING, MqttOfflineError } from "./mqtt-publish.ts";
 import { MqttClient, brokerErrorReason, createMqttClient, logGetterPublishOutcome, mqttConnectionSettings, mqttFeatureOptions, redactBrokerUrl,
   redactKnownBrokerUrl, routeMqttBrokerError } from "./mqttClient.ts";
-import { assertNoUnhandledRejections, capturingLog, errnoError, expectAt, formatLogEntry, linesAt, listenOnLoopback, logCount, loggedAt, settle, silentLog,
-  stopListening, waitUntil } from "./testing/index.ts";
+import { assertNoUnhandledRejections, capturingLog, errnoError, expectAt, formatLogEntry, isSettled, linesAt, listenOnLoopback, logCount, loggedAt, settle,
+  silentLog, stopListening, waitUntil } from "./testing/index.ts";
 import { awaitClientConnected, awaitConnect, firstRendered, logContains, recordClientPublishes, recordRetainedStoreCompletions, recordSubscribes,
   recordWireUnsubscribes, startTestBroker, waitForLog } from "./mqtt.helpers.ts";
 import { describe, test } from "node:test";
@@ -3071,21 +3071,13 @@ describe("MqttClient - final words", () => {
     const log = capturingLog();
     const client = makeClient({ clock, log });
 
-    let settled = false;
-
     client.onEnd(() => new Promise<void>(() => { /* Never settles. */ }));
 
     const ending = client.end({ grace: 500 });
 
-    void ending.then(() => {
-
-      settled = true;
-    });
-
     clock.advance(499);
-    await settle();
 
-    assert.equal(settled, false, "the end must still be waiting a millisecond short of the grace");
+    assert.equal(await isSettled(ending), false, "the end must still be waiting a millisecond short of the grace");
     assert.equal(client.aborted, false, "and the client must still be live");
 
     clock.advance(1);

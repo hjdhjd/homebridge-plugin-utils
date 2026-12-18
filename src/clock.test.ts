@@ -21,7 +21,7 @@
  */
 import { TIMER_DELAY_MAX_MS, armDeadline, systemClock, yieldMacrotask } from "./clock.ts";
 import { describe, test } from "node:test";
-import { makeScratchRoot, settle, waitUntil } from "./testing/index.ts";
+import { isSettled, makeScratchRoot, settle, waitUntil } from "./testing/index.ts";
 import type { Clock } from "./clock.ts";
 import type { Nullable } from "./util.ts";
 import { TestClock } from "./clock-double.ts";
@@ -1425,13 +1425,7 @@ describe("TestClock - infinite, NaN and negative-infinity spans", () => {
 
       const clock = new TestClock();
       const fired: string[] = [];
-      let settled = false;
-
-      void clock.delay(Infinity).then((): void => {
-
-        settled = true;
-      });
-
+      const delayed = clock.delay(Infinity);
       const oneShot = clock.schedule((): number => fired.push("one-shot"), Infinity);
       const repeat = clock.schedule((): number => fired.push("repeat"), Infinity, { repeat: true });
 
@@ -1447,7 +1441,7 @@ describe("TestClock - infinite, NaN and negative-infinity spans", () => {
       await flushMicrotasks();
 
       assert.deepEqual(fired, [], "even the longest finite advance fires neither timer");
-      assert.equal(settled, false, "or settles the delay");
+      assert.equal(await isSettled(delayed), false, "or settles the delay");
 
       oneShot[Symbol.dispose]();
       oneShot[Symbol.dispose]();
@@ -1541,12 +1535,7 @@ describe("TestClock - infinite, NaN and negative-infinity spans", () => {
 
     const clock = new TestClock();
     const fired: string[] = [];
-    let settled = false;
-
-    void clock.delay(-Infinity).then((): void => {
-
-      settled = true;
-    });
+    const delayed = clock.delay(-Infinity);
 
     clock.schedule((): number => fired.push("one-shot"), -Infinity);
 
@@ -1554,9 +1543,8 @@ describe("TestClock - infinite, NaN and negative-infinity spans", () => {
     assert.equal(clock.nextDeadline, -Infinity, "with a deadline already behind the clock");
 
     clock.advance(0);
-    await flushMicrotasks();
 
-    assert.equal(settled, true, "advance(0) flushes the delay");
+    assert.equal(await isSettled(delayed), true, "advance(0) flushes the delay");
     assert.deepEqual(fired, ["one-shot"], "and the one-shot");
     assert.equal(clock.now(), 0, "without moving time");
     assert.equal(clock.pending, 0, "leaving nothing pending");

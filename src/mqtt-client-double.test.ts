@@ -71,7 +71,7 @@ import { MQTT_AVAILABILITY_ONLINE, MQTT_AVAILABILITY_TOPIC } from "./mqtt-topics
 import { MQTT_CONNECT_HANDLER_CANCELLED, MQTT_UNSAID_WORDS_WARNING, MqttOfflineError, guardedPublishReason } from "./mqtt-publish.ts";
 import type { MqttClient, MqttClientConfigCandidate, MqttClientInit, createMqttClient } from "./mqttClient.ts";
 import { TestMqttClient, TestMqttClientFactory, settlePastMqttEnd } from "./mqtt-client-double.ts";
-import { assertNoUnhandledRejections, capturingLog, errnoError, expectAt, linesAt, settle } from "./testing/index.ts";
+import { assertNoUnhandledRejections, capturingLog, errnoError, expectAt, isSettled, linesAt, settle } from "./testing/index.ts";
 import { describe, test } from "node:test";
 import { format, promisify } from "node:util";
 import { TestClock } from "./clock-double.ts";
@@ -1971,21 +1971,13 @@ describe("TestMqttClient - final words", () => {
     const clock = new TestClock();
     const mqtt = new TestMqttClient({ clock });
 
-    let settled = false;
-
     mqtt.onEnd(() => new Promise<void>(() => { /* Never settles. */ }));
 
     const ending = mqtt.end({ grace: 500 });
 
-    void ending.then(() => {
-
-      settled = true;
-    });
-
     clock.advance(499);
-    await settle();
 
-    assert.equal(settled, false, "the end must still be waiting a millisecond short of the grace");
+    assert.equal(await isSettled(ending), false, "the end must still be waiting a millisecond short of the grace");
     assert.equal(mqtt.aborted, false, "and the double must still be live");
 
     clock.advance(1);

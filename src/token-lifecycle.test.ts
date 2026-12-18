@@ -8,7 +8,7 @@
  * a TestClock, so every expiry and hold boundary is read to the millisecond.
  */
 import type { TokenAnswer, TokenGrant, TokenLifecycleOptions } from "./token-lifecycle.ts";
-import { assertNoUnhandledRejections, settle } from "./testing/index.ts";
+import { assertNoUnhandledRejections, isSettled, settle } from "./testing/index.ts";
 import { describe, test } from "node:test";
 import type { Nullable } from "./util.ts";
 import { TestClock } from "./clock-double.ts";
@@ -152,22 +152,6 @@ async function renewed(h: Harness, accessToken: string, refreshToken?: string, l
   h.renew.answer(granted(accessToken, refreshToken, lifetime));
 
   return answer;
-}
-
-// Whether a promise has settled once every continuation already queued has run, read without awaiting it.
-async function isSettled(promise: Promise<unknown>): Promise<boolean> {
-
-  let settled = false;
-
-  const mark = (): void => {
-
-    settled = true;
-  };
-
-  void promise.then(mark, mark);
-  await settle();
-
-  return settled;
 }
 
 describe("TokenLifecycle - construction", () => {

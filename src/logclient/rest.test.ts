@@ -3,7 +3,7 @@
  * logclient/rest.test.ts: Unit tests for the streamed whole-file log download - line splitting via the shared splitter, the end-of-response flush, the 400 mapping,
  * and the stall bound.
  */
-import { assertNoUnhandledRejections, present, settle } from "../testing/index.ts";
+import { assertNoUnhandledRejections, isSettled, present, settle } from "../testing/index.ts";
 import { describe, test } from "node:test";
 import { openDownload, recordingFetch } from "./rest.helpers.ts";
 import { DOWNLOAD_STALL_MS } from "./settings.ts";
@@ -408,21 +408,11 @@ describe("downloadLog - stall bound", () => {
 
     // "two" has no terminator yet, so this pull waits on a server that has gone quiet.
     const pending = iterator.next();
-    let settled = false;
-
-    void pending.then(() => {
-
-      settled = true;
-    }, () => {
-
-      settled = true;
-    });
 
     await settle();
     clock.advance(DOWNLOAD_STALL_MS - 1);
-    await settle();
 
-    assert.equal(settled, false, "the download must hold on until the whole window has passed");
+    assert.equal(await isSettled(pending), false, "the download must hold on until the whole window has passed");
 
     clock.advance(1);
 

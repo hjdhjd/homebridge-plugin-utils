@@ -8,7 +8,8 @@
 import type { Assert, Equal, Extends } from "../testing/index.ts";
 import type { ExecProcess, ExecProcessFactory, FfmpegExec, FfmpegExecInit } from "./exec.ts";
 import type { FfmpegEnding, FfmpegEndingVerdict, FfmpegProcessExitInfo } from "./process.ts";
-import { TestExecProcess, TestExecProcessFactory, assertNoUnhandledRejections, expectAt, hardwareDecoderRefusalLine, settle, silentLog } from "../testing/index.ts";
+import { TestExecProcess, TestExecProcessFactory, assertNoUnhandledRejections, expectAt, hardwareDecoderRefusalLine, isSettled, settle,
+  silentLog } from "../testing/index.ts";
 import { describe, mock, test } from "node:test";
 import { FfmpegOptions } from "./options.ts";
 import { HbpuAbortError } from "../util.ts";
@@ -132,18 +133,11 @@ describe("TestExecProcess - result()", () => {
 
     const controller = new AbortController();
     const proc = new TestExecProcess({ signal: controller.signal });
-    let settled = false;
-    const result = proc.result().then((value) => {
-
-      settled = true;
-
-      return value;
-    });
+    const result = proc.result();
 
     controller.abort(new HbpuAbortError("shutdown"));
-    await settle();
 
-    const beforeExit = settled;
+    const beforeExit = await isSettled(result);
 
     proc.exit(KILLED);
 

@@ -18,7 +18,7 @@
 import { HbpuAbortError, composeSignals, isTimeoutReason } from "./util.ts";
 import { MqttLastPayloads, MqttOfflineError, assertAdmittedDuringMqttEnd, enabledMqttSettings, guardedPublishReason, isMqttCallbackCutShort,
   routeGuardedPublishFailure, stateMqttFinalWords } from "./mqtt-publish.ts";
-import { capturingLog, errnoError, expectAt, settle } from "./testing/index.ts";
+import { capturingLog, errnoError, expectAt, isSettled } from "./testing/index.ts";
 import { describe, test } from "node:test";
 import type { CapturingLog } from "./testing/index.ts";
 import type { MqttClientConfigCandidate } from "./mqttClient.ts";
@@ -348,7 +348,6 @@ describe("stateMqttFinalWords - the end sequence the client and the double share
 
     const clock = new TestClock();
     const windows: AbortSignal[] = [];
-    let settled = false;
 
     const stated = stateMqttFinalWords({ clock, grace: GRACE_MS, handlers: [(signal): Promise<void> => {
 
@@ -357,15 +356,9 @@ describe("stateMqttFinalWords - the end sequence the client and the double share
       return unanswered();
     }], onWindow: ignoreWindow, signal: new AbortController().signal });
 
-    void stated.then(() => {
-
-      settled = true;
-    });
-
     clock.advance(GRACE_MS - 1);
-    await settle();
 
-    assert.equal(settled, false, "the sequence must still be waiting a millisecond short of the grace");
+    assert.equal(await isSettled(stated), false, "the sequence must still be waiting a millisecond short of the grace");
 
     clock.advance(1);
 

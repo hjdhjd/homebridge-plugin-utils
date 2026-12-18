@@ -484,6 +484,42 @@ export async function settle(turns = 1): Promise<void> {
 }
 
 /**
+ * Answer whether `promise` has settled, resolved or rejected, once one {@link settle} turn has let every continuation already released run.
+ *
+ * This is how a test proves something is still waiting at a boundary - a deadline a millisecond short, a caller parked on a save - without awaiting the promise and
+ * hanging on it. It attaches a handler for each outcome, so a rejection it observes is handled rather than reported as unhandled, and a promise that settles later
+ * still reaches whoever awaits it.
+ *
+ * @param promise - The promise to look at.
+ *
+ * @returns `true` when the promise has resolved or rejected, `false` while it is still pending.
+ *
+ * @example
+ *
+ * ```ts
+ * clock.advance(GRACE_MS - 1);
+ *
+ * assert.equal(await isSettled(ending), false, "the end is still waiting a millisecond short of the grace");
+ * ```
+ *
+ * @category Testing
+ */
+export async function isSettled(promise: Promise<unknown>): Promise<boolean> {
+
+  let settled = false;
+
+  const mark = (): void => {
+
+    settled = true;
+  };
+
+  void promise.then(mark, mark);
+  await settle();
+
+  return settled;
+}
+
+/**
  * Resolve as soon as `predicate()` reads `true`, yielding one macrotask turn between attempts, and throw when the turn budget is spent with the predicate still
  * false.
  *

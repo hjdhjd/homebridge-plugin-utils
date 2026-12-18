@@ -216,7 +216,8 @@ export interface ApiDispatcherOptions {
    *
    * @remarks These fields are the whole of what this module sets. Every other member of the transport's retry vocabulary keeps the transport's own default,
    * including the list of methods eligible for retry and the connection-fault `errorCodes` axis, which means resets, refusals, and unresolvable names are retried
-   * underneath this policy whether or not any status is.
+   * underneath this policy whether or not any status is. That list leaves out `POST`, so a `POST` is sent once, and a reply carrying a status this policy lists
+   * still reaches its caller as the transport's retry error, with the status but without the reply's body...a protocol that reads such a reply needs `false`.
    */
   retry?: RetryHandler.RetryOptions | false;
 

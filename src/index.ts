@@ -28,6 +28,7 @@ export * from "./owned-connector.ts";
 export * from "./rate-budget.ts";
 export * from "./service.ts";
 export * from "./timer-registry.ts";
+export * from "./token-lifecycle.ts";
 export * from "./transport-error.ts";
 export * from "./util.ts";
 export * from "./wakeable-wait.ts";
